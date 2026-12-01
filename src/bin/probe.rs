@@ -1,7 +1,7 @@
 //! Allocation counts and gather throughput: the flat header against corgi at 6131694 (master
 //! 8c1c452 plus the `gather_lanes` borrow commit). Prints markdown tables.
 
-use corgi_flat::col::{ColData, Kind, Slab};
+use corgi_flat::col::{parcel, ColData, Kind};
 use corgi_flat::heap::{BoundsIn, Heap, Shape, TagsIn, V};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -54,7 +54,7 @@ fn one_row_flat(h: &mut Heap, s: &Shape) -> V {
         Shape::Int => h.leaf(ColData::i64(vec![0])),
         Shape::Byte => h.leaf(ColData::u8(vec![0])),
         Shape::Prod(ss) => { let ks: Vec<V> = ss.iter().map(|s| one_row_flat(h, s)).collect(); h.prod(ks) }
-        Shape::List(e) => { let el = h.empty(e); h.list(BoundsIn::Ends(ColData::i64(vec![0])), el) }
+        Shape::List(e) => { let el = h.empty(e); h.list(BoundsIn::Ends(ColData::i64(vec![0]).into()), el) }
         Shape::Sum(ss) => {
             let mut ks = vec![one_row_flat(h, &ss[0])];
             for s in &ss[1..] { ks.push(h.empty(s)); }
@@ -142,7 +142,7 @@ fn table_shapes() {
 /// A slab holding `rows` rows of `(Int, Text)` where Text = List(Int), parcelled and hydrated.
 fn table_slab() {
     println!("### Hydrating `(Int, Text)` from one buffer of words\n");
-    println!("| rows | allocations to parcel and build | elements copied |");
+    println!("| rows | allocations to parcel and build (cold arena) | elements copied |");
     println!("|---:|---:|---:|");
     for rows in [1_000usize, 1_000_000] {
         // layout: ints[rows] | ends[rows] | elems[total]
@@ -152,18 +152,16 @@ fn table_slab() {
         for i in 0..rows { acc += (i % 4) as i64; words.push(acc); }
         words.extend((0..acc).map(|x| x * 7));
         let total = acc as usize;
-        let mut h = Heap::new();
-        let (n, v) = count(|| {
-            let mut cols = Slab::parcel(words, &[(Kind::I64, 0..rows, rows), (Kind::I64, rows..2 * rows, rows), (Kind::I64, 2 * rows..2 * rows + total, total)]).into_iter();
-            let (a, ends, el) = (cols.next().unwrap(), cols.next().unwrap(), cols.next().unwrap());
-            let a = h.leaf_shared(a);
-            let el = h.leaf_shared(el);
-            // Ends enter as a column of the arena; a shared Ends variant would avoid unwrapping.
-            let ends = std::sync::Arc::try_unwrap(ends).ok().unwrap();
-            let t = h.list(BoundsIn::Ends(ends), el);
-            h.prod([a, t])
+        let (n, ()) = count(|| {
+            let mut lanes = parcel(&mut words, &[(Kind::I64, 0..rows, rows), (Kind::I64, rows..2 * rows, rows), (Kind::I64, 2 * rows..2 * rows + total, total)]).into_iter();
+            let (a, ends, el) = (lanes.next().unwrap(), lanes.next().unwrap(), lanes.next().unwrap());
+            let mut h = Heap::new();
+            let a = h.leaf(a);
+            let el = h.leaf(el);
+            let t = h.list(BoundsIn::Ends(ends.into()), el);
+            let v = h.prod([a, t]);
+            assert_eq!(h.show_row(&v, 3), "(9, [21, 28, 35])");
         });
-        assert_eq!(h.show_row(&v, 3), "(9, [21, 28, 35])");
         println!("| {rows} | {n} | 0 |");
     }
     println!();
@@ -176,6 +174,8 @@ impl Rng {
 
 /// Two sources of `(Text, Text, Text)`, `rows` each, Text = List(Int) of length 0..16; gather `picks` rows.
 fn table_throughput() {
+    let only = std::env::args().nth(1);
+    let reps = if only.is_some() { 40 } else { 5 };
     let rows = 500_000usize;
     let picks = 1_000_000usize;
     let mut rng = Rng(0x9e3779b97f4a7c15);
@@ -208,7 +208,7 @@ fn table_throughput() {
         cols.iter().map(|fields| {
             let fs: Vec<V> = fields.iter().map(|(ends, elems)| {
                 let el = h.leaf(ColData::i64(elems.clone()));
-                h.list(BoundsIn::Ends(ColData::i64(ends.clone())), el)
+                h.list(BoundsIn::Ends(ColData::i64(ends.clone()).into()), el)
             }).collect();
             h.prod(fs)
         }).collect()
@@ -216,7 +216,7 @@ fn table_throughput() {
 
     let mut best_c = f64::MAX;
     let mut allocs_c = 0;
-    for _ in 0..5 {
+    for _ in 0..if only.as_deref() == Some("flat") { 0 } else { reps } {
         let t = Instant::now();
         let (n, g) = count(|| corgi::arrange::gather_lanes(&[Some(&corgi_src[0]), Some(&corgi_src[1])], &tags_us, &offs));
         best_c = best_c.min(t.elapsed().as_secs_f64());
@@ -227,7 +227,7 @@ fn table_throughput() {
     let src = build_flat(&mut h);
     let mut best_f = f64::MAX;
     let mut allocs_f = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..if only.as_deref() == Some("corgi") { 0 } else { reps } {
         let t = Instant::now();
         let (n, g) = count(|| h.gather(&[&src[0], &src[1]], &tags, &offs));
         best_f = best_f.min(t.elapsed().as_secs_f64());
@@ -250,7 +250,10 @@ fn table_throughput() {
 }
 
 fn main() {
-    table_shapes();
-    table_slab();
+    // `probe corgi` or `probe flat`: only that gather, 40 times, for a profiler.
+    if std::env::args().nth(1).is_none() {
+        table_shapes();
+        table_slab();
+    }
     table_throughput();
 }

@@ -3,8 +3,9 @@
 //! A value is a handle `V`, the index of its root header. Headers are `Copy` records in one
 //! `Vec<Node>`; a product's or sum's children are a contiguous range of one `Vec<u32>` of header
 //! indices. Columns (leaf data, list row ends, sum tags and offsets) are the only other storage,
-//! in one `Vec<Slot>`, and only columns that arrive from outside, or leave through [`Heap::extract`],
-//! are behind an `Arc`.
+//! in one `Vec<Slot>`. Only columns that arrive as `Arc`s, or leave through [`Heap::extract`], are
+//! behind an `Arc`; columns borrowed from an input buffer ([`Lane`]) live as long as the arena's
+//! lifetime `'a` allows, and `extract` copies the ones it reaches into owned storage.
 //!
 //! Sharing inside the arena is counted per header with a plain `u32` (`refs`): handles and child
 //! slots both count. `share` is an increment, `release` a decrement that releases children when a
@@ -12,10 +13,11 @@
 //! to a pool, so a warm arena allocates nothing to build headers and little to gather.
 //!
 //! A leaf may be written in place when its header's count is one (no other handle or parent reaches
-//! it) and its column is local, or shared with an `Arc` that `get_mut` finds unique. This is the
+//! it) and its column is local, borrowed from an input, or shared with an `Arc` that `get_mut`
+//! finds unique. This is the
 //! same rule corgi applies today with `Arc::get_mut` on leaves, moved to the header counts.
 
-use crate::col::{Col, ColData, Kind};
+use crate::col::{Col, ColData, Kind, Lane};
 use std::sync::Arc;
 
 /// A column index meaning "no column": an empty leaf, which needs no buffer.
@@ -53,13 +55,56 @@ pub enum Node {
 }
 
 /// A column slot.
-enum Slot {
+enum Slot<'a> {
     /// Made in this arena: no `Arc` until it leaves.
     Local(ColData),
     /// Arrived from outside, or left through `extract`.
     Shared(Col),
+    /// A range of an input buffer, writable while the arena holds it.
+    Borrowed(Lane<'a>),
     /// Released; its `Vec`, if it had one, went to the pool.
     Dead,
+}
+
+/// A column's elements, read-only, wherever they live.
+#[derive(Clone, Copy)]
+pub enum ColRef<'s> {
+    I64(&'s [i64]),
+    U8(&'s [u8]),
+}
+
+impl<'s> ColRef<'s> {
+    pub fn i64s(self) -> &'s [i64] { match self { ColRef::I64(s) => s, _ => panic!("column is not i64") } }
+    pub fn u8s(self) -> &'s [u8] { match self { ColRef::U8(s) => s, _ => panic!("column is not u8") } }
+    pub fn len(self) -> usize { match self { ColRef::I64(s) => s.len(), ColRef::U8(s) => s.len() } }
+    pub fn is_empty(self) -> bool { self.len() == 0 }
+}
+
+fn col_ref(d: &ColData) -> ColRef<'_> {
+    match d.kind() { Kind::I64 => ColRef::I64(d.i64s()), Kind::U8 => ColRef::U8(d.u8s()) }
+}
+
+/// A column as handed to [`Heap::leaf`] or as list ends: owned, shared, or borrowed.
+pub enum ColIn<'a> {
+    Owned(ColData),
+    Shared(Col),
+    Borrowed(Lane<'a>),
+}
+impl From<ColData> for ColIn<'_> { fn from(d: ColData) -> Self { ColIn::Owned(d) } }
+impl From<Col> for ColIn<'_> { fn from(c: Col) -> Self { ColIn::Shared(c) } }
+impl<'a> From<Lane<'a>> for ColIn<'a> { fn from(l: Lane<'a>) -> Self { ColIn::Borrowed(l) } }
+impl ColIn<'_> {
+    fn kind(&self) -> Kind {
+        match self { ColIn::Owned(d) => d.kind(), ColIn::Shared(c) => c.kind(), ColIn::Borrowed(l) => l.kind() }
+    }
+    fn len(&self) -> usize {
+        match self { ColIn::Owned(d) => d.len(), ColIn::Shared(c) => c.len(), ColIn::Borrowed(l) => l.len() }
+    }
+}
+impl<'a> From<ColIn<'a>> for Slot<'a> {
+    fn from(c: ColIn<'a>) -> Self {
+        match c { ColIn::Owned(d) => Slot::Local(d), ColIn::Shared(a) => Slot::Shared(a), ColIn::Borrowed(l) => Slot::Borrowed(l) }
+    }
 }
 
 /// A handle to a value in a [`Heap`]. Not `Copy`: a handle is used once (moved into a parent, or
@@ -73,9 +118,9 @@ impl V {
 }
 
 /// A list's bounds as handed to [`Heap::list`].
-pub enum BoundsIn {
+pub enum BoundsIn<'a> {
     Stride { k: usize, rows: usize },
-    Ends(ColData),
+    Ends(ColIn<'a>),
 }
 
 /// A sum's tags as handed to [`Heap::sum`].
@@ -84,13 +129,13 @@ pub enum TagsIn {
     Column { tags: Vec<u8>, offs: Vec<i64> },
 }
 
-/// The arena.
+/// The arena. `'a` is how long the input buffers it borrows from live.
 #[derive(Default)]
-pub struct Heap {
+pub struct Heap<'a> {
     nodes: Vec<Node>,
     refs: Vec<u32>,
     kids: Vec<u32>,
-    cols: Vec<Slot>,
+    cols: Vec<Slot<'a>>,
     // Pools: buffers returned by released columns and finished scratch, reused by later work.
     pool_i64: Vec<Vec<i64>>,
     pool_u8: Vec<Vec<u8>>,
@@ -110,11 +155,11 @@ pub struct Term {
 
 impl std::fmt::Debug for ColData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Col({:?}, {} rows{})", self.kind(), self.len(), if self.in_slab() { ", slab" } else { "" })
+        write!(f, "Col({:?}, {} rows)", self.kind(), self.len())
     }
 }
 
-impl Heap {
+impl<'a> Heap<'a> {
     pub fn new() -> Self { Self::default() }
 
     // ---- pools -------------------------------------------------------------------------------
@@ -129,7 +174,6 @@ impl Heap {
         match c.store {
             crate::col::Store::I64(mut v) => { v.clear(); if v.capacity() > 0 { self.pool_i64.push(v) } }
             crate::col::Store::U8(mut v) => { v.clear(); if v.capacity() > 0 { self.pool_u8.push(v) } }
-            crate::col::Store::Slab { .. } => {}
         }
     }
 
@@ -147,10 +191,12 @@ impl Heap {
         }
     }
 
-    pub fn col(&self, c: u32) -> &ColData {
+    pub fn col(&self, c: u32) -> ColRef<'_> {
         match &self.cols[c as usize] {
-            Slot::Local(d) => d,
-            Slot::Shared(a) => a,
+            Slot::Local(d) => col_ref(d),
+            Slot::Shared(a) => col_ref(a),
+            Slot::Borrowed(Lane::I64(s)) => ColRef::I64(s),
+            Slot::Borrowed(Lane::U8(s)) => ColRef::U8(s),
             Slot::Dead => panic!("read of a released column"),
         }
     }
@@ -173,22 +219,18 @@ impl Heap {
         (self.nodes.len() - 1) as u32
     }
 
-    fn push_col(&mut self, s: Slot) -> u32 {
+    fn push_col(&mut self, s: Slot<'a>) -> u32 {
         self.cols.push(s);
         (self.cols.len() - 1) as u32
     }
 
     pub fn unit(&mut self, rows: usize) -> V { V(self.push(Node::Unit { rows })) }
 
-    pub fn leaf(&mut self, d: ColData) -> V {
-        let kind = d.kind();
-        let col = self.push_col(Slot::Local(d));
-        V(self.push(Node::Leaf { col, kind }))
-    }
-
-    pub fn leaf_shared(&mut self, c: Col) -> V {
+    /// A leaf over a column: owned (`ColData`), shared (`Col`), or borrowed from an input (`Lane`).
+    pub fn leaf(&mut self, c: impl Into<ColIn<'a>>) -> V {
+        let c = c.into();
         let kind = c.kind();
-        let col = self.push_col(Slot::Shared(c));
+        let col = self.push_col(c.into());
         V(self.push(Node::Leaf { col, kind }))
     }
 
@@ -204,10 +246,10 @@ impl Heap {
         V(self.push(Node::Prod { rows, start, n }))
     }
 
-    pub fn list(&mut self, bounds: BoundsIn, elems: V) -> V {
+    pub fn list(&mut self, bounds: BoundsIn<'a>, elems: V) -> V {
         let (rows, bounds) = match bounds {
             BoundsIn::Stride { k, rows } => (rows, Bounds::Stride { k }),
-            BoundsIn::Ends(d) => (d.len(), Bounds::Ends { col: self.push_col(Slot::Local(d)) }),
+            BoundsIn::Ends(d) => (d.len(), Bounds::Ends { col: self.push_col(d.into()) }),
         };
         V(self.push(Node::List { rows, bounds, elems: elems.0 }))
     }
@@ -316,7 +358,7 @@ impl Heap {
     }
 
     /// A leaf's `i64` elements, writable, if no one else can see them: the handle is the only
-    /// reference to its header, and the column is local or uniquely held.
+    /// reference to its header, and the column is local, borrowed, or uniquely held.
     pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> {
         if self.refs[v.0 as usize] != 1 { return None; }
         let Node::Leaf { col, kind: Kind::I64 } = self.nodes[v.0 as usize] else { return None };
@@ -324,7 +366,8 @@ impl Heap {
         match &mut self.cols[col as usize] {
             Slot::Local(d) => Some(d.i64s_mut()),
             Slot::Shared(a) => Arc::get_mut(a).map(|d| d.i64s_mut()),
-            Slot::Dead => None,
+            Slot::Borrowed(Lane::I64(s)) => Some(&mut **s),
+            Slot::Borrowed(Lane::U8(_)) | Slot::Dead => None,
         }
     }
 
@@ -606,19 +649,19 @@ impl Heap {
     }
 
     /// Call `f` with the leaves of `ids` as slices: on the stack for up to 16 sources.
-    fn with_leaves<'a, T: 'a>(&'a self, ids: &[u32], get: impl Fn(&'a ColData) -> &'a [T], f: impl FnOnce(&[&'a [T]])) {
-        let slice = |id: u32| -> &'a [T] {
+    fn with_leaves<'s, T: 's>(&'s self, ids: &[u32], get: impl Fn(ColRef<'s>) -> &'s [T], f: impl FnOnce(&[&'s [T]])) {
+        let slice = |id: u32| -> &'s [T] {
             match self.nodes[id as usize] {
                 Node::Leaf { col, .. } => if col == NONE { &[] } else { get(self.col(col)) },
                 _ => panic!("gather: shape mismatch"),
             }
         };
         if ids.len() <= 16 {
-            let mut arr: [&'a [T]; 16] = [&[]; 16];
+            let mut arr: [&'s [T]; 16] = [&[]; 16];
             for (i, &id) in ids.iter().enumerate() { arr[i] = slice(id); }
             f(&arr[..ids.len()]);
         } else {
-            let v: Vec<&'a [T]> = ids.iter().map(|&id| slice(id)).collect();
+            let v: Vec<&'s [T]> = ids.iter().map(|&id| slice(id)).collect();
             f(&v);
         }
     }
@@ -662,6 +705,9 @@ impl Heap {
         let arc = match std::mem::replace(&mut self.cols[c as usize], Slot::Dead) {
             Slot::Local(d) => Arc::new(d),
             Slot::Shared(a) => a,
+            // A borrowed lane cannot outlive the arena: its elements are copied, once.
+            Slot::Borrowed(Lane::I64(s)) => Arc::new(ColData::i64(s.to_vec())),
+            Slot::Borrowed(Lane::U8(s)) => Arc::new(ColData::u8(s.to_vec())),
             Slot::Dead => panic!("extract of a released column"),
         };
         term.cols.push(arc.clone());

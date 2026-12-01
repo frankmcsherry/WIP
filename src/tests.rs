@@ -1,4 +1,4 @@
-use crate::col::{ColData, Kind, Slab};
+use crate::col::{parcel, ColData, Kind};
 use crate::heap::{BoundsIn, Heap, Shape, TagsIn, V};
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ fn text(h: &mut Heap, rows: &[&str]) -> V {
     let mut bytes = Vec::new();
     for r in rows { bytes.extend_from_slice(r.as_bytes()); ends.push(bytes.len() as i64); }
     let b = h.leaf(ColData::u8(bytes));
-    h.list(BoundsIn::Ends(ColData::i64(ends)), b)
+    h.list(BoundsIn::Ends(ColData::i64(ends).into()), b)
 }
 
 /// rows of `(Int, Text, Sum[Unit, Int, (Int, Text)])`; `seed` varies the content.
@@ -143,7 +143,7 @@ fn empty_values_have_zero_rows_and_gather() {
 }
 
 #[test]
-fn slab_lanes_hydrate_a_value_without_copying() {
+fn lanes_hydrate_a_value_without_copying() {
     // One buffer of words: an Int column of 3, then Text row ends (3), then 11 bytes of text.
     let mut words = vec![0i64; 3 + 3 + 2];
     words[0..3].copy_from_slice(&[10, 20, 30]);
@@ -151,30 +151,57 @@ fn slab_lanes_hydrate_a_value_without_copying() {
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words[6..8]);
     bytes[..11].copy_from_slice(b"helloworld!");
     let ptr = words.as_ptr();
-    let mut cols = Slab::parcel(words, &[(Kind::I64, 0..3, 3), (Kind::I64, 3..6, 3), (Kind::U8, 6..8, 11)]).into_iter();
-    let (ints_c, ends_c, bytes_c) = (cols.next().unwrap(), cols.next().unwrap(), cols.next().unwrap());
-    assert_eq!(ints_c.i64s().as_ptr(), ptr, "the lane reads the input buffer itself");
+    let term = {
+        let mut lanes = parcel(&mut words, &[(Kind::I64, 0..3, 3), (Kind::I64, 3..6, 3), (Kind::U8, 6..8, 11)]).into_iter();
+        let (ints_l, ends_l, bytes_l) = (lanes.next().unwrap(), lanes.next().unwrap(), lanes.next().unwrap());
 
+        let mut h = Heap::new();
+        let n = h.leaf(ints_l);
+        let b = h.leaf(bytes_l);
+        let t = h.list(BoundsIn::Ends(ends_l.into()), b);
+        let v = h.prod([n, t]);
+        let x = h.share(&v);
+        let f = h.field(x, 0);
+        assert_eq!(h.leaf_i64s(&f).as_ptr(), ptr, "the leaf reads the input buffer itself");
+        h.release(f);
+        assert_eq!(h.show_row(&v, 0), "(10, [b104, b101, b108, b108, b111])");
+        assert_eq!(h.show_row(&v, 1), "(20, [])");
+        assert_eq!(h.show_row(&v, 2), "(30, [b119, b111, b114, b108, b100, b33])");
+
+        // Extract copies the borrowed lanes it reaches, so the term outlives the buffer's borrow.
+        let keep = h.share(&v);
+        let term = h.extract(keep);
+        h.release(v);
+        term
+    };
     let mut h = Heap::new();
-    let n = h.leaf_shared(ints_c);
-    let b = h.leaf_shared(bytes_c);
-    let ends = Arc::try_unwrap(ends_c).ok().expect("unique");
-    let t = h.list(BoundsIn::Ends(ends), b);
-    let v = h.prod([n, t]);
-    assert_eq!(h.show_row(&v, 0), "(10, [b104, b101, b108, b108, b111])");
-    assert_eq!(h.show_row(&v, 1), "(20, [])");
+    let v = h.import(&term);
     assert_eq!(h.show_row(&v, 2), "(30, [b119, b111, b114, b108, b100, b33])");
+}
 
-    // A slab lane held alone is written in place: in the input buffer.
-    let f = h.field(v, 0);
-    let (f, wrote) = h.add_scalar(f, 1);
-    assert!(wrote);
-    assert_eq!(h.leaf_i64s(&f).as_ptr(), ptr);
-    assert_eq!(h.leaf_i64s(&f), &[11, 21, 31]);
+#[test]
+fn a_borrowed_lane_held_alone_is_written_in_the_input_buffer() {
+    let mut words = vec![1i64, 2, 3, 4];
+    {
+        let mut lanes = parcel(&mut words, &[(Kind::I64, 0..2, 2), (Kind::I64, 2..4, 2)]).into_iter();
+        let (a, b) = (lanes.next().unwrap(), lanes.next().unwrap());
+        let mut h = Heap::new();
+        let a = h.leaf(a);
+        let b = h.leaf(b);
+        let (a, wrote) = h.add_scalar(a, 10);
+        assert!(wrote, "a lane held alone is written in place");
+        let b2 = h.share(&b);
+        let (_, wrote) = h.add_scalar(b, 10);
+        assert!(!wrote, "a shared lane is copied, and the input is left alone");
+        h.release(a);
+        h.release(b2);
+    }
+    assert_eq!(words, vec![11, 12, 3, 4]);
 }
 
 #[test]
 #[should_panic(expected = "overlap")]
-fn slab_lanes_must_not_overlap() {
-    let _ = Slab::parcel(vec![0; 4], &[(Kind::I64, 0..3, 3), (Kind::I64, 2..4, 2)]);
+fn lanes_must_not_overlap() {
+    let mut words = vec![0i64; 4];
+    let _ = parcel(&mut words, &[(Kind::I64, 0..3, 3), (Kind::I64, 2..4, 2)]);
 }
