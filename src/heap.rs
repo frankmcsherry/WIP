@@ -141,6 +141,9 @@ pub struct Heap<'a> {
     pool_u8: Vec<Vec<u8>>,
     pool_u32: Vec<Vec<u32>>,
     pool_usize: Vec<Vec<usize>>,
+    /// Off: released buffers go back to the allocator, and every buffer is a fresh allocation.
+    /// For measuring what the pools are worth.
+    no_pools: bool,
 }
 
 /// A value outside any arena: its reachable headers, renumbered from zero, and its columns.
@@ -162,15 +165,19 @@ impl std::fmt::Debug for ColData {
 impl<'a> Heap<'a> {
     pub fn new() -> Self { Self::default() }
 
+    /// An arena that hands released buffers back to the allocator instead of pooling them.
+    pub fn without_pools() -> Self { Heap { no_pools: true, ..Self::default() } }
+
     // ---- pools -------------------------------------------------------------------------------
 
     fn take_i64(&mut self) -> Vec<i64> { self.pool_i64.pop().unwrap_or_default() }
     fn take_u8(&mut self) -> Vec<u8> { self.pool_u8.pop().unwrap_or_default() }
     fn take_u32(&mut self) -> Vec<u32> { self.pool_u32.pop().unwrap_or_default() }
     fn take_usize(&mut self) -> Vec<usize> { self.pool_usize.pop().unwrap_or_default() }
-    fn give_u32(&mut self, mut v: Vec<u32>) { v.clear(); self.pool_u32.push(v); }
-    fn give_usize(&mut self, mut v: Vec<usize>) { v.clear(); self.pool_usize.push(v); }
+    fn give_u32(&mut self, mut v: Vec<u32>) { if self.no_pools { return; } v.clear(); self.pool_u32.push(v); }
+    fn give_usize(&mut self, mut v: Vec<usize>) { if self.no_pools { return; } v.clear(); self.pool_usize.push(v); }
     fn give_col(&mut self, c: ColData) {
+        if self.no_pools { return; }
         match c.store {
             crate::col::Store::I64(mut v) => { v.clear(); if v.capacity() > 0 { self.pool_i64.push(v) } }
             crate::col::Store::U8(mut v) => { v.clear(); if v.capacity() > 0 { self.pool_u8.push(v) } }

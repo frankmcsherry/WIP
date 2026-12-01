@@ -3,16 +3,23 @@
 
 use corgi_flat::col::{parcel, ColData, Kind};
 use corgi_flat::heap::{BoundsIn, Heap, Shape, TagsIn, V};
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+#[cfg(not(feature = "mi"))]
+use std::alloc::System;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 struct Count;
 static N: AtomicU64 = AtomicU64::new(0);
+// The allocator under the counter: mimalloc (what DDIR uses) with `--features mi`, else the system's.
+#[cfg(feature = "mi")]
+static UNDER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(feature = "mi"))]
+static UNDER: System = System;
 unsafe impl GlobalAlloc for Count {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Relaxed); System.alloc(l) }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) { System.dealloc(p, l) }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 { N.fetch_add(1, Relaxed); System.realloc(p, l, n) }
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Relaxed); UNDER.alloc(l) }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) { UNDER.dealloc(p, l) }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 { N.fetch_add(1, Relaxed); UNDER.realloc(p, l, n) }
 }
 #[global_allocator]
 static A: Count = Count;
@@ -234,6 +241,19 @@ fn table_throughput() {
         allocs_f.push(n);
         h.release(g);
     }
+    let (best_np, allocs_np) = {
+        let mut h = Heap::without_pools();
+        let src = build_flat(&mut h);
+        let (mut best, mut allocs) = (f64::MAX, 0);
+        for _ in 0..if only.is_some() { 0 } else { reps } {
+            let t = Instant::now();
+            let (n, g) = count(|| h.gather(&[&src[0], &src[1]], &tags, &offs));
+            best = best.min(t.elapsed().as_secs_f64());
+            allocs = n;
+            h.release(g);
+        }
+        (best, allocs)
+    };
     // check equality of a few rows
     let g = h.gather(&[&src[0], &src[1]], &tags, &offs);
     for i in [0, 1, picks / 2, picks - 1] {
@@ -245,7 +265,8 @@ fn table_throughput() {
     println!("| | time (ms) | ns per row | allocations |");
     println!("|---|---:|---:|---:|");
     println!("| corgi 6131694 `gather_lanes` | {:.1} | {:.1} | {allocs_c} |", best_c * 1e3, best_c * 1e9 / picks as f64);
-    println!("| flat `Heap::gather` (runs 1..5) | {:.1} | {:.1} | {:?} |", best_f * 1e3, best_f * 1e9 / picks as f64, allocs_f);
+    println!("| flat `Heap::gather`, pools (runs 1..5) | {:.1} | {:.1} | {:?} |", best_f * 1e3, best_f * 1e9 / picks as f64, allocs_f);
+    println!("| flat `Heap::gather`, no pools | {:.1} | {:.1} | {allocs_np} |", best_np * 1e3, best_np * 1e9 / picks as f64);
     println!();
 }
 
