@@ -44,7 +44,6 @@ pub enum Tags {
 /// One header. Every field is an index or a count; a header owns nothing.
 #[derive(Clone, Copy, Debug)]
 pub enum Node {
-    Unit { rows: usize },
     /// `col` is an index into the column slots, or [`NONE`] for an empty leaf.
     Leaf { col: u32, kind: Kind },
     /// Children `kids[start .. start + n]`.
@@ -167,7 +166,7 @@ impl<'a> Heap<'a> {
     pub fn rows(&self, v: &V) -> usize { self.rows_of(v.0) }
     fn rows_of(&self, n: u32) -> usize {
         match self.nodes[n as usize] {
-            Node::Unit { rows } | Node::Prod { rows, .. } | Node::List { rows, .. } | Node::Sum { rows, .. } => rows,
+            Node::Prod { rows, .. } | Node::List { rows, .. } | Node::Sum { rows, .. } => rows,
             Node::Leaf { col, .. } => if col == NONE { 0 } else { self.col(col).len() },
         }
     }
@@ -205,7 +204,8 @@ impl<'a> Heap<'a> {
         (self.cols.len() - 1) as u32
     }
 
-    pub fn unit(&mut self, rows: usize) -> V { V(self.push(Node::Unit { rows })) }
+    /// The unit column: a product of no fields, which carries only its row count.
+    pub fn unit(&mut self, rows: usize) -> V { V(self.push(Node::Prod { rows, start: 0, n: 0 })) }
 
     /// A leaf over a column: owned (`ColData`), shared (`Col`), or borrowed from an input (`Lane`).
     pub fn leaf(&mut self, c: impl Into<ColIn<'a>>) -> V {
@@ -257,7 +257,6 @@ impl<'a> Heap<'a> {
     }
     fn empty_of(&mut self, shape: &Shape) -> u32 {
         match shape {
-            Shape::Unit => self.push(Node::Unit { rows: 0 }),
             Shape::Int => self.push(Node::Leaf { col: NONE, kind: Kind::I64 }),
             Shape::Byte => self.push(Node::Leaf { col: NONE, kind: Kind::U8 }),
             Shape::List(s) => {
@@ -295,7 +294,6 @@ impl<'a> Heap<'a> {
             *r -= 1;
             if *r > 0 { continue; }
             match self.nodes[n as usize] {
-                Node::Unit { .. } => {}
                 Node::Leaf { col, .. } => self.release_col(col),
                 Node::Prod { start, n, .. } => stack.extend_from_slice(&self.kids[start as usize..(start + n) as usize]),
                 Node::List { bounds, elems, .. } => {
@@ -376,7 +374,6 @@ impl<'a> Heap<'a> {
     fn gather_nodes(&mut self, ids: &[u32], tags: &[u32], offs: &[usize]) -> u32 {
         let rows = tags.len();
         match self.nodes[ids[0] as usize] {
-            Node::Unit { .. } => self.push(Node::Unit { rows }),
             Node::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(Node::Leaf { col: NONE, kind }); }
                 let d = match kind {
@@ -490,7 +487,6 @@ impl<'a> Heap<'a> {
     fn gather_spans(&mut self, ids: &[u32], tags: &[u32], sa: &[usize], sz: &[usize]) -> u32 {
         let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
         match self.nodes[ids[0] as usize] {
-            Node::Unit { .. } => self.push(Node::Unit { rows }),
             Node::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(Node::Leaf { col: NONE, kind }); }
                 let d = match kind {
@@ -674,7 +670,6 @@ impl<'a> Heap<'a> {
     fn extract_node(&mut self, n: u32, term: &mut Term, memo: &mut std::collections::HashMap<u32, u32>) -> u32 {
         if let Some(&m) = memo.get(&n) { return m; }
         let node = match self.nodes[n as usize] {
-            Node::Unit { rows } => Node::Unit { rows },
             Node::Leaf { col, kind } => Node::Leaf { col: self.extract_col(col, term), kind },
             Node::Prod { rows, start, n: k } => {
                 let mut tmp = Vec::new();
@@ -732,7 +727,6 @@ impl<'a> Heap<'a> {
         self.kids.extend(t.kids.iter().map(|k| k + nbase));
         for node in &t.nodes {
             let n = match *node {
-                Node::Unit { rows } => Node::Unit { rows },
                 Node::Leaf { col, kind } => Node::Leaf { col: cmap(col), kind },
                 Node::Prod { rows, start, n } => Node::Prod { rows, start: start + kbase, n },
                 Node::List { rows, bounds, elems } => Node::List {
@@ -776,7 +770,6 @@ impl<'a> Heap<'a> {
     fn show_node(&self, n: u32, i: usize, s: &mut String) {
         use std::fmt::Write;
         match self.nodes[n as usize] {
-            Node::Unit { .. } => s.push_str("()"),
             Node::Leaf { col, kind } => match kind {
                 Kind::I64 => write!(s, "{}", self.col(col).i64s()[i]).unwrap(),
                 Kind::U8 => write!(s, "b{}", self.col(col).u8s()[i]).unwrap(),
@@ -804,7 +797,6 @@ impl<'a> Heap<'a> {
 /// The shapes the spike needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shape {
-    Unit,
     Int,
     Byte,
     Prod(Vec<Shape>),

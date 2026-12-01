@@ -36,11 +36,11 @@ fn shapes() -> Vec<(&'static str, Shape, corgi::Shape)> {
     let ct = || C::List(Box::new(C::Int));
     vec![
         ("`Int`", Shape::Int, C::Int),
-        ("`Unit`", Shape::Unit, C::Unit),
+        ("`Unit`", Shape::Prod(vec![]), C::Unit),
         ("`(Int, Int)`", Shape::Prod(vec![Shape::Int, Shape::Int]), C::Prod(vec![C::Int, C::Int])),
         ("`Text = List(Int)`", ft(), ct()),
         ("`(Text, Text, Text)`", Shape::Prod(vec![ft(), ft(), ft()]), C::Prod(vec![ct(), ct(), ct()])),
-        ("`Option<Int>`", Shape::Sum(vec![Shape::Unit, Shape::Int]), C::Sum(vec![C::Unit, C::Int])),
+        ("`Option<Int>`", Shape::Sum(vec![Shape::Prod(vec![]), Shape::Int]), C::Sum(vec![C::Unit, C::Int])),
         (
             "enum of 8 × `(Int, Text)`",
             Shape::Sum((0..8).map(|_| Shape::Prod(vec![Shape::Int, ft()])).collect()),
@@ -57,9 +57,9 @@ fn shapes() -> Vec<(&'static str, Shape, corgi::Shape)> {
 /// A one-row value: list rows empty, sums in their first lane.
 fn one_row_flat(h: &mut Heap, s: &Shape) -> V {
     match s {
-        Shape::Unit => h.unit(1),
         Shape::Int => h.leaf(ColData::i64(vec![0])),
         Shape::Byte => h.leaf(ColData::u8(vec![0])),
+        Shape::Prod(ss) if ss.is_empty() => h.unit(1),
         Shape::Prod(ss) => { let ks: Vec<V> = ss.iter().map(|s| one_row_flat(h, s)).collect(); h.prod(ks) }
         Shape::List(e) => { let el = h.empty(e); h.list(BoundsIn::Ends(ColData::i64(vec![0]).into()), el) }
         Shape::Sum(ss) => {

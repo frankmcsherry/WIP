@@ -134,7 +134,7 @@ fn extract_copies_a_shared_header_once() {
 fn empty_values_have_zero_rows_and_gather() {
     let mut h = Heap::new();
     let text = Shape::List(Box::new(Shape::Byte));
-    let shape = Shape::Sum(vec![Shape::Unit, Shape::Prod(vec![Shape::Int, text.clone()]), text]);
+    let shape = Shape::Sum(vec![Shape::Prod(vec![]), Shape::Prod(vec![Shape::Int, text.clone()]), text]);
     let e = h.empty(&shape);
     assert_eq!(h.rows(&e), 0);
     assert_eq!(h.headers(), shape.headers());
