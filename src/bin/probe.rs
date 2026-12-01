@@ -241,19 +241,6 @@ fn table_throughput() {
         allocs_f.push(n);
         h.release(g);
     }
-    let (best_np, allocs_np) = {
-        let mut h = Heap::without_pools();
-        let src = build_flat(&mut h);
-        let (mut best, mut allocs) = (f64::MAX, 0);
-        for _ in 0..if only.is_some() { 0 } else { reps } {
-            let t = Instant::now();
-            let (n, g) = count(|| h.gather(&[&src[0], &src[1]], &tags, &offs));
-            best = best.min(t.elapsed().as_secs_f64());
-            allocs = n;
-            h.release(g);
-        }
-        (best, allocs)
-    };
     // check equality of a few rows
     let g = h.gather(&[&src[0], &src[1]], &tags, &offs);
     for i in [0, 1, picks / 2, picks - 1] {
@@ -265,8 +252,7 @@ fn table_throughput() {
     println!("| | time (ms) | ns per row | allocations |");
     println!("|---|---:|---:|---:|");
     println!("| corgi 6131694 `gather_lanes` | {:.1} | {:.1} | {allocs_c} |", best_c * 1e3, best_c * 1e9 / picks as f64);
-    println!("| flat `Heap::gather`, pools (runs 1..5) | {:.1} | {:.1} | {:?} |", best_f * 1e3, best_f * 1e9 / picks as f64, allocs_f);
-    println!("| flat `Heap::gather`, no pools | {:.1} | {:.1} | {allocs_np} |", best_np * 1e3, best_np * 1e9 / picks as f64);
+    println!("| flat `Heap::gather` (runs 1..5) | {:.1} | {:.1} | {:?} |", best_f * 1e3, best_f * 1e9 / picks as f64, allocs_f);
     println!();
 }
 
