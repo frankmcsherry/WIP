@@ -20,11 +20,17 @@
 //! finds unique. This is the same rule corgi applies today with `Arc::get_mut` on leaves, moved to
 //! the header counts.
 
-use crate::col::{Col, ColData, Kind, Lane};
+use crate::by_kind;
+use crate::col::{Col, ColData, ColRef, Elem, Kind, Lane};
 use std::sync::Arc;
 
 /// A column index meaning "no column": an empty leaf, which needs no buffer.
 pub const NONE: usize = usize::MAX;
+
+/// A gather position that names no row: a miss. Any position past a source's rows is one, and
+/// reads as the default: zero for a leaf, the empty list, lane 0's default for a sum. Misses
+/// survive routes and their composition. Stored in a positions column as -1.
+pub const MISS: usize = usize::MAX;
 
 /// How a list's rows partition its elements.
 #[derive(Clone, Copy, Debug)]
@@ -82,28 +88,6 @@ enum Slot<'a> {
     Borrowed(Lane<'a>),
     /// Released; its buffer, if it owned one, was dropped.
     Dead,
-}
-
-/// A column's elements, read-only, wherever they live.
-#[derive(Clone, Copy)]
-pub enum ColRef<'s> {
-    I64(&'s [i64]),
-    U8(&'s [u8]),
-}
-
-impl<'s> ColRef<'s> {
-    pub fn i64s(self) -> &'s [i64] { match self { ColRef::I64(s) => s, _ => panic!("column is not i64") } }
-    pub fn u8s(self) -> &'s [u8] { match self { ColRef::U8(s) => s, _ => panic!("column is not u8") } }
-    pub fn len(self) -> usize { match self { ColRef::I64(s) => s.len(), ColRef::U8(s) => s.len() } }
-    pub fn is_empty(self) -> bool { self.len() == 0 }
-}
-
-fn col_prefix(d: &ColData, n: usize) -> ColData {
-    match d.kind() { Kind::I64 => ColData::i64(d.i64s()[..n].to_vec()), Kind::U8 => ColData::u8(d.u8s()[..n].to_vec()) }
-}
-
-fn col_ref(d: &ColData) -> ColRef<'_> {
-    match d.kind() { Kind::I64 => ColRef::I64(d.i64s()), Kind::U8 => ColRef::U8(d.u8s()) }
 }
 
 /// A column as handed to [`Heap::leaf`] or as list ends: owned, shared, or borrowed.
@@ -195,10 +179,9 @@ impl<'a> Heap<'a> {
 
     pub fn col(&self, c: usize) -> ColRef<'_> {
         match &self.cols[c] {
-            Slot::Local(d) => col_ref(d),
-            Slot::Shared(a) => col_ref(a),
-            Slot::Borrowed(Lane::I64(s)) => ColRef::I64(s),
-            Slot::Borrowed(Lane::U8(s)) => ColRef::U8(s),
+            Slot::Local(d) => d.view(),
+            Slot::Shared(a) => a.view(),
+            Slot::Borrowed(l) => l.view(),
             Slot::Dead => panic!("read of a released column"),
         }
     }
@@ -278,8 +261,7 @@ impl<'a> Heap<'a> {
     }
     fn empty_of(&mut self, shape: &Shape) -> usize {
         match shape {
-            Shape::Int => self.push(0, NodeKind::Leaf { col: NONE, kind: Kind::I64 }),
-            Shape::Byte => self.push(0, NodeKind::Leaf { col: NONE, kind: Kind::U8 }),
+            Shape::Leaf(kind) => self.push(0, NodeKind::Leaf { col: NONE, kind: *kind }),
             Shape::List(s) => {
                 let elems = self.empty_of(s);
                 self.push(0, NodeKind::List { bounds: Bounds::Stride { k: 0 }, elems })
@@ -354,6 +336,12 @@ impl<'a> Heap<'a> {
         self.release_node(positions);
     }
 
+    fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {
+        let rows = xs.len();
+        let col = self.push_col(Slot::Local(ColData::i64(xs)));
+        self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 })
+    }
+
     fn positions_of(&self, positions: usize) -> Vec<usize> {
         let NodeKind::Leaf { col, .. } = self.hdrs[positions].kind else { unreachable!("positions are a leaf") };
         if col == NONE { Vec::new() } else { self.col(col).i64s().iter().map(|&p| p as usize).collect() }
@@ -370,9 +358,11 @@ impl<'a> Heap<'a> {
                 self.gather_nodes(&[base], &vec![0; rows], &offs)
             }
             NodeKind::Select { base: b, positions: inner } => {
-                // The composed positions: the inner route's positions, read at these.
-                let offs = self.positions_of(positions);
-                let composed = self.gather_nodes(&[inner], &vec![0; rows], &offs);
+                // The composed positions: the inner route's positions, read at these. A miss in
+                // either stays a miss.
+                let (outer, inner_at) = (self.positions_of(positions), self.positions_of(inner));
+                let at: Vec<i64> = outer.iter().map(|&p| inner_at.get(p).map_or(-1, |&q| q as i64)).collect();
+                let composed = self.push_leaf_i64(at);
                 self.hdrs[b].refs += 1;
                 self.push(rows, NodeKind::Select { base: b, positions: composed })
             }
@@ -426,8 +416,8 @@ impl<'a> Heap<'a> {
         match &mut self.cols[col] {
             Slot::Local(d) => Some(d.i64s_mut()),
             Slot::Shared(a) => Arc::get_mut(a).map(|d| d.i64s_mut()),
-            Slot::Borrowed(Lane::I64(s)) => Some(&mut **s),
-            Slot::Borrowed(Lane::U8(_)) | Slot::Dead => None,
+            Slot::Borrowed(l) => i64::of_lane_mut(l),
+            Slot::Dead => None,
         }
     }
 
@@ -512,11 +502,12 @@ impl<'a> Heap<'a> {
         if let Some((base, positions)) = self.peek(&v) {
             let NodeKind::List { bounds, .. } = self.hdrs[base].kind else { panic!("len of a non-list") };
             let at = self.positions_of(positions);
+            let base_rows = self.hdrs[base].rows;
             let out: Vec<i64> = match bounds {
-                Bounds::Stride { k } => vec![k as i64; at.len()],
+                Bounds::Stride { k } => at.iter().map(|&r| if r < base_rows { k as i64 } else { 0 }).collect(),
                 Bounds::Ends { col } => {
                     let e = self.col(col).i64s();
-                    at.iter().map(|&r| e[r] - if r == 0 { 0 } else { e[r - 1] }).collect()
+                    at.iter().map(|&r| if r >= base_rows { 0 } else { e[r] - if r == 0 { 0 } else { e[r - 1] } }).collect()
                 }
             };
             self.release(v);
@@ -631,7 +622,7 @@ impl<'a> Heap<'a> {
             Slot::Local(d) => d.truncate(n),
             Slot::Shared(a) => match Arc::get_mut(a) {
                 Some(d) => d.truncate(n),
-                None => { let d = col_prefix(a, n); self.cols[col] = Slot::Local(d); }
+                None => { let d = a.view().prefix(n); self.cols[col] = Slot::Local(d); }
             },
             Slot::Borrowed(l) => l.truncate(n),
             Slot::Dead => unreachable!("a live column"),
@@ -729,7 +720,8 @@ impl<'a> Heap<'a> {
         // One source, not a leaf: a route over it, holding the positions, rather than a copy.
         if let [src] = srcs {
             if !matches!(self.hdrs[src.0].kind, NodeKind::Leaf { .. }) {
-                let positions = self.leaf(ColData::i64(offs.iter().map(|&o| o as i64).collect()));
+                let rows = self.hdrs[src.0].rows;
+                let positions = self.leaf(ColData::i64(offs.iter().map(|&o| if o < rows { o as i64 } else { -1 }).collect()));
                 let out = self.route(src.0, positions.0);
                 self.release(positions);
                 return V(out);
@@ -759,26 +751,16 @@ impl<'a> Heap<'a> {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
-                let d = match kind {
-                    Kind::I64 => {
-                        let mut out = Vec::with_capacity(rows);
-                        self.with_leaves(ids, |c| c.i64s(), |srcs| {
-                            // One source: read the positions alone, not the tags.
-                            if let [src] = srcs { out.extend(offs.iter().map(|&o| src[o])) }
-                            else { out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o])) }
-                        });
-                        ColData::i64(out)
-                    }
-                    Kind::U8 => {
-                        let mut out = Vec::with_capacity(rows);
-                        self.with_leaves(ids, |c| c.u8s(), |srcs| {
-                            // One source: read the positions alone, not the tags.
-                            if let [src] = srcs { out.extend(offs.iter().map(|&o| src[o])) }
-                            else { out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o])) }
-                        });
-                        ColData::u8(out)
-                    }
-                };
+                // A position past a source's rows is a miss, and reads as the default (zero).
+                let d = by_kind!(kind, T => {
+                    let mut out: Vec<T> = Vec::with_capacity(rows);
+                    self.with_leaves(ids, |c| c.get::<T>(), |srcs| {
+                        // One source: read the positions alone, not the tags.
+                        if let [src] = srcs { out.extend(offs.iter().map(|&o| src.get(o).copied().unwrap_or_default())) }
+                        else { out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t].get(o).copied().unwrap_or_default())) }
+                    });
+                    ColData::new(out)
+                });
                 let col = self.push_col(Slot::Local(d));
                 self.push(rows, NodeKind::Leaf { col, kind })
             }
@@ -801,12 +783,34 @@ impl<'a> Heap<'a> {
             NodeKind::List { .. } => {
                 // Each picked row is a span of one row; lists gather spans, so that a row's
                 // elements are copied as one range at every level below.
-                let mut sa = Vec::new();
-                let mut sz = Vec::new();
-                sa.extend_from_slice(offs);
-                sz.extend(offs.iter().map(|o| o + 1));
-                
-                self.gather_spans(ids, tags, &sa, &sz)
+                let misses = tags.iter().zip(offs).any(|(&t, &o)| o >= self.hdrs[ids[t]].rows);
+                if !misses {
+                    let sa = offs.to_vec();
+                    let sz: Vec<usize> = offs.iter().map(|o| o + 1).collect();
+                    return self.gather_spans(ids, tags, &sa, &sz);
+                }
+                // With misses: a missed row is an empty list. Each row's elements are gathered as
+                // one span, and the row ends are built here.
+                let eids: Vec<usize> = ids.iter().map(|&s| match self.hdrs[s].kind {
+                    NodeKind::List { elems, .. } => elems,
+                    _ => panic!("gather: shape mismatch"),
+                }).collect();
+                let (mut et, mut ea, mut ez) = (Vec::new(), Vec::new(), Vec::new());
+                let mut ends = Vec::with_capacity(rows);
+                let mut acc = 0i64;
+                for (&t, &o) in tags.iter().zip(offs) {
+                    if o < self.hdrs[ids[t]].rows {
+                        let (a, z) = self.span(ids[t], o);
+                        et.push(t);
+                        ea.push(a);
+                        ez.push(z);
+                        acc += (z - a) as i64;
+                    }
+                    ends.push(acc);
+                }
+                let elems = self.gather_spans(&eids, &et, &ea, &ez);
+                let col = self.push_col(Slot::Local(ColData::i64(ends)));
+                self.push(rows, NodeKind::List { bounds: Bounds::Ends { col }, elems })
             }
             NodeKind::Sum { n, .. } => {
                 // Each row's lane and offset in its source, then rows grouped by lane (a counting
@@ -877,22 +881,13 @@ impl<'a> Heap<'a> {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
-                let d = match kind {
-                    Kind::I64 => {
-                        let mut out = Vec::with_capacity(rows);
-                        self.with_leaves(ids, |c| c.i64s(), |srcs| {
-                            for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
-                        });
-                        ColData::i64(out)
-                    }
-                    Kind::U8 => {
-                        let mut out = Vec::with_capacity(rows);
-                        self.with_leaves(ids, |c| c.u8s(), |srcs| {
-                            for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
-                        });
-                        ColData::u8(out)
-                    }
-                };
+                let d = by_kind!(kind, T => {
+                    let mut out: Vec<T> = Vec::with_capacity(rows);
+                    self.with_leaves(ids, |c| c.get::<T>(), |srcs| {
+                        for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
+                    });
+                    ColData::new(out)
+                });
                 let col = self.push_col(Slot::Local(d));
                 self.push(rows, NodeKind::Leaf { col, kind })
             }
@@ -1022,6 +1017,8 @@ impl<'a> Heap<'a> {
     /// Row `o` of sum header `n`: its lane and its offset in that lane.
     fn lane_at(&self, n: usize, o: usize) -> (usize, usize) {
         let NodeKind::Sum { tags, .. } = self.hdrs[n].kind else { panic!("gather: shape mismatch") };
+        // A miss is lane 0, missed again there, so it reads as that lane's default.
+        if o >= self.hdrs[n].rows { return (0, MISS); }
         match tags {
             Tags::Const { tag } => (tag, o),
             Tags::Column { tags, offs } => (self.col(tags).u8s()[o] as usize, self.col(offs).i64s()[o] as usize),
@@ -1052,8 +1049,7 @@ impl<'a> Heap<'a> {
             Slot::Local(d) => Arc::new(d),
             Slot::Shared(a) => a,
             // A borrowed lane cannot outlive the arena: its elements are copied, once.
-            Slot::Borrowed(Lane::I64(s)) => Arc::new(ColData::i64(s.to_vec())),
-            Slot::Borrowed(Lane::U8(s)) => Arc::new(ColData::u8(s.to_vec())),
+            Slot::Borrowed(l) => Arc::new(l.view().prefix(l.len())),
             Slot::Dead => panic!("extract of a released column"),
         };
         term.cols.push(arc.clone());
@@ -1159,8 +1155,15 @@ impl<'a> Heap<'a> {
     fn plain_of(&self, n: usize) -> Plain {
         let h = self.hdrs[n];
         match h.kind {
-            NodeKind::Leaf { col, kind: Kind::I64 } => Plain::Ints(if col == NONE { Vec::new() } else { self.col(col).i64s().to_vec() }),
-            NodeKind::Leaf { col, kind: Kind::U8 } => Plain::Ints(if col == NONE { Vec::new() } else { self.col(col).u8s().iter().map(|&b| b as i64).collect() }),
+            NodeKind::Leaf { col, kind } => match (col == NONE, kind) {
+                (true, Kind::F64) => Plain::Floats(Vec::new()),
+                (true, _) => Plain::Ints(Vec::new()),
+                (false, _) => match self.col(col) {
+                    ColRef::I64(s) => Plain::Ints(s.to_vec()),
+                    ColRef::U8(s) => Plain::Ints(s.iter().map(|&b| b as i64).collect()),
+                    ColRef::F64(s) => Plain::Floats(s.iter().map(|x| x.to_bits()).collect()),
+                },
+            },
             NodeKind::Prod { start, n } => Plain::Tuple(self.kids[start..start + n].iter().map(|&k| self.plain_of(k)).collect()),
             NodeKind::List { bounds, elems } => {
                 let ends = match bounds {
@@ -1184,9 +1187,10 @@ impl<'a> Heap<'a> {
         use std::fmt::Write;
         match self.hdrs[n].kind {
             NodeKind::Select { base, positions } => self.show_node(base, self.positions_of(positions)[i], s),
-            NodeKind::Leaf { col, kind } => match kind {
-                Kind::I64 => write!(s, "{}", self.col(col).i64s()[i]).unwrap(),
-                Kind::U8 => write!(s, "b{}", self.col(col).u8s()[i]).unwrap(),
+            NodeKind::Leaf { col, .. } => match self.col(col) {
+                ColRef::I64(c) => write!(s, "{}", c[i]).unwrap(),
+                ColRef::U8(c) => write!(s, "b{}", c[i]).unwrap(),
+                ColRef::F64(c) => write!(s, "{:?}", c[i]).unwrap(),
             },
             NodeKind::Prod { start, n: k, .. } => {
                 s.push('(');
@@ -1212,6 +1216,8 @@ impl<'a> Heap<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plain {
     Ints(Vec<i64>),
+    /// Floats by their bits, so that equal means identical.
+    Floats(Vec<u64>),
     List(Vec<usize>, Box<Plain>),
     Tuple(Vec<Plain>),
 }
@@ -1220,7 +1226,8 @@ impl Plain {
     /// Rows `at` of this value.
     fn pick(&self, at: &[usize]) -> Plain {
         match self {
-            Plain::Ints(xs) => Plain::Ints(at.iter().map(|&i| xs[i]).collect()),
+            Plain::Ints(xs) => Plain::Ints(at.iter().map(|&i| xs.get(i).copied().unwrap_or_default()).collect()),
+            Plain::Floats(xs) => Plain::Floats(at.iter().map(|&i| xs.get(i).copied().unwrap_or_default()).collect()),
             Plain::Tuple(fs) => Plain::Tuple(fs.iter().map(|f| f.pick(at)).collect()),
             Plain::List(ends, inner) => {
                 let (mut out, mut picks) = (Vec::new(), Vec::new());
@@ -1238,8 +1245,8 @@ impl Plain {
 /// The shapes the spike needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shape {
-    Int,
-    Byte,
+    /// A leaf, by its storage.
+    Leaf(Kind),
     Prod(Vec<Shape>),
     Sum(Vec<Shape>),
     List(Box<Shape>),

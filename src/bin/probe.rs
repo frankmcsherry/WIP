@@ -32,23 +32,23 @@ fn count<R>(f: impl FnOnce() -> R) -> (u64, R) {
 
 fn shapes() -> Vec<(&'static str, Shape, corgi::Shape)> {
     use corgi::Shape as C;
-    let ft = || Shape::List(Box::new(Shape::Int));
+    let ft = || Shape::List(Box::new(Shape::Leaf(Kind::I64)));
     let ct = || C::List(Box::new(C::Int));
     vec![
-        ("`Int`", Shape::Int, C::Int),
+        ("`Int`", Shape::Leaf(Kind::I64), C::Int),
         ("`Unit`", Shape::Prod(vec![]), C::Unit),
-        ("`(Int, Int)`", Shape::Prod(vec![Shape::Int, Shape::Int]), C::Prod(vec![C::Int, C::Int])),
+        ("`(Int, Int)`", Shape::Prod(vec![Shape::Leaf(Kind::I64), Shape::Leaf(Kind::I64)]), C::Prod(vec![C::Int, C::Int])),
         ("`Text = List(Int)`", ft(), ct()),
         ("`(Text, Text, Text)`", Shape::Prod(vec![ft(), ft(), ft()]), C::Prod(vec![ct(), ct(), ct()])),
-        ("`Option<Int>`", Shape::Sum(vec![Shape::Prod(vec![]), Shape::Int]), C::Sum(vec![C::Unit, C::Int])),
+        ("`Option<Int>`", Shape::Sum(vec![Shape::Prod(vec![]), Shape::Leaf(Kind::I64)]), C::Sum(vec![C::Unit, C::Int])),
         (
             "enum of 8 × `(Int, Text)`",
-            Shape::Sum((0..8).map(|_| Shape::Prod(vec![Shape::Int, ft()])).collect()),
+            Shape::Sum((0..8).map(|_| Shape::Prod(vec![Shape::Leaf(Kind::I64), ft()])).collect()),
             C::Sum((0..8).map(|_| C::Prod(vec![C::Int, ct()])).collect()),
         ),
         (
             "enum of 8 × enum of 4 × `(Int, Text)`",
-            Shape::Sum((0..8).map(|_| Shape::Sum((0..4).map(|_| Shape::Prod(vec![Shape::Int, ft()])).collect())).collect()),
+            Shape::Sum((0..8).map(|_| Shape::Sum((0..4).map(|_| Shape::Prod(vec![Shape::Leaf(Kind::I64), ft()])).collect())).collect()),
             C::Sum((0..8).map(|_| C::Sum((0..4).map(|_| C::Prod(vec![C::Int, ct()])).collect())).collect()),
         ),
     ]
@@ -57,8 +57,9 @@ fn shapes() -> Vec<(&'static str, Shape, corgi::Shape)> {
 /// A one-row value: list rows empty, sums in their first lane.
 fn one_row_flat(h: &mut Heap, s: &Shape) -> V {
     match s {
-        Shape::Int => h.leaf(ColData::i64(vec![0])),
-        Shape::Byte => h.leaf(ColData::u8(vec![0])),
+        Shape::Leaf(Kind::I64) => h.leaf(ColData::i64(vec![0])),
+        Shape::Leaf(Kind::U8) => h.leaf(ColData::u8(vec![0])),
+        Shape::Leaf(Kind::F64) => h.leaf(ColData::f64(vec![0.0])),
         Shape::Prod(ss) if ss.is_empty() => h.unit(1),
         Shape::Prod(ss) => { let ks: Vec<V> = ss.iter().map(|s| one_row_flat(h, s)).collect(); h.prod(ks) }
         Shape::List(e) => { let el = h.empty(e); h.list(BoundsIn::Ends(ColData::i64(vec![0]).into()), el) }

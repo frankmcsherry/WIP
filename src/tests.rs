@@ -115,6 +115,45 @@ fn a_route_of_a_route_composes_and_resolving_rewrites_in_place() {
 }
 
 #[test]
+fn a_gather_miss_reads_as_the_default() {
+    // Positions 9 and 99 name no row of a five-row value: they read as (0, [], lane 0's ()).
+    for routes in [false, true] {
+        let mut h = if routes { Heap::new() } else { Heap::without_routes() };
+        let s = sample(&mut h, 1);
+        let g = h.gather(&[&s], &[0; 4], &[9, 0, 99, 3]);
+        h.flat(&g);
+        assert_eq!(h.show_row(&g, 0), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&g, 1), h.show_row(&s, 0));
+        assert_eq!(h.show_row(&g, 2), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&g, 3), h.show_row(&s, 3));
+        // Through two sources, and through a route of a route.
+        let s2 = sample(&mut h, 5);
+        let g2 = h.gather(&[&s, &s2], &[1, 0], &[7, 2]);
+        assert_eq!(h.show_row(&g2, 0), "(0, [], #0 ())");
+        let r = h.gather(&[&s], &[0; 2], &[42, 1]);
+        let rr = h.gather(&[&r], &[0; 3], &[1, 0, 5]);
+        h.flat(&rr);
+        assert_eq!(h.show_row(&rr, 1), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&rr, 2), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&rr, 0), h.show_row(&s, 1));
+    }
+}
+
+#[test]
+fn floats_gather_and_travel() {
+    let mut words = vec![0i64; 3];
+    bytemuck::cast_slice_mut::<i64, f64>(&mut words).copy_from_slice(&[1.5, -0.0, f64::NAN]);
+    let mut lanes = parcel(&mut words, &[(Kind::F64, 0..3, 3)]).into_iter();
+    let mut h = Heap::new();
+    let f = h.leaf(lanes.next().unwrap());
+    let g = h.gather(&[&f], &[0; 4], &[2, 0, 1, 7]);
+    let term = h.extract(g);
+    let mut j = Heap::new();
+    let v = j.import(&term);
+    assert_eq!(j.plain(&v), crate::heap::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
+}
+
+#[test]
 fn in_place_only_when_unique() {
     let mut h = Heap::new();
     let a = ints(&mut h, &[1, 2, 3]);
@@ -192,8 +231,8 @@ fn extract_copies_a_shared_header_once() {
 #[test]
 fn empty_values_have_zero_rows_and_gather() {
     let mut h = Heap::new();
-    let text = Shape::List(Box::new(Shape::Byte));
-    let shape = Shape::Sum(vec![Shape::Prod(vec![]), Shape::Prod(vec![Shape::Int, text.clone()]), text]);
+    let text = Shape::List(Box::new(Shape::Leaf(Kind::U8)));
+    let shape = Shape::Sum(vec![Shape::Prod(vec![]), Shape::Prod(vec![Shape::Leaf(Kind::I64), text.clone()]), text]);
     let e = h.empty(&shape);
     assert_eq!(h.rows(&e), 0);
     assert_eq!(h.headers(), shape.headers());
