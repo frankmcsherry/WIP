@@ -6,8 +6,8 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::col::{key, ColData, Kind, Lane};
-use crate::heap::{Heap, NodeKind, Slot, NONE, V};
+use crate::col::{key, Affine, ColData, ColRef, Kind, Lane};
+use crate::heap::{Ends, Heap, NodeKind, Slot, NONE, V};
 use std::sync::Arc;
 
 /// The family's ops, as programs name them.
@@ -317,6 +317,18 @@ impl<'a> Heap<'a> {
         out
     }
 
+    /// The order of row pairs of leaves `a` and `b`, whose rows are the element ranges `ra` and
+    /// `rb` give, compared as slices: when both are stored as `u8` or both as `i64`, else `None`.
+    /// The storages and the row ends are matched once, and each pair is one slice comparison.
+    fn row_signs(&self, a: usize, b: usize, ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
+        let col = |n: usize| match self.hdrs[n].kind { NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)), _ => None };
+        match (col(a)?, col(b)?) {
+            (ColRef::U8(x), ColRef::U8(y)) => Some(by_ends(x, y, ra, rb, ia, ib)),
+            (ColRef::I64(x), ColRef::I64(y)) => Some(by_ends(x, y, ra, rb, ia, ib)),
+            _ => None,
+        }
+    }
+
     /// The structural order of row pairs: for each `k`, the sign of comparing row `ia[k]` of node
     /// `a` with row `ib[k]` of node `b` (`-1`, `0`, `1`). Leaves compare by value (floats by their
     /// keys); products field by field; lists element by element, then by length; sums by tag,
@@ -331,6 +343,8 @@ impl<'a> Heap<'a> {
                 let out = if kind == Kind::F64 {
                     let (x, y) = (self.floats(&va), self.floats(&vb));
                     ia.iter().zip(ib).map(|(&i, &j)| key(x[i]).cmp(&key(y[j])) as i8).collect()
+                } else if let Some(out) = self.row_signs(a, b, Ends::stride(1, self.hdrs[a].rows), Ends::stride(1, self.hdrs[b].rows), ia, ib) {
+                    out
                 } else {
                     let (x, y) = (self.ints(&va), self.ints(&vb));
                     ia.iter().zip(ib).map(|(&i, &j)| x[i].cmp(&y[j]) as i8).collect()
@@ -352,6 +366,11 @@ impl<'a> Heap<'a> {
             }
             NodeKind::List { elems: ea, .. } => {
                 let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
+                // Lists of leaves stored alike: each pair of rows compared as two slices.
+                self.flat_node(ea);
+                self.flat_node(eb);
+                let (ra, rb) = (self.ends(a), self.ends(b));
+                if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
                 let spans: Vec<((usize, usize), (usize, usize))> = ia.iter().zip(ib).map(|(&i, &j)| (self.span(a, i), self.span(b, j))).collect();
                 // Element pairs up to the shorter row, with the pair each belongs to.
                 let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
@@ -388,5 +407,21 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Select { .. } => unreachable!("resolved above"),
         }
+    }
+}
+
+/// Pairs of rows of `x` and `y` compared as slices, rows given by row ends `ra` and `rb`: one
+/// loop for each pairing of row-end storages.
+fn by_ends<T: Ord>(x: &[T], y: &[T], ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+    fn go<T: Ord>(x: &[T], y: &[T], sa: impl Fn(usize) -> (usize, usize), sb: impl Fn(usize) -> (usize, usize), ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        ia.iter().zip(ib).map(|(&i, &j)| { let ((a0, a1), (b0, b1)) = (sa(i), sb(j)); x[a0..a1].cmp(&y[b0..b1]) as i8 }).collect()
+    }
+    fn col(e: &[i64]) -> impl Fn(usize) -> (usize, usize) + '_ { move |r| (if r == 0 { 0 } else { e[r - 1] as usize }, e[r] as usize) }
+    fn aff(f: Affine) -> impl Fn(usize) -> (usize, usize) { move |r| (if r == 0 { 0 } else { f.at(r - 1) as usize }, f.at(r) as usize) }
+    match (ra, rb) {
+        (Ends::Col(p), Ends::Col(q)) => go(x, y, col(p), col(q), ia, ib),
+        (Ends::Col(p), Ends::Affine(q)) => go(x, y, col(p), aff(q), ia, ib),
+        (Ends::Affine(p), Ends::Col(q)) => go(x, y, aff(p), col(q), ia, ib),
+        (Ends::Affine(p), Ends::Affine(q)) => go(x, y, aff(p), aff(q), ia, ib),
     }
 }

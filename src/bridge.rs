@@ -168,7 +168,11 @@ pub fn is_int(v: &Value) -> bool { matches!(corgi::shape_of_value(v), Shape::Int
 /// A corgi value, built into the arena.
 pub fn to_flat(h: &mut Heap, v: &Value) -> V {
     match v {
-        Value::Prim(_) if is_int(v) => h.leaf(ColData::i64(v.as_i64("to_flat").unwrap().into_owned())),
+        // Integers keep their storage: corgi's byte leaves (text) stay bytes.
+        Value::Prim(_) if is_int(v) => match v.as_i64("to_flat").unwrap() {
+            std::borrow::Cow::Borrowed(x) => h.leaf(ColData::i64(x.to_vec())),
+            std::borrow::Cow::Owned(x) => h.leaf(ColData::u8(x.into_iter().map(|b| b as u8).collect())),
+        },
         Value::Prim(_) => h.leaf(ColData::f64(v.as_f64("to_flat").unwrap())),
         Value::Unit(n) => h.unit(*n),
         Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| to_flat(h, f)).collect(); h.prod(fs) }

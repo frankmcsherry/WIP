@@ -85,9 +85,8 @@ impl<'a> Heap<'a> {
     /// compare across them; the merge is then one pass over the words.
     pub fn survey(&mut self, a: &V, b: &V) -> Vec<Run> {
         let (na, nb) = (self.hdrs[a.0].rows, self.hdrs[b.0].rows);
-        let tags: Vec<usize> = std::iter::repeat_n(0, na).chain(std::iter::repeat_n(1, nb)).collect();
-        let offs: Vec<usize> = (0..na).chain(0..nb).collect();
-        let both = self.gather_copy(&[a, b], &tags, &offs);
+        // Two spans, one per side, so leaves copy as two ranges.
+        let both = V(self.gather_spans(&[a.0, b.0], &[0, 1], &[0, 0], &[na, nb]));
         let mut cols = Vec::new();
         self.key_cols(both.0, &mut cols, true);
         let words = if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
@@ -198,9 +197,7 @@ impl<'a> Heap<'a> {
             hc = Some(c);
         } else {
             let (nn, hn) = (self.hdrs[nel].rows, self.hdrs[hel].rows);
-            let tags: Vec<usize> = std::iter::repeat_n(0, nn).chain(std::iter::repeat_n(1, hn)).collect();
-            let offs: Vec<usize> = (0..nn).chain(0..hn).collect();
-            let both = self.gather_copy(&[&V(nel), &V(hel)], &tags, &offs);
+            let both = V(self.gather_spans(&[nel, hel], &[0, 1], &[0, 0], &[nn, hn]));
             self.key_cols(both.0, &mut nc, true);
             self.release(both);
             hoff = nn;
@@ -564,14 +561,33 @@ mod hash {
                     self.flat_node(elems);
                     if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
                         let ends = self.ends(n);
-                        let bytes_storage = col != NONE && matches!(self.col(col), ColRef::U8(_));
+                        // Rows of bytes, and rows of words held as `i64`, are hashed where they are.
+                        let mut a = 0;
+                        match (col != NONE).then(|| self.col(col)) {
+                            Some(ColRef::U8(bytes)) => return ends.iter().map(|z| { let h = foldhash::hash(&bytes[a..z], LIST); a = z; h }).collect(),
+                            Some(ColRef::I64(xs)) => {
+                                let mut buf = Vec::new();
+                                return ends.iter().map(|z| {
+                                    let row = &xs[a..z];
+                                    a = z;
+                                    if row.iter().all(|&x| (x as u64) <= 255) {
+                                        buf.clear();
+                                        buf.extend(row.iter().map(|&x| x as u8));
+                                        foldhash::hash(&buf, LIST)
+                                    } else {
+                                        foldhash::hash(bytemuck::cast_slice(row), WORDS)
+                                    }
+                                }).collect();
+                            }
+                            _ => {}
+                        }
+                        // Floats (by their keys), affine and empty columns, as words.
                         let words = self.leaf_words(elems);
                         let mut buf = Vec::new();
-                        let mut a = 0;
                         ends.iter().map(|z| {
                             let row = &words[a..z];
                             a = z;
-                            let is_bytes = bytes_storage || row.iter().all(|&x| x <= 255);
+                            let is_bytes = row.iter().all(|&x| x <= 255);
                             buf.clear();
                             if is_bytes { buf.extend(row.iter().map(|&x| x as u8)); } else { buf.extend(row.iter().flat_map(|&x| x.to_le_bytes())); }
                             foldhash::hash(&buf, if is_bytes { LIST } else { WORDS })

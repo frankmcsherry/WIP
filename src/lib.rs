@@ -18,6 +18,7 @@ pub mod eval;
 pub mod inspect;
 pub mod bridge;
 pub mod shadow;
+pub mod census;
 
 #[cfg(test)]
 mod tests;
