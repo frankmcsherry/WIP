@@ -240,6 +240,16 @@ fn weave_inverts_unweave() {
 }
 
 #[test]
+fn an_empty_list_constant_keeps_its_element_shape() {
+    use crate::heap::Const;
+    use crate::inspect::Plain;
+    let mut h = Heap::new();
+    let text = Shape::List(Box::new(Shape::Leaf(Kind::I64)));
+    let c = h.constant(&Const::List(text, Vec::new()));
+    assert_eq!(h.plain(&c), Plain::List(vec![0], Box::new(Plain::List(vec![], Box::new(Plain::Ints(vec![]))))));
+}
+
+#[test]
 fn in_place_only_when_unique() {
     let mut h = Heap::new();
     let a = ints(&mut h, &[1, 2, 3]);

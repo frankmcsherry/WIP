@@ -70,9 +70,20 @@ pub fn const_of(p: &Plain, r: usize) -> Const {
         Plain::Tuple(fs) => Const::Tuple(fs.iter().map(|f| const_of(f, r)).collect()),
         Plain::List(ends, inner) => {
             let a = if r == 0 { 0 } else { ends[r - 1] };
-            Const::List((a..ends[r]).map(|i| const_of(inner, i)).collect())
+            Const::List(shape_of_plain(inner), (a..ends[r]).map(|i| const_of(inner, i)).collect())
         }
         Plain::Sum(..) => panic!("sum constants"),
+    }
+}
+
+/// The shape of a plain value's rows.
+fn shape_of_plain(p: &Plain) -> FShape {
+    match p {
+        Plain::Ints(_) => FShape::Leaf(Kind::I64),
+        Plain::Floats(_) => FShape::Leaf(Kind::F64),
+        Plain::Tuple(fs) => FShape::Prod(fs.iter().map(shape_of_plain).collect()),
+        Plain::List(_, inner) => FShape::List(Box::new(shape_of_plain(inner))),
+        Plain::Sum(_, lanes) => FShape::Sum(lanes.iter().map(shape_of_plain).collect()),
     }
 }
 

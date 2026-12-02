@@ -396,9 +396,9 @@ impl<'a> Heap<'a> {
             Const::Float(x) => self.leaf(ColData::f64(vec![*x])),
             Const::Tuple(fs) if fs.is_empty() => self.unit(1),
             Const::Tuple(fs) => { let fs: Vec<V> = fs.iter().map(|f| self.constant(f)).collect(); self.prod(fs) }
-            Const::List(es) => {
+            Const::List(shape, es) => {
                 let elems = if es.is_empty() {
-                    self.leaf(ColData::i64(Vec::new()))
+                    self.empty(shape)
                 } else if es.iter().all(|e| matches!(e, Const::Int(_))) {
                     self.leaf(ColData::i64(es.iter().map(|e| if let Const::Int(x) = e { *x } else { 0 }).collect()))
                 } else {
@@ -609,5 +609,6 @@ pub enum Const {
     Int(i64),
     Float(f64),
     Tuple(Vec<Const>),
-    List(Vec<Const>),
+    /// The elements' shape, which an empty list needs, and the elements.
+    List(Shape, Vec<Const>),
 }
