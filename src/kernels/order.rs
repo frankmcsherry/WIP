@@ -463,11 +463,21 @@ fn order(cols: &[KeyCol], ends: Ends) -> (Vec<usize>, Vec<bool>) {
     (perm, starts)
 }
 
-/// Sort one segment of row indices by their packed words, stably: insertion sort for a few rows,
+/// Sort one segment of row indices by their packed words, stably: nothing for rows already in
+/// order, insertion sort for a few rows,
 /// a comparison sort of (key, index) pairs up to 256 (measured: radix passes cost more below), and
 /// the radix sort beyond, where its per-pass counting pays for itself.
 fn sort_segment(words: &[Vec<u64>], seg: &mut [usize], lead: &mut [u64]) {
-    if words.is_empty() { return; }
+    if words.is_empty() || seg.is_empty() { return; }
+    // A segment already in order, as merged runs often are, is left as it is: one pass.
+    let in_order = match words {
+        [w] => w[seg[0]..seg[0] + seg.len()].is_sorted(),
+        _ => seg.windows(2).all(|p| words.iter().map(|w| w[p[0]].cmp(&w[p[1]])).find(|o| o.is_ne()) != Some(Ordering::Greater)),
+    };
+    if in_order {
+        for (l, &i) in lead.iter_mut().zip(seg.iter()) { *l = words[0][i]; }
+        return;
+    }
     if seg.len() <= 32 {
         let lt = |i: usize, j: usize| words.iter().map(|w| w[i].cmp(&w[j])).find(|o| o.is_ne()) == Some(Ordering::Less);
         for i in 1..seg.len() {
