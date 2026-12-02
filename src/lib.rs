@@ -7,6 +7,7 @@
 pub mod col;
 pub mod eval;
 pub mod heap;
+pub mod kernels;
 
 #[cfg(test)]
 mod tests;

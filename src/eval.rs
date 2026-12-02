@@ -5,12 +5,34 @@
 //! that receives the only handle to a column may write it in place.
 
 use crate::heap::{Heap, V};
+use crate::kernels::wise::{Bin, Num, Pred, Shift};
 
 /// One operation on one input value.
 #[derive(Clone, Debug)]
 pub enum Op {
+    /// The input unchanged (corgi's `Pattern`, a type check).
+    Id,
+    /// Make a route over the input (`ref`), or resolve one (`clone`): no change to the value.
+    Ref,
+    Clone,
     /// Field `i` of a product.
     Field(usize),
+    /// A constant, one copy per row of the input.
+    Lit(Const),
+    /// Forget the payload, keep the row count.
+    Unit,
+    /// Element-wise on leaves: two operands, or one and a constant (`x op k`, or `k op x` when
+    /// the flag is set).
+    Bin(Bin),
+    BinK(Bin, Num, bool),
+    Neg,
+    ToFloat,
+    Shift(Shift, u32),
+    /// Structural comparison of two values, or of a leaf with a constant: a mask.
+    Cmp(Pred),
+    CmpK(Pred, Num),
+    /// `(mask, then, else)`: per-row blend.
+    Select,
     /// `x + y`, `x - y`, `x * y` on a pair of integer columns.
     Add,
     Sub,
@@ -27,6 +49,15 @@ pub enum Op {
     /// On a pair `(seed, list)`: each row's left fold of its list from its seed. The body maps
     /// `(state, element)` to the next state, and runs once per round over every row still running.
     Fold(Program),
+}
+
+/// A constant value: one row of it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Const {
+    Int(i64),
+    Float(f64),
+    Tuple(Vec<Const>),
+    List(Vec<Const>),
 }
 
 /// One step of a program.
@@ -121,7 +152,34 @@ impl Eval {
 
     fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> V {
         match op {
+            Op::Id => x,
+            Op::Ref => h.route_all(x),
+            Op::Clone => { h.flat(&x); x }
             Op::Field(i) => h.field(x, *i),
+            Op::Lit(c) => {
+                let rows = h.rows(&x);
+                h.release(x);
+                let one = h.constant(c);
+                let zeros = vec![0; rows];
+                let out = h.gather(&[&one], &zeros, &zeros);
+                h.release(one);
+                out
+            }
+            Op::Unit => { let rows = h.rows(&x); h.release(x); h.unit(rows) }
+            Op::Bin(op) => { let (a, b) = h.unpair(x); h.bin(a, b, *op) }
+            Op::BinK(op, k, left) => h.bin_k(x, *op, *k, *left),
+            Op::Neg => h.neg(x),
+            Op::ToFloat => h.to_float(x),
+            Op::Shift(s, n) => h.shift(x, *s, *n),
+            Op::Cmp(p) => { let (a, b) = h.unpair(x); h.cmp(a, b, *p) }
+            Op::CmpK(p, k) => h.cmp_k(x, *p, *k),
+            Op::Select => {
+                let m = h.field_of(&x, 0);
+                let t = h.field_of(&x, 1);
+                let e = h.field_of(&x, 2);
+                h.release(x);
+                h.select(m, t, e)
+            }
             Op::Add | Op::Sub | Op::Mul => {
                 let (a, b) = h.unpair(x);
                 match op {
