@@ -3,7 +3,11 @@
 //! move elements gather them (a route when the elements are not a leaf).
 
 use crate::col::ColData;
-use crate::heap::{Bounds, BoundsIn, Heap, NodeKind, Shape, TagsIn, MISS, V};
+use crate::heap::{Bounds, BoundsIn, Heap, NodeKind, Shape, Tags, TagsIn, MISS, V};
+
+fn tags_of(h: &Heap, n: usize) -> Tags {
+    match h.hdrs[n].kind { NodeKind::Sum { tags, .. } => tags, k => panic!("a sum expected, found {k:?}") }
+}
 
 impl<'a> Heap<'a> {
     /// A list's row ends, as positions in its elements.
@@ -126,12 +130,12 @@ impl<'a> Heap<'a> {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
-        let m: Vec<i64> = self.ints(&mask).into_owned();
+        let m = self.mask(&mask);
         self.release(mask);
         let (mut inner, mut outer) = (Vec::new(), Vec::with_capacity(ends.len()));
         let mut a = 0;
         for &z in &ends {
-            for i in a..z { if i > a && m[i] != 0 { inner.push(i); } }
+            for i in a..z { if i > a && m[i] { inner.push(i); } }
             if z > a { inner.push(z); }
             outer.push(inner.len());
             a = z;
@@ -147,12 +151,12 @@ impl<'a> Heap<'a> {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
-        let m: Vec<i64> = self.ints(&mask).into_owned();
+        let m = self.mask(&mask);
         self.release(mask);
         let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
         let mut a = 0;
         for &z in &ends {
-            keep.extend((a..z).filter(|&i| m[i] != 0));
+            keep.extend((a..z).filter(|&i| m[i]));
             out.push(keep.len());
             a = z;
         }
@@ -286,13 +290,11 @@ impl<'a> Heap<'a> {
         let last = n.saturating_sub(1) as u64;
         let t: Vec<usize> = self.ints(&tags).iter().map(|&t| (t as u64).min(last) as usize).collect();
         self.release(tags);
+        // One pass: each row's offset in its lane, and each lane's rows.
+        let mut rows_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let offs: Vec<i64> = t.iter().enumerate().map(|(i, &l)| { rows_of[l].push(i); (rows_of[l].len() - 1) as i64 }).collect();
         let mut lanes = Vec::with_capacity(n);
-        let mut offs = vec![0i64; t.len()];
-        for l in 0..n {
-            let rows: Vec<usize> = (0..t.len()).filter(|&i| t[i] == l).collect();
-            for (k, &i) in rows.iter().enumerate() { offs[i] = k as i64; }
-            lanes.push(self.gather(&[&data], &vec![0; rows.len()], &rows));
-        }
+        for rows in &rows_of { lanes.push(self.gather(&[&data], &vec![0; rows.len()], rows)); }
         self.release(data);
         self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs }, lanes)
     }
@@ -301,10 +303,14 @@ impl<'a> Heap<'a> {
     pub fn unwrap(&mut self, x: V) -> V {
         self.flat(&x);
         let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("unwrap of a non-sum") };
-        let rows = self.hdrs[x.0].rows;
-        let at: Vec<(usize, usize)> = (0..rows).map(|i| self.lane_at(x.0, i)).collect();
         let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
-        let (tags, offs): (Vec<usize>, Vec<usize>) = at.into_iter().unzip();
+        // Every row in one lane: the lane is the answer.
+        if let Tags::Const { tag } = tags_of(self, x.0) {
+            let l = self.handle(lanes[tag]);
+            self.release(x);
+            return l;
+        }
+        let (tags, offs) = self.tag_columns(x.0);
         let out = self.gather_nodes(&lanes, &tags, &offs);
         self.release(x);
         V(out)
@@ -338,5 +344,17 @@ impl<'a> Heap<'a> {
         }
         self.release(x);
         self.sum(tags_in, lanes)
+    }
+
+    /// A sum's tag and lane offset for every row, as columns.
+    pub fn tag_columns(&self, n: usize) -> (Vec<usize>, Vec<usize>) {
+        let rows = self.hdrs[n].rows;
+        match tags_of(self, n) {
+            Tags::Const { tag } => (vec![tag; rows], (0..rows).collect()),
+            Tags::Column { tags, offs } => (
+                self.col(tags).get::<u8>().iter().map(|&t| t as usize).collect(),
+                self.col(offs).i64s().iter().map(|&o| o as usize).collect(),
+            ),
+        }
     }
 }

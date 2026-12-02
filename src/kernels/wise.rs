@@ -120,6 +120,19 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// A mask leaf's elements as booleans (nonzero is set), read at their own storage.
+    pub fn mask(&self, v: &V) -> Vec<bool> {
+        match self.hdrs[v.id()].kind {
+            NodeKind::Leaf { col, .. } if col == NONE => Vec::new(),
+            NodeKind::Leaf { col, .. } => match self.col(col) {
+                ColRef::U8(s) => s.iter().map(|&x| x != 0).collect(),
+                ColRef::I64(s) => s.iter().map(|&x| x != 0).collect(),
+                ColRef::F64(_) => panic!("a mask of floats"),
+            },
+            k => panic!("a mask expected, found {k:?}"),
+        }
+    }
+
     pub fn floats(&self, v: &V) -> &[f64] {
         match self.hdrs[v.id()].kind {
             NodeKind::Leaf { col, .. } if col == NONE => &[],
@@ -243,7 +256,7 @@ impl<'a> Heap<'a> {
     /// Per-row blend: row `i` is `then[i]` where `mask[i]` is set, else `other[i]`. Leaves blend
     /// element by element; other shapes gather from the two sources by the mask.
     pub fn select(&mut self, mask: V, then: V, other: V) -> V {
-        let m: Vec<bool> = self.ints(&mask).iter().map(|&x| x != 0).collect();
+        let m = self.mask(&mask);
         self.release(mask);
         if matches!(self.hdrs[then.id()].kind, NodeKind::Leaf { .. }) {
             let out = if self.is_float(&then) {

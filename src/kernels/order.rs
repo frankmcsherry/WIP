@@ -173,10 +173,11 @@ impl<'a> Heap<'a> {
         let mut a = 0;
         for (r, &z) in ne.iter().enumerate() {
             let (h0, h1) = (if r == 0 { 0 } else { he[r - 1] }, he[r]);
-            let row: Vec<usize> = (h0..h1).collect();
+            // Binary search over the row's positions, without materializing them.
+            let point = |pred: &dyn Fn(usize) -> bool| { let (mut l, mut h) = (h0, h1); while l < h { let m = l + (h - l) / 2; if pred(m) { l = m + 1 } else { h = m } } l - h0 };
             for i in a..z {
-                lo.push(row.partition_point(|&j| cmp(i, j).is_gt()) as i64);
-                hi.push(row.partition_point(|&j| cmp(i, j).is_ge()) as i64);
+                lo.push(point(&|j| cmp(i, j).is_gt()) as i64);
+                hi.push(point(&|j| cmp(i, j).is_ge()) as i64);
             }
             a = z;
         }

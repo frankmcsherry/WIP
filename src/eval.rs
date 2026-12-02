@@ -185,12 +185,19 @@ impl Eval {
     fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> V {
         match op {
             Op::Id => x,
-            Op::Ref => h.route_all(x),
+            // `ref` is a semantic no-op: a route over the whole value would only be resolved later.
+            Op::Ref => x,
             Op::Clone => { h.flat(&x); x }
             Op::Field(i) => h.field(x, *i),
             Op::Lit(c) => {
                 let rows = h.rows(&x);
                 h.release(x);
+                // A number fills a column; anything else is one row, routed to every row.
+                match c {
+                    Const::Int(k) => return h.leaf(crate::col::ColData::i64(vec![*k; rows])),
+                    Const::Float(k) => return h.leaf(crate::col::ColData::f64(vec![*k; rows])),
+                    _ => {}
+                }
                 let one = h.constant(c);
                 let zeros = vec![0; rows];
                 let out = h.gather(&[&one], &zeros, &zeros);
