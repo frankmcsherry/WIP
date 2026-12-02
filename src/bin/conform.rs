@@ -390,7 +390,7 @@ fn check(name: &str, src: &str, shape: &Shape, time: bool) -> Result<String, Str
         h.flat(&out);
         tf = tf.min(t.elapsed().as_secs_f64());
     }
-    Ok(format!("ok | {:.0} | {:.0}", tc * 1e9 / rows as f64 * 1000.0 / 1000.0, tf * 1e9 / rows as f64))
+    Ok(format!("ok | {:.1} | {:.1} | {:.2}", tc * 1e9 / rows as f64, tf * 1e9 / rows as f64, tf / tc))
 }
 
 fn main() {
@@ -399,8 +399,8 @@ fn main() {
     let filter = args.iter().find(|a| !a.starts_with("--")).cloned();
     if std::env::var("CONFORM_DEBUG").is_err() { std::panic::set_hook(Box::new(|_| {})); }
     let (mut ok, mut bad, mut missing) = (0, 0, 0);
-    println!("| case | result{} |", if time { " | corgi ns/row | flat ns/row" } else { "" });
-    println!("|---|---{}|", if time { "|---:|---:" } else { "" });
+    println!("| case | result{} |", if time { " | corgi ns/row | flat ns/row | flat / corgi" } else { "" });
+    println!("|---|---{}|", if time { "|---:|---:|---:" } else { "" });
     for (name, src, shape) in cases() {
         if filter.as_ref().is_some_and(|f| !name.contains(f.as_str())) { continue; }
         match check(name, src, &shape, time) {

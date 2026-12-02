@@ -52,32 +52,52 @@ pub enum Shift { Shl, Shr, Rotl, Rotr }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Num { I(i64), F(f64) }
 
-fn int_op(op: Bin) -> fn(i64, i64) -> i64 {
-    match op {
-        Bin::Add => i64::wrapping_add,
-        Bin::Sub => i64::wrapping_sub,
-        Bin::Mul => i64::wrapping_mul,
-        Bin::Div => |a, b| if b == 0 { 0 } else { a.wrapping_div(b) },
-        Bin::Rem => |a, b| if b == 0 { a } else { a.wrapping_rem(b) },
-        Bin::Min => i64::min,
-        Bin::Max => i64::max,
-        Bin::And => |a, b| a & b,
-        Bin::Or => |a, b| a | b,
-        Bin::Xor => |a, b| a ^ b,
-    }
+/// Run `$body` with `$f` bound to the integer function of `$op`, as a closure, so that each loop
+/// is compiled for its operation (a function pointer would be called once per element).
+macro_rules! with_int_op {
+    ($op:expr, $f:ident => $body:expr) => {
+        match $op {
+            Bin::Add => { let $f = |a: i64, b: i64| a.wrapping_add(b); $body }
+            Bin::Sub => { let $f = |a: i64, b: i64| a.wrapping_sub(b); $body }
+            Bin::Mul => { let $f = |a: i64, b: i64| a.wrapping_mul(b); $body }
+            Bin::Div => { let $f = |a: i64, b: i64| if b == 0 { 0 } else { a.wrapping_div(b) }; $body }
+            Bin::Rem => { let $f = |a: i64, b: i64| if b == 0 { a } else { a.wrapping_rem(b) }; $body }
+            Bin::Min => { let $f = |a: i64, b: i64| a.min(b); $body }
+            Bin::Max => { let $f = |a: i64, b: i64| a.max(b); $body }
+            Bin::And => { let $f = |a: i64, b: i64| a & b; $body }
+            Bin::Or => { let $f = |a: i64, b: i64| a | b; $body }
+            Bin::Xor => { let $f = |a: i64, b: i64| a ^ b; $body }
+        }
+    };
 }
 
-fn float_op(op: Bin) -> fn(f64, f64) -> f64 {
-    match op {
-        Bin::Add => |a, b| a + b,
-        Bin::Sub => |a, b| a - b,
-        Bin::Mul => |a, b| a * b,
-        Bin::Div => |a, b| a / b,
-        // Min and max by the order corgi uses for floats (the total order of their keys).
-        Bin::Min => |a, b| if key(a) <= key(b) { a } else { b },
-        Bin::Max => |a, b| if key(a) >= key(b) { a } else { b },
-        other => panic!("{other:?} on floats"),
-    }
+/// [`with_int_op`] for floats. Min and max follow the total order of the floats' keys, as corgi's do.
+macro_rules! with_float_op {
+    ($op:expr, $f:ident => $body:expr) => {
+        match $op {
+            Bin::Add => { let $f = |a: f64, b: f64| a + b; $body }
+            Bin::Sub => { let $f = |a: f64, b: f64| a - b; $body }
+            Bin::Mul => { let $f = |a: f64, b: f64| a * b; $body }
+            Bin::Div => { let $f = |a: f64, b: f64| a / b; $body }
+            Bin::Min => { let $f = |a: f64, b: f64| if key(a) <= key(b) { a } else { b }; $body }
+            Bin::Max => { let $f = |a: f64, b: f64| if key(a) >= key(b) { a } else { b }; $body }
+            other => panic!("{other:?} on floats"),
+        }
+    };
+}
+
+/// [`with_int_op`] for predicates on a three-way comparison.
+macro_rules! with_pred {
+    ($p:expr, $t:ident => $body:expr) => {
+        match $p {
+            Pred::Eq => { let $t = |o: std::cmp::Ordering| o.is_eq(); $body }
+            Pred::Ne => { let $t = |o: std::cmp::Ordering| o.is_ne(); $body }
+            Pred::Lt => { let $t = |o: std::cmp::Ordering| o.is_lt(); $body }
+            Pred::Le => { let $t = |o: std::cmp::Ordering| o.is_le(); $body }
+            Pred::Gt => { let $t = |o: std::cmp::Ordering| o.is_gt(); $body }
+            Pred::Ge => { let $t = |o: std::cmp::Ordering| o.is_ge(); $body }
+        }
+    };
 }
 
 /// A float's order key: its bits, flipped so that unsigned order is the float's total order.
@@ -119,15 +139,13 @@ impl<'a> Heap<'a> {
     /// `op` element by element over two leaves of one length.
     pub fn bin(&mut self, a: V, b: V, op: Bin) -> V {
         if self.is_float(&a) {
-            let f = float_op(op);
-            let out: Vec<f64> = self.floats(&a).iter().zip(self.floats(&b)).map(|(&x, &y)| f(x, y)).collect();
+            let out: Vec<f64> = with_float_op!(op, f => self.floats(&a).iter().zip(self.floats(&b)).map(|(&x, &y)| f(x, y)).collect());
             self.release(a);
             self.release(b);
             return self.leaf(ColData::f64(out));
         }
-        let f = int_op(op);
-        if self.is_i64(&a) && self.is_i64(&b) { return self.zip_i64(a, b, f); }
-        let out: Vec<i64> = self.ints(&a).iter().zip(self.ints(&b).iter()).map(|(&x, &y)| f(x, y)).collect();
+        if self.is_i64(&a) && self.is_i64(&b) { return with_int_op!(op, f => self.zip_i64(a, b, f)); }
+        let out: Vec<i64> = with_int_op!(op, f => self.ints(&a).iter().zip(self.ints(&b).iter()).map(|(&x, &y)| f(x, y)).collect());
         self.release(a);
         self.release(b);
         self.leaf(ColData::i64(out))
@@ -137,17 +155,18 @@ impl<'a> Heap<'a> {
     pub fn bin_k(&mut self, a: V, op: Bin, k: Num, left: bool) -> V {
         match k {
             Num::F(k) => {
-                let f = float_op(op);
-                let out: Vec<f64> = self.floats(&a).iter().map(|&x| if left { f(k, x) } else { f(x, k) }).collect();
+                let xs = self.floats(&a);
+                let out: Vec<f64> = with_float_op!(op, f => if left { xs.iter().map(|&x| f(k, x)).collect() } else { xs.iter().map(|&x| f(x, k)).collect() });
                 self.release(a);
                 self.leaf(ColData::f64(out))
             }
             Num::I(k) => {
-                let f = int_op(op);
                 if self.is_i64(&a) {
-                    return if left { self.map_i64(a, |x| f(k, x)) } else { self.map_i64(a, |x| f(x, k)) };
+                    return with_int_op!(op, f => if left { self.map_i64(a, |x| f(k, x)) } else { self.map_i64(a, |x| f(x, k)) });
                 }
-                let out: Vec<i64> = self.ints(&a).iter().map(|&x| if left { f(k, x) } else { f(x, k) }).collect();
+                let xs = self.ints(&a);
+                let out: Vec<i64> = with_int_op!(op, f => if left { xs.iter().map(|&x| f(k, x)).collect() } else { xs.iter().map(|&x| f(x, k)).collect() });
+                drop(xs);
                 self.release(a);
                 self.leaf(ColData::i64(out))
             }
@@ -191,8 +210,8 @@ impl<'a> Heap<'a> {
     /// Rows compared with a constant: a mask of 0 and 1.
     pub fn cmp_k(&mut self, a: V, p: Pred, k: Num) -> V {
         let out: Vec<u8> = match k {
-            Num::I(k) => self.ints(&a).iter().map(|&x| p.test(x.cmp(&k) as i8) as u8).collect(),
-            Num::F(k) => self.floats(&a).iter().map(|&x| p.test(key(x).cmp(&key(k)) as i8) as u8).collect(),
+            Num::I(k) => { let xs = self.ints(&a); with_pred!(p, t => xs.iter().map(|&x| t(x.cmp(&k)) as u8).collect()) }
+            Num::F(k) => { let xs = self.floats(&a); let k = key(k); with_pred!(p, t => xs.iter().map(|&x| t(key(x).cmp(&k)) as u8).collect()) }
         };
         self.release(a);
         self.leaf(ColData::u8(out))
@@ -200,6 +219,19 @@ impl<'a> Heap<'a> {
 
     /// Two values compared row by row, in structural order: a mask of 0 and 1.
     pub fn cmp(&mut self, a: V, b: V, p: Pred) -> V {
+        // Two leaves: one loop over the pairs of elements.
+        if matches!(self.hdrs[a.id()].kind, NodeKind::Leaf { .. }) && matches!(self.hdrs[b.id()].kind, NodeKind::Leaf { .. }) {
+            let out: Vec<u8> = if self.is_float(&a) {
+                let (x, y) = (self.floats(&a), self.floats(&b));
+                with_pred!(p, t => x.iter().zip(y).map(|(&i, &j)| t(key(i).cmp(&key(j))) as u8).collect())
+            } else {
+                let (x, y) = (self.ints(&a), self.ints(&b));
+                with_pred!(p, t => x.iter().zip(y.iter()).map(|(i, j)| t(i.cmp(j)) as u8).collect())
+            };
+            self.release(a);
+            self.release(b);
+            return self.leaf(ColData::u8(out));
+        }
         let rows = self.rows(&a);
         let at: Vec<usize> = (0..rows).collect();
         let signs = self.signs(a.id(), b.id(), &at, &at);
