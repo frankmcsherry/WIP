@@ -91,6 +91,7 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Filter => MoveOp::Filter.into(),
             COp::Append => MoveOp::Append.into(),
             COp::CapList => MoveOp::CapList.into(),
+            COp::CapSum => MoveOp::CapSum.into(),
             COp::Gather => MoveOp::Gather.into(),
             COp::GatherRange => MoveOp::GatherRange.into(),
             COp::Range => RowsOp::Range.into(),

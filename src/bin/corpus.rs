@@ -4,6 +4,7 @@
 //! a flat program, checks the flat result against corgi's, and times both.
 //!
 //! `corpus` runs every case at 65,536 rows; `corpus NAME ..` the cases whose name contains a NAME;
+//! `--programs` instead runs corgi's `programs/*.col`, checking results only.
 //! `--rows N` sets the rows; `--check` skips the timing; `--profile` prints each engine's time per
 //! op for one run (corgi's needs `--features cprofile`).
 
@@ -154,7 +155,47 @@ fn main() {
     let profile = args.iter().any(|a| a == "--profile");
     let cfg = Cfg { rows: arg("--rows").unwrap_or(1 << 16), check, explain: false, profile, optimize: true, scale: 1, names };
     if std::env::var("CONFORM_DEBUG").is_err() { std::panic::set_hook(Box::new(|_| {})); }
+    if args.iter().any(|a| a == "--programs") { return programs(); }
     println!("| program | result | corgi ns/row | flat ns/row | flat / corgi |");
     println!("|---|---|---:|---:|---:|");
     for run in FAMILIES { run(&cfg); }
+}
+
+/// corgi's `programs/*.col`: small programs that generate their own data from a seed `n`. Each is
+/// run by both engines on its seed and the results compared (no timing: the inputs are one row).
+fn programs() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/corgi-6131694/corgi/programs");
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "col")).collect();
+    files.sort();
+    let (mut ok, mut bad) = (0, 0);
+    println!("| program | result |\n|---|---|");
+    for path in files {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut n = 8i64;
+        let mut src = String::new();
+        for line in text.lines() {
+            if let Some(r) = line.strip_prefix("# n =") { n = r.trim().parse().unwrap(); }
+            else if !line.trim_start().starts_with('#') { src.push_str(line.trim()); src.push(' '); }
+        }
+        let g = corgi::optimize(&corgi::parse_ml(&src).unwrap_or_else(|e| panic!("{name}: {e}")));
+        let input = corgi::Value::i64(vec![n]);
+        let expect = bridge::plain(&corgi::eval_graph(&g, input.clone()));
+        let result = match bridge::translate(&g) {
+            Err(op) => format!("unsupported: {op}"),
+            Ok(prog) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut h = corgi_flat::heap::Heap::new();
+                let v = bridge::to_flat(&mut h, &input);
+                let out = corgi_flat::eval::Eval::default().run(&mut h, &prog, v);
+                h.flat(&out);
+                h.plain(&out)
+            })) {
+                Err(_) => "**flat panicked**".into(),
+                Ok(got) if got != expect => "**flat differs**".into(),
+                Ok(_) => "ok".into(),
+            },
+        };
+        if result == "ok" { ok += 1 } else { bad += 1; println!("| {name} | {result} |"); }
+    }
+    println!("\n{ok} match, {bad} do not");
 }

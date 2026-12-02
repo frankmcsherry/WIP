@@ -9,6 +9,7 @@ pub enum MoveOp {
     Filter,
     Append,
     CapList,
+    CapSum,
     /// Positions read in each row's list.
     Gather,
     /// `range` then `gather`, without writing the positions.
@@ -24,6 +25,7 @@ impl<'a> Heap<'a> {
             MoveOp::Filter => self.filter(x),
             MoveOp::Append => self.append(x),
             MoveOp::CapList => self.cap_list(x),
+            MoveOp::CapSum => self.cap_sum(x),
             MoveOp::Gather => self.gather_in(x),
             MoveOp::GatherRange => self.gather_range(x),
             MoveOp::Branch(n) => self.branch(x, *n),
@@ -94,6 +96,29 @@ impl<'a> Heap<'a> {
         let out = self.list_like(list.0, p);
         self.release(list);
         out
+    }
+
+    /// `(X, {A | B | ..})` → `{(X, A) | (X, B) | ..}`: each lane paired with its rows' `X`, which
+    /// is routed rather than copied when it is not a leaf. The tags are shared, unchanged.
+    pub fn cap_sum(&mut self, x: V) -> V {
+        let (ctx, sum) = self.unpair(x);
+        self.flat(&sum);
+        let NodeKind::Sum { start, n, .. } = self.hdrs[sum.0].kind else { panic!("cap_sum of a non-sum") };
+        let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
+        // Lane `l`'s row `o` is the row tagged `l` at offset `o`; a lane row no row reaches is a miss.
+        let (tags, offs) = self.tag_columns(sum.0);
+        let mut at: Vec<Vec<usize>> = lanes.iter().map(|&l| vec![MISS; self.hdrs[l].rows]).collect();
+        for (i, (&t, &o)) in tags.iter().zip(&offs).enumerate() { at[t][o] = i; }
+        let mut out = Vec::with_capacity(n);
+        for (&l, at) in lanes.iter().zip(&at) {
+            let c = self.gather(&[&ctx], &vec![0; at.len()], at);
+            let lane = self.handle(l);
+            out.push(self.prod([c, lane]));
+        }
+        self.release(ctx);
+        let s = self.sum_like(sum.0, out);
+        self.release(sum);
+        s
     }
 
     /// Each row's positions `p` (any shape whose leaves are integers) read in that row's list:

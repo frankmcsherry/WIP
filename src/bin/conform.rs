@@ -136,6 +136,9 @@ fn cases() -> Vec<(&'static str, &'static str, Shape)> {
         ("find", "let (n, h) = input in (n, h sort) find", pair(list(ints()), list(ints()))),
         ("hash", "input hash", ii()),
         ("parse-int", "input parse_int", text()),
+        ("cap-sum", "(input.0, input.1) cap_sum match (0 ((c, a) -> (c, a) add), 1 ((c, b) -> (c, b) sub))", pair(ints(), sum2(ints(), ints()))),
+        ("cap-sum-strip", "(input.0, input.1) cap_sum map_variant 0 (p -> p.1) map_variant 1 (p -> p.1)", pair(list(ints()), sum2(ints(), list(ints())))),
+        ("cap-sum-branch", "(input.0, (input.1, (input.1, 0) gt) branch 2) cap_sum", pair(list(ints()), ints())),
         ("gather-range", "((input.0, input.1) range, input.2) gather", triple(ints(), ints(), list(ints()))),
         ("hash-group", "input map (w -> (w, ())) hash_group map ((k, rows) -> (k clone, rows len)) sort", list(ints())),
     ]
