@@ -500,16 +500,17 @@ fn sort_segment(words: &[Vec<u64>], seg: &mut [usize], lead: &mut [u64]) {
 /// element becomes itself less the least element plus one, zero past the row's end, and as many
 /// positions as fit go into each word, the earliest highest. Comparing the words in order is
 /// comparing the rows as slices (a row that is a prefix of another comes first). `None` when
-/// padding every row to the longest would more than quadruple the elements, or the longest
-/// exceeds 256.
+/// padding every row to the longest would more than quadruple the elements, or the rows need
+/// more than four words: the lanes are memory per row, and DDIR's keys hold several text fields.
 fn list_lanes(ends: &[usize], words: &[u64]) -> Option<Vec<Vec<u64>>> {
     let rows = ends.len();
     let span = |r: usize| (if r == 0 { 0 } else { ends[r - 1] }, ends[r]);
     let longest = (0..rows).map(|r| { let (a, z) = span(r); z - a }).max().unwrap_or(0);
-    if longest > 256 || rows * longest > 4 * words.len() + rows { return None; }
+    if rows * longest > 4 * words.len() + rows { return None; }
     let (lo, hi) = words.iter().fold((u64::MAX, 0), |(a, b), &w| (a.min(w), b.max(w)));
     let bits = if words.is_empty() { 1 } else { 64 - (hi - lo + 1).leading_zeros() as usize };
     let per = 64 / bits;
+    if longest.div_ceil(per) > 4 { return None; }
     let mut lanes = vec![vec![0u64; rows]; longest.div_ceil(per)];
     for r in 0..rows {
         let (a, z) = span(r);
