@@ -200,9 +200,8 @@ fn table_throughput() {
         }
         cols.push(fields);
     }
-    let tags: Vec<u32> = (0..picks).map(|_| (rng.next() % 2) as u32).collect();
+    let tags: Vec<usize> = (0..picks).map(|_| (rng.next() % 2) as usize).collect();
     let offs: Vec<usize> = (0..picks).map(|_| (rng.next() % rows as u64) as usize).collect();
-    let tags_us: Vec<usize> = tags.iter().map(|&t| t as usize).collect();
 
     // corgi values
     let corgi_src: Vec<corgi::Value> = cols.iter().map(|fields| {
@@ -225,7 +224,7 @@ fn table_throughput() {
     let mut allocs_c = 0;
     for _ in 0..if only.as_deref() == Some("flat") { 0 } else { reps } {
         let t = Instant::now();
-        let (n, g) = count(|| corgi::arrange::gather_lanes(&[Some(&corgi_src[0]), Some(&corgi_src[1])], &tags_us, &offs));
+        let (n, g) = count(|| corgi::arrange::gather_lanes(&[Some(&corgi_src[0]), Some(&corgi_src[1])], &tags, &offs));
         best_c = best_c.min(t.elapsed().as_secs_f64());
         allocs_c = n;
         drop(g);

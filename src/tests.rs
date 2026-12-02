@@ -31,7 +31,7 @@ fn gather_matches_picks_across_sources() {
     let mut h = Heap::new();
     let s0 = sample(&mut h, 1);
     let s1 = sample(&mut h, 7);
-    let tags = [1u32, 0, 0, 1, 1, 0, 1, 0];
+    let tags = [1usize, 0, 0, 1, 1, 0, 1, 0];
     let offs = [4usize, 0, 3, 1, 2, 2, 0, 4];
     let g = h.gather(&[&s0, &s1], &tags, &offs);
     assert_eq!(h.rows(&g), tags.len());

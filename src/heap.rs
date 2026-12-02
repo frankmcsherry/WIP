@@ -1,13 +1,13 @@
 //! The flat header: an append-only arena of value headers.
 //!
 //! A value is a handle `V`, the index of its root header. Headers are `Copy` records in one
-//! `Vec<Node>`; a product's or sum's children are a contiguous range of one `Vec<u32>` of header
+//! `Vec<Node>`; a product's or sum's children are a contiguous range of one `Vec<usize>` of header
 //! indices. Columns (leaf data, list row ends, sum tags and offsets) are the only other storage,
 //! in one `Vec<Slot>`. Only columns that arrive as `Arc`s, or leave through [`Heap::extract`], are
 //! behind an `Arc`; columns borrowed from an input buffer ([`Lane`]) live as long as the arena's
 //! lifetime `'a` allows, and `extract` copies the ones it reaches into owned storage.
 //!
-//! Sharing inside the arena is counted per header with a plain `u32` (`refs`): handles and child
+//! Sharing inside the arena is counted per header with a plain `usize` (`refs`): handles and child
 //! slots both count. `share` is an increment, `release` a decrement that releases children when a
 //! count reaches zero, dropping their columns. Headers are not reclaimed until [`Heap::reset`], so a
 //! warm arena allocates nothing to build headers; gather allocates its output columns and scratch.
@@ -21,7 +21,7 @@ use crate::col::{Col, ColData, Kind, Lane};
 use std::sync::Arc;
 
 /// A column index meaning "no column": an empty leaf, which needs no buffer.
-pub const NONE: u32 = u32::MAX;
+pub const NONE: usize = usize::MAX;
 
 /// How a list's rows partition its elements.
 #[derive(Clone, Copy, Debug)]
@@ -29,28 +29,28 @@ pub enum Bounds {
     /// Row `i` is elements `i*k .. (i+1)*k`.
     Stride { k: usize },
     /// Row `i` ends at element `ends[i]`, an `i64` column.
-    Ends { col: u32 },
+    Ends { col: usize },
 }
 
 /// How a sum's rows are assigned to its lanes.
 #[derive(Clone, Copy, Debug)]
 pub enum Tags {
     /// Every row is in lane `tag`, at its own row number.
-    Const { tag: u32 },
+    Const { tag: usize },
     /// Row `i` is in lane `tags[i]` (a `u8` column) at offset `offs[i]` (an `i64` column).
-    Column { tags: u32, offs: u32 },
+    Column { tags: usize, offs: usize },
 }
 
 /// One header. Every field is an index or a count; a header owns nothing.
 #[derive(Clone, Copy, Debug)]
 pub enum Node {
     /// `col` is an index into the column slots, or [`NONE`] for an empty leaf.
-    Leaf { col: u32, kind: Kind },
+    Leaf { col: usize, kind: Kind },
     /// Children `kids[start .. start + n]`.
-    Prod { rows: usize, start: u32, n: u32 },
-    List { rows: usize, bounds: Bounds, elems: u32 },
+    Prod { rows: usize, start: usize, n: usize },
+    List { rows: usize, bounds: Bounds, elems: usize },
     /// Lanes `kids[start .. start + n]`.
-    Sum { rows: usize, tags: Tags, start: u32, n: u32 },
+    Sum { rows: usize, tags: Tags, start: usize, n: usize },
 }
 
 /// A column slot.
@@ -110,10 +110,10 @@ impl<'a> From<ColIn<'a>> for Slot<'a> {
 /// released); `Heap::share` makes another. Dropping one without releasing it only keeps its
 /// headers counted, which costs in-place writes, never correctness.
 #[derive(Debug, PartialEq, Eq)]
-pub struct V(u32);
+pub struct V(usize);
 
 impl V {
-    pub fn id(&self) -> u32 { self.0 }
+    pub fn id(&self) -> usize { self.0 }
 }
 
 /// A list's bounds as handed to [`Heap::list`].
@@ -124,7 +124,7 @@ pub enum BoundsIn<'a> {
 
 /// A sum's tags as handed to [`Heap::sum`].
 pub enum TagsIn {
-    Const { tag: u32, rows: usize },
+    Const { tag: usize, rows: usize },
     Column { tags: Vec<u8>, offs: Vec<i64> },
 }
 
@@ -132,8 +132,8 @@ pub enum TagsIn {
 #[derive(Default)]
 pub struct Heap<'a> {
     nodes: Vec<Node>,
-    refs: Vec<u32>,
-    kids: Vec<u32>,
+    refs: Vec<usize>,
+    kids: Vec<usize>,
     cols: Vec<Slot<'a>>,
     // Pools: buffers returned by released columns and finished scratch, reused by later work.
 }
@@ -143,9 +143,9 @@ pub struct Heap<'a> {
 #[derive(Clone, Debug)]
 pub struct Term {
     pub nodes: Vec<Node>,
-    pub kids: Vec<u32>,
+    pub kids: Vec<usize>,
     pub cols: Vec<Col>,
-    pub root: u32,
+    pub root: usize,
 }
 
 impl std::fmt::Debug for ColData {
@@ -159,20 +159,20 @@ impl<'a> Heap<'a> {
 
     // ---- reading ----------------------------------------------------------------------------
 
-    pub fn node(&self, v: &V) -> Node { self.nodes[v.0 as usize] }
-    pub fn refs(&self, v: &V) -> u32 { self.refs[v.0 as usize] }
+    pub fn node(&self, v: &V) -> Node { self.nodes[v.0] }
+    pub fn refs(&self, v: &V) -> usize { self.refs[v.0] }
     pub fn headers(&self) -> usize { self.nodes.len() }
 
     pub fn rows(&self, v: &V) -> usize { self.rows_of(v.0) }
-    fn rows_of(&self, n: u32) -> usize {
-        match self.nodes[n as usize] {
+    fn rows_of(&self, n: usize) -> usize {
+        match self.nodes[n] {
             Node::Prod { rows, .. } | Node::List { rows, .. } | Node::Sum { rows, .. } => rows,
             Node::Leaf { col, .. } => if col == NONE { 0 } else { self.col(col).len() },
         }
     }
 
-    pub fn col(&self, c: u32) -> ColRef<'_> {
-        match &self.cols[c as usize] {
+    pub fn col(&self, c: usize) -> ColRef<'_> {
+        match &self.cols[c] {
             Slot::Local(d) => col_ref(d),
             Slot::Shared(a) => col_ref(a),
             Slot::Borrowed(Lane::I64(s)) => ColRef::I64(s),
@@ -181,11 +181,11 @@ impl<'a> Heap<'a> {
         }
     }
 
-    fn kids_of(&self, start: u32, n: u32) -> &[u32] { &self.kids[start as usize..(start + n) as usize] }
+    fn kids_of(&self, start: usize, n: usize) -> &[usize] { &self.kids[start..(start + n)] }
 
     /// A leaf's elements, empty for an empty leaf.
     pub fn leaf_i64s(&self, v: &V) -> &[i64] {
-        match self.nodes[v.0 as usize] {
+        match self.nodes[v.0] {
             Node::Leaf { col, .. } => if col == NONE { &[] } else { self.col(col).i64s() },
             n => panic!("not a leaf: {n:?}"),
         }
@@ -193,15 +193,15 @@ impl<'a> Heap<'a> {
 
     // ---- building ---------------------------------------------------------------------------
 
-    fn push(&mut self, n: Node) -> u32 {
+    fn push(&mut self, n: Node) -> usize {
         self.nodes.push(n);
         self.refs.push(1);
-        (self.nodes.len() - 1) as u32
+        self.nodes.len() - 1
     }
 
-    fn push_col(&mut self, s: Slot<'a>) -> u32 {
+    fn push_col(&mut self, s: Slot<'a>) -> usize {
         self.cols.push(s);
-        (self.cols.len() - 1) as u32
+        self.cols.len() - 1
     }
 
     /// The unit column: a product of no fields, which carries only its row count.
@@ -219,11 +219,11 @@ impl<'a> Heap<'a> {
 
     /// A product of `fields`, which move into it. At least one field (a fieldless product is `unit`).
     pub fn prod(&mut self, fields: impl IntoIterator<Item = V>) -> V {
-        let start = self.kids.len() as u32;
+        let start = self.kids.len();
         self.kids.extend(fields.into_iter().map(|f| f.0));
-        let n = self.kids.len() as u32 - start;
+        let n = self.kids.len() - start;
         assert!(n > 0, "a product needs a field");
-        let rows = self.rows_of(self.kids[start as usize]);
+        let rows = self.rows_of(self.kids[start]);
         V(self.push(Node::Prod { rows, start, n }))
     }
 
@@ -245,9 +245,9 @@ impl<'a> Heap<'a> {
                 (rows, Tags::Column { tags: t, offs: o })
             }
         };
-        let start = self.kids.len() as u32;
+        let start = self.kids.len();
         self.kids.extend(lanes.into_iter().map(|l| l.0));
-        let n = self.kids.len() as u32 - start;
+        let n = self.kids.len() - start;
         V(self.push(Node::Sum { rows, tags, start, n }))
     }
 
@@ -255,7 +255,7 @@ impl<'a> Heap<'a> {
     pub fn empty(&mut self, shape: &Shape) -> V {
         V(self.empty_of(shape))
     }
-    fn empty_of(&mut self, shape: &Shape) -> u32 {
+    fn empty_of(&mut self, shape: &Shape) -> usize {
         match shape {
             Shape::Int => self.push(Node::Leaf { col: NONE, kind: Kind::I64 }),
             Shape::Byte => self.push(Node::Leaf { col: NONE, kind: Kind::U8 }),
@@ -266,9 +266,9 @@ impl<'a> Heap<'a> {
             Shape::Prod(ss) | Shape::Sum(ss) => {
                 let mut tmp = Vec::new();
                 for s in ss { let k = self.empty_of(s); tmp.push(k); }
-                let start = self.kids.len() as u32;
+                let start = self.kids.len();
                 self.kids.extend_from_slice(&tmp);
-                let n = tmp.len() as u32;
+                let n = tmp.len();
                 match shape {
                     Shape::Prod(_) => self.push(Node::Prod { rows: 0, start, n }),
                     _ => self.push(Node::Sum { rows: 0, tags: Tags::Const { tag: 0 }, start, n }),
@@ -281,7 +281,7 @@ impl<'a> Heap<'a> {
 
     /// Another handle to the same value: one increment, no allocation.
     pub fn share(&mut self, v: &V) -> V {
-        self.refs[v.0 as usize] += 1;
+        self.refs[v.0] += 1;
         V(v.0)
     }
 
@@ -290,44 +290,44 @@ impl<'a> Heap<'a> {
         let mut stack = Vec::new();
         stack.push(v.0);
         while let Some(n) = stack.pop() {
-            let r = &mut self.refs[n as usize];
+            let r = &mut self.refs[n];
             *r -= 1;
             if *r > 0 { continue; }
-            match self.nodes[n as usize] {
+            match self.nodes[n] {
                 Node::Leaf { col, .. } => self.release_col(col),
-                Node::Prod { start, n, .. } => stack.extend_from_slice(&self.kids[start as usize..(start + n) as usize]),
+                Node::Prod { start, n, .. } => stack.extend_from_slice(&self.kids[start..(start + n)]),
                 Node::List { bounds, elems, .. } => {
                     if let Bounds::Ends { col } = bounds { self.release_col(col); }
                     stack.push(elems);
                 }
                 Node::Sum { tags, start, n, .. } => {
                     if let Tags::Column { tags, offs } = tags { self.release_col(tags); self.release_col(offs); }
-                    stack.extend_from_slice(&self.kids[start as usize..(start + n) as usize]);
+                    stack.extend_from_slice(&self.kids[start..(start + n)]);
                 }
             }
         }
     }
 
-    fn release_col(&mut self, c: u32) {
+    fn release_col(&mut self, c: usize) {
         if c == NONE { return; }
-        self.cols[c as usize] = Slot::Dead;
+        self.cols[c] = Slot::Dead;
     }
 
     /// Field `i` of a product, consuming the product's handle. If the handle was the only
     /// reference, the field's count is unchanged and it stays writable.
     pub fn field(&mut self, v: V, i: usize) -> V {
-        let Node::Prod { start, n, .. } = self.nodes[v.0 as usize] else { panic!("field of a non-product") };
-        assert!((i as u32) < n);
-        let k = self.kids[(start as usize) + i];
-        self.refs[k as usize] += 1;
+        let Node::Prod { start, n, .. } = self.nodes[v.0] else { panic!("field of a non-product") };
+        assert!(i < n);
+        let k = self.kids[start + i];
+        self.refs[k] += 1;
         self.release(v);
         V(k)
     }
 
     /// A list's elements, consuming the list's handle.
     pub fn elems(&mut self, v: V) -> V {
-        let Node::List { elems, .. } = self.nodes[v.0 as usize] else { panic!("elems of a non-list") };
-        self.refs[elems as usize] += 1;
+        let Node::List { elems, .. } = self.nodes[v.0] else { panic!("elems of a non-list") };
+        self.refs[elems] += 1;
         self.release(v);
         V(elems)
     }
@@ -335,10 +335,10 @@ impl<'a> Heap<'a> {
     /// A leaf's `i64` elements, writable, if no one else can see them: the handle is the only
     /// reference to its header, and the column is local, borrowed, or uniquely held.
     pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> {
-        if self.refs[v.0 as usize] != 1 { return None; }
-        let Node::Leaf { col, kind: Kind::I64 } = self.nodes[v.0 as usize] else { return None };
+        if self.refs[v.0] != 1 { return None; }
+        let Node::Leaf { col, kind: Kind::I64 } = self.nodes[v.0] else { return None };
         if col == NONE { return None; }
-        match &mut self.cols[col as usize] {
+        match &mut self.cols[col] {
             Slot::Local(d) => Some(d.i64s_mut()),
             Slot::Shared(a) => Arc::get_mut(a).map(|d| d.i64s_mut()),
             Slot::Borrowed(Lane::I64(s)) => Some(&mut **s),
@@ -363,7 +363,7 @@ impl<'a> Heap<'a> {
 
     /// Row `i` of the result is row `offs[i]` of source `srcs[tags[i]]`. All sources have one
     /// shape. Sources are borrowed; the result is new headers over new columns.
-    pub fn gather(&mut self, srcs: &[&V], tags: &[u32], offs: &[usize]) -> V {
+    pub fn gather(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
         assert_eq!(tags.len(), offs.len());
         let mut ids = Vec::new();
         ids.extend(srcs.iter().map(|v| v.0));
@@ -371,23 +371,23 @@ impl<'a> Heap<'a> {
         V(out)
     }
 
-    fn gather_nodes(&mut self, ids: &[u32], tags: &[u32], offs: &[usize]) -> u32 {
+    fn gather_nodes(&mut self, ids: &[usize], tags: &[usize], offs: &[usize]) -> usize {
         let rows = tags.len();
-        match self.nodes[ids[0] as usize] {
+        match self.nodes[ids[0]] {
             Node::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(Node::Leaf { col: NONE, kind }); }
                 let d = match kind {
                     Kind::I64 => {
                         let mut out = Vec::with_capacity(rows);
                         self.with_leaves(ids, |c| c.i64s(), |srcs| {
-                            out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t as usize][o]));
+                            out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o]));
                         });
                         ColData::i64(out)
                     }
                     Kind::U8 => {
                         let mut out = Vec::with_capacity(rows);
                         self.with_leaves(ids, |c| c.u8s(), |srcs| {
-                            out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t as usize][o]));
+                            out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o]));
                         });
                         ColData::u8(out)
                     }
@@ -401,13 +401,13 @@ impl<'a> Heap<'a> {
                 for f in 0..n {
                     fids.clear();
                     for &s in ids {
-                        let Node::Prod { start, .. } = self.nodes[s as usize] else { panic!("gather: shape mismatch") };
-                        fids.push(self.kids[(start + f) as usize]);
+                        let Node::Prod { start, .. } = self.nodes[s] else { panic!("gather: shape mismatch") };
+                        fids.push(self.kids[start + f]);
                     }
                     let g = self.gather_nodes(&fids, tags, offs);
                     out.push(g);
                 }
-                let start = self.kids.len() as u32;
+                let start = self.kids.len();
                 self.kids.extend_from_slice(&out);
                 self.push(Node::Prod { rows, start, n })
             }
@@ -418,8 +418,8 @@ impl<'a> Heap<'a> {
                 let mut sz = Vec::new();
                 sa.extend_from_slice(offs);
                 sz.extend(offs.iter().map(|o| o + 1));
-                let out = self.gather_spans(ids, tags, &sa, &sz);
-                out
+                
+                self.gather_spans(ids, tags, &sa, &sz)
             }
             Node::Sum { n, .. } => {
                 // Each row's lane and offset in its source, then rows grouped by lane (a counting
@@ -427,22 +427,21 @@ impl<'a> Heap<'a> {
                 let mut lane_of = Vec::with_capacity(rows);
                 let mut within = Vec::with_capacity(rows);
                 for (&t, &o) in tags.iter().zip(offs) {
-                    let (l, w) = self.lane_at(ids[t as usize], o);
+                    let (l, w) = self.lane_at(ids[t], o);
                     lane_of.push(l);
                     within.push(w);
                 }
-                let mut starts = Vec::new();
-                starts.resize(n as usize + 1, 0);
-                for &l in &lane_of { starts[l as usize + 1] += 1; }
-                for l in 0..n as usize { starts[l + 1] += starts[l]; }
+                let mut starts = vec![0; n + 1];
+                for &l in &lane_of { starts[l + 1] += 1; }
+                for l in 0..n { starts[l + 1] += starts[l]; }
                 let (mut ptags, mut poffs) = (Vec::new(), Vec::new());
                 ptags.resize(rows, 0);
                 poffs.resize(rows, 0);
                 let mut new_offs = Vec::with_capacity(rows);
                 let mut fill = Vec::new();
-                fill.extend_from_slice(&starts[..n as usize]);
+                fill.extend_from_slice(&starts[..n]);
                 for i in 0..rows {
-                    let l = lane_of[i] as usize;
+                    let l = lane_of[i];
                     let at = fill[l];
                     fill[l] += 1;
                     ptags[at] = tags[i];
@@ -454,17 +453,17 @@ impl<'a> Heap<'a> {
                 for l in 0..n {
                     lids.clear();
                     for &s in ids {
-                        let Node::Sum { start, .. } = self.nodes[s as usize] else { panic!("gather: shape mismatch") };
-                        lids.push(self.kids[(start + l) as usize]);
+                        let Node::Sum { start, .. } = self.nodes[s] else { panic!("gather: shape mismatch") };
+                        lids.push(self.kids[start + l]);
                     }
-                    let (a, z) = (starts[l as usize], starts[l as usize + 1]);
+                    let (a, z) = (starts[l], starts[l + 1]);
                     let g = self.gather_nodes(&lids, &ptags[a..z], &poffs[a..z]);
                     out.push(g);
                 }
-                let one_lane = (0..n as usize).find(|&l| starts[l + 1] - starts[l] == rows);
+                let one_lane = (0..n).find(|&l| starts[l + 1] - starts[l] == rows);
                 let tags_out = match one_lane {
                     Some(l) => {
-                        Tags::Const { tag: l as u32 }
+                        Tags::Const { tag: l }
                     }
                     None => {
                         let mut t8 = Vec::new();
@@ -474,7 +473,7 @@ impl<'a> Heap<'a> {
                         Tags::Column { tags: t, offs: o }
                     }
                 };
-                let start = self.kids.len() as u32;
+                let start = self.kids.len();
                 self.kids.extend_from_slice(&out);
                 self.push(Node::Sum { rows, tags: tags_out, start, n })
             }
@@ -484,23 +483,23 @@ impl<'a> Heap<'a> {
     /// [`Heap::gather`] by spans: the result is rows `sa[i] .. sz[i]` of source `tags[i]`, for each
     /// `i` in order. Leaves copy each span as one range; lists turn a span of rows into one span of
     /// elements; sums, which route rows one at a time, expand their spans into rows.
-    fn gather_spans(&mut self, ids: &[u32], tags: &[u32], sa: &[usize], sz: &[usize]) -> u32 {
+    fn gather_spans(&mut self, ids: &[usize], tags: &[usize], sa: &[usize], sz: &[usize]) -> usize {
         let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
-        match self.nodes[ids[0] as usize] {
+        match self.nodes[ids[0]] {
             Node::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(Node::Leaf { col: NONE, kind }); }
                 let d = match kind {
                     Kind::I64 => {
                         let mut out = Vec::with_capacity(rows);
                         self.with_leaves(ids, |c| c.i64s(), |srcs| {
-                            for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i] as usize][sa[i]..sz[i]]); }
+                            for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
                         });
                         ColData::i64(out)
                     }
                     Kind::U8 => {
                         let mut out = Vec::with_capacity(rows);
                         self.with_leaves(ids, |c| c.u8s(), |srcs| {
-                            for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i] as usize][sa[i]..sz[i]]); }
+                            for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
                         });
                         ColData::u8(out)
                     }
@@ -514,13 +513,13 @@ impl<'a> Heap<'a> {
                 for f in 0..n {
                     fids.clear();
                     for &s in ids {
-                        let Node::Prod { start, .. } = self.nodes[s as usize] else { panic!("gather: shape mismatch") };
-                        fids.push(self.kids[(start + f) as usize]);
+                        let Node::Prod { start, .. } = self.nodes[s] else { panic!("gather: shape mismatch") };
+                        fids.push(self.kids[start + f]);
                     }
                     let g = self.gather_spans(&fids, tags, sa, sz);
                     out.push(g);
                 }
-                let start = self.kids.len() as u32;
+                let start = self.kids.len();
                 self.kids.extend_from_slice(&out);
                 self.push(Node::Prod { rows, start, n })
             }
@@ -529,7 +528,7 @@ impl<'a> Heap<'a> {
                 let mut stride: Option<usize> = None;
                 let mut uniform = true;
                 for &s in ids {
-                    let Node::List { rows: srows, bounds, elems } = self.nodes[s as usize] else { panic!("gather: shape mismatch") };
+                    let Node::List { rows: srows, bounds, elems } = self.nodes[s] else { panic!("gather: shape mismatch") };
                     eids.push(elems);
                     match bounds {
                         Bounds::Stride { k } if srows > 0 => {
@@ -544,8 +543,8 @@ impl<'a> Heap<'a> {
                 let mut ends = Vec::with_capacity(rows);
                 {
                     // Each source's bounds, read once: a stride, or its row ends.
-                    let view = |s: u32| -> (usize, &[i64]) {
-                        match self.nodes[s as usize] {
+                    let view = |s: usize| -> (usize, &[i64]) {
+                        match self.nodes[s] {
                             Node::List { bounds: Bounds::Stride { k }, .. } => (k, &[][..]),
                             Node::List { bounds: Bounds::Ends { col }, .. } => (0, self.col(col).i64s()),
                             _ => unreachable!(),
@@ -563,7 +562,7 @@ impl<'a> Heap<'a> {
                     let mut acc = 0i64;
                     for i in 0..tags.len() {
                         let (a, z) = (sa[i], sz[i]);
-                        let (k, e) = views[tags[i] as usize];
+                        let (k, e) = views[tags[i]];
                         // A source with no row ends is strided (a list with rows always has ends).
                         let (ra, rz) = if e.is_empty() {
                             ends.extend((1..=(z - a) as i64).map(|j| acc + j * k as i64));
@@ -594,16 +593,16 @@ impl<'a> Heap<'a> {
                     rt.extend(std::iter::repeat_n(tags[i], sz[i] - sa[i]));
                     ro.extend(sa[i]..sz[i]);
                 }
-                let out = self.gather_nodes(ids, &rt, &ro);
-                out
+                
+                self.gather_nodes(ids, &rt, &ro)
             }
         }
     }
 
     /// Call `f` with the leaves of `ids` as slices: on the stack for up to 16 sources.
-    fn with_leaves<'s, T: 's>(&'s self, ids: &[u32], get: impl Fn(ColRef<'s>) -> &'s [T], f: impl FnOnce(&[&'s [T]])) {
-        let slice = |id: u32| -> &'s [T] {
-            match self.nodes[id as usize] {
+    fn with_leaves<'s, T: 's>(&'s self, ids: &[usize], get: impl Fn(ColRef<'s>) -> &'s [T], f: impl FnOnce(&[&'s [T]])) {
+        let slice = |id: usize| -> &'s [T] {
+            match self.nodes[id] {
                 Node::Leaf { col, .. } => if col == NONE { &[] } else { get(self.col(col)) },
                 _ => panic!("gather: shape mismatch"),
             }
@@ -619,8 +618,8 @@ impl<'a> Heap<'a> {
     }
 
     /// Row `o` of list header `n`, as an element range.
-    fn span(&self, n: u32, o: usize) -> (usize, usize) {
-        let Node::List { bounds, .. } = self.nodes[n as usize] else { panic!("gather: shape mismatch") };
+    fn span(&self, n: usize, o: usize) -> (usize, usize) {
+        let Node::List { bounds, .. } = self.nodes[n] else { panic!("gather: shape mismatch") };
         match bounds {
             Bounds::Stride { k } => (o * k, (o + 1) * k),
             Bounds::Ends { col } => {
@@ -631,11 +630,11 @@ impl<'a> Heap<'a> {
     }
 
     /// Row `o` of sum header `n`: its lane and its offset in that lane.
-    fn lane_at(&self, n: u32, o: usize) -> (u32, usize) {
-        let Node::Sum { tags, .. } = self.nodes[n as usize] else { panic!("gather: shape mismatch") };
+    fn lane_at(&self, n: usize, o: usize) -> (usize, usize) {
+        let Node::Sum { tags, .. } = self.nodes[n] else { panic!("gather: shape mismatch") };
         match tags {
             Tags::Const { tag } => (tag, o),
-            Tags::Column { tags, offs } => (self.col(tags).u8s()[o] as u32, self.col(offs).i64s()[o] as usize),
+            Tags::Column { tags, offs } => (self.col(tags).u8s()[o] as usize, self.col(offs).i64s()[o] as usize),
         }
     }
 
@@ -646,15 +645,15 @@ impl<'a> Heap<'a> {
     /// place one is made. Shared headers are copied once.
     pub fn extract(&mut self, v: V) -> Term {
         let mut term = Term { nodes: Vec::new(), kids: Vec::new(), cols: Vec::new(), root: 0 };
-        let mut memo: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut memo: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         term.root = self.extract_node(v.0, &mut term, &mut memo);
         self.release(v);
         term
     }
 
-    fn extract_col(&mut self, c: u32, term: &mut Term) -> u32 {
+    fn extract_col(&mut self, c: usize, term: &mut Term) -> usize {
         if c == NONE { return NONE; }
-        let arc = match std::mem::replace(&mut self.cols[c as usize], Slot::Dead) {
+        let arc = match std::mem::replace(&mut self.cols[c], Slot::Dead) {
             Slot::Local(d) => Arc::new(d),
             Slot::Shared(a) => a,
             // A borrowed lane cannot outlive the arena: its elements are copied, once.
@@ -663,18 +662,18 @@ impl<'a> Heap<'a> {
             Slot::Dead => panic!("extract of a released column"),
         };
         term.cols.push(arc.clone());
-        self.cols[c as usize] = Slot::Shared(arc);
-        (term.cols.len() - 1) as u32
+        self.cols[c] = Slot::Shared(arc);
+        term.cols.len() - 1
     }
 
-    fn extract_node(&mut self, n: u32, term: &mut Term, memo: &mut std::collections::HashMap<u32, u32>) -> u32 {
+    fn extract_node(&mut self, n: usize, term: &mut Term, memo: &mut std::collections::HashMap<usize, usize>) -> usize {
         if let Some(&m) = memo.get(&n) { return m; }
-        let node = match self.nodes[n as usize] {
+        let node = match self.nodes[n] {
             Node::Leaf { col, kind } => Node::Leaf { col: self.extract_col(col, term), kind },
             Node::Prod { rows, start, n: k } => {
                 let mut tmp = Vec::new();
-                for i in 0..k { let c = self.kids[(start + i) as usize]; let m = self.extract_node(c, term, memo); tmp.push(m); }
-                let s = term.kids.len() as u32;
+                for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
+                let s = term.kids.len();
                 term.kids.extend_from_slice(&tmp);
                 Node::Prod { rows, start: s, n: k }
             }
@@ -689,14 +688,14 @@ impl<'a> Heap<'a> {
                     t => t,
                 };
                 let mut tmp = Vec::new();
-                for i in 0..k { let c = self.kids[(start + i) as usize]; let m = self.extract_node(c, term, memo); tmp.push(m); }
-                let s = term.kids.len() as u32;
+                for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
+                let s = term.kids.len();
                 term.kids.extend_from_slice(&tmp);
                 Node::Sum { rows, tags, start: s, n: k }
             }
         };
         term.nodes.push(node);
-        let m = (term.nodes.len() - 1) as u32;
+        let m = term.nodes.len() - 1;
         memo.insert(n, m);
         m
     }
@@ -721,9 +720,9 @@ impl<'a> Heap<'a> {
     }
 
     fn import_inner(&mut self, t: &Term, ncols: usize, mut col: impl FnMut(usize) -> Col) -> V {
-        let (nbase, kbase, cbase) = (self.nodes.len() as u32, self.kids.len() as u32, self.cols.len() as u32);
+        let (nbase, kbase, cbase) = (self.nodes.len(), self.kids.len(), self.cols.len());
         for i in 0..ncols { let c = col(i); self.cols.push(Slot::Shared(c)); }
-        let cmap = |c: u32| if c == NONE { NONE } else { c + cbase };
+        let cmap = |c: usize| if c == NONE { NONE } else { c + cbase };
         self.kids.extend(t.kids.iter().map(|k| k + nbase));
         for node in &t.nodes {
             let n = match *node {
@@ -745,9 +744,9 @@ impl<'a> Heap<'a> {
             self.refs.push(0);
         }
         // Counts: one per parent slot, one for the handle returned.
-        for k in &t.kids { self.refs[(k + nbase) as usize] += 1; }
-        for node in &t.nodes { if let Node::List { elems, .. } = node { self.refs[(elems + nbase) as usize] += 1; } }
-        self.refs[(t.root + nbase) as usize] += 1;
+        for k in &t.kids { self.refs[k + nbase] += 1; }
+        for node in &t.nodes { if let Node::List { elems, .. } = node { self.refs[elems + nbase] += 1; } }
+        self.refs[t.root + nbase] += 1;
         V(t.root + nbase)
     }
 
@@ -767,9 +766,9 @@ impl<'a> Heap<'a> {
         self.show_node(v.0, i, &mut s);
         s
     }
-    fn show_node(&self, n: u32, i: usize, s: &mut String) {
+    fn show_node(&self, n: usize, i: usize, s: &mut String) {
         use std::fmt::Write;
-        match self.nodes[n as usize] {
+        match self.nodes[n] {
             Node::Leaf { col, kind } => match kind {
                 Kind::I64 => write!(s, "{}", self.col(col).i64s()[i]).unwrap(),
                 Kind::U8 => write!(s, "b{}", self.col(col).u8s()[i]).unwrap(),
@@ -788,7 +787,7 @@ impl<'a> Heap<'a> {
             Node::Sum { start, .. } => {
                 let (l, w) = self.lane_at(n, i);
                 write!(s, "#{l} ").unwrap();
-                self.show_node(self.kids[(start + l) as usize], w, s);
+                self.show_node(self.kids[start + l], w, s);
             }
         }
     }
