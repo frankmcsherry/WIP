@@ -185,3 +185,9 @@ impl std::fmt::Debug for ColData {
         write!(f, "Col({:?}, {} rows)", self.kind(), self.len())
     }
 }
+
+/// A float's order key: its bits, flipped so that unsigned order is the float's total order.
+pub fn key(f: f64) -> u64 {
+    let b = f.to_bits();
+    if b >> 63 == 1 { !b } else { b ^ (1 << 63) }
+}

@@ -9,7 +9,7 @@
 use corgi::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
 use corgi_flat::col::ColData;
 use corgi_flat::eval::{Builder, Eval, Op, Program};
-use corgi_flat::kernels::{gather::GatherOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
+use corgi_flat::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
 use corgi_flat::kernels::wise::{Bin, Num, Pred as P, Shift};
 use corgi_flat::col::Kind;
 use corgi_flat::heap::{BoundsIn, Const, Heap, Shape as FShape, TagsIn, V};
@@ -94,15 +94,15 @@ fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Flatten => ShapeOp::Flatten.into(),
             COp::Chunk(k) => ShapeOp::Chunk(*k).into(),
             COp::Cut => ShapeOp::Cut.into(),
-            COp::Filter => GatherOp::Filter.into(),
-            COp::Append => GatherOp::Append.into(),
-            COp::CapList => GatherOp::CapList.into(),
-            COp::Gather => GatherOp::Gather.into(),
+            COp::Filter => MoveOp::Filter.into(),
+            COp::Append => MoveOp::Append.into(),
+            COp::CapList => MoveOp::CapList.into(),
+            COp::Gather => MoveOp::Gather.into(),
             COp::Range => RowsOp::Range.into(),
             COp::Iota => RowsOp::Iota.into(),
             COp::Inject(t, shapes) => ShapeOp::Inject(*t, shapes.iter().map(|s| s.as_ref().map(flat_shape).unwrap_or(FShape::Prod(vec![]))).collect()).into(),
-            COp::Branch(n) => GatherOp::Branch(*n).into(),
-            COp::Unwrap => GatherOp::Unwrap.into(),
+            COp::Branch(n) => MoveOp::Branch(*n).into(),
+            COp::Unwrap => MoveOp::Unwrap.into(),
             COp::Hash => OrderOp::Hash.into(),
             COp::Pattern(_) => Op::Id,
             COp::Ref => Op::Ref,

@@ -20,6 +20,9 @@
 //! finds unique. This is the same rule corgi applies today with `Arc::get_mut` on leaves, moved to
 //! the header counts.
 
+mod gather;
+mod routes;
+
 use crate::col::{Col, ColData, ColRef, Elem, Kind, Lane};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -54,7 +57,7 @@ pub enum Tags {
 #[derive(Clone, Copy, Debug)]
 pub struct Header {
     pub rows: usize,
-    /// Handles and parent slots that point at this node. In a [`Term`], parent slots only.
+    /// Handles and parent slots that point at this node. In a [`Term`](crate::term::Term), parent slots only.
     pub refs: usize,
     pub kind: NodeKind,
 }
@@ -145,16 +148,6 @@ pub struct Heap<'a> {
     /// Children of products and sums: indices into `hdrs`.
     pub(crate) kids: Vec<usize>,
     pub(crate) cols: Vec<Slot<'a>>,
-}
-
-/// A value outside any arena: its reachable headers, renumbered from zero, and its columns.
-/// This is the storage form (what a chunk would keep); `Heap::import` brings it back in.
-#[derive(Clone, Debug)]
-pub struct Term {
-    pub hdrs: Vec<Header>,
-    pub kids: Vec<usize>,
-    pub cols: Vec<Col>,
-    pub root: usize,
 }
 
 impl<'a> Heap<'a> {
@@ -402,68 +395,6 @@ impl<'a> Heap<'a> {
         self.cols[c] = Slot::Dead;
     }
 
-    // ---- routes --------------------------------------------------------------------------------
-
-    /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
-    /// For ops that can work through a route rather than have it resolved.
-    pub fn peek(&self, v: &V) -> Option<(usize, usize)> {
-        match self.hdrs[v.0].kind { NodeKind::Select { base, positions } => Some((base, positions)), _ => None }
-    }
-
-    /// Make `v` a plain node, resolving a route into a copy of the rows it names. The copy
-    /// replaces the route's header in place, so every holder of `v` sees it and later reads
-    /// do not resolve again. Ops that do not look through routes call this first.
-    pub fn flat(&mut self, v: &V) { self.flat_node(v.0) }
-
-    pub(crate) fn flat_node(&mut self, n: usize) {
-        let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
-        let offs = self.positions_of(positions);
-        let m = self.gather_nodes(&[base], &vec![0; offs.len()], &offs);
-        // The copy's header moves into the route's slot; its own slot is left unreachable.
-        self.hdrs[n].kind = self.hdrs[m].kind;
-        self.hdrs[m] = Header { rows: 0, refs: 0, kind: NodeKind::Prod { start: 0, n: 0 } };
-        self.release_node(base);
-        self.release_node(positions);
-    }
-
-    /// Rows `positions` of node `base`, as a new node (count 1): a route, or for a leaf a copy.
-    /// A route of a route composes, so routes never chain. `positions` is an `i64` leaf; the
-    /// new route takes its own reference to it, and to `base`.
-    pub(crate) fn route(&mut self, base: usize, positions: usize) -> usize {
-        let rows = self.hdrs[positions].rows;
-        match self.hdrs[base].kind {
-            NodeKind::Leaf { .. } => {
-                let offs = self.positions_of(positions);
-                self.gather_nodes(&[base], &vec![0; rows], &offs)
-            }
-            NodeKind::Select { base: b, positions: inner } => {
-                // The composed positions: the inner route's positions, read at these. A miss in
-                // either stays a miss.
-                let (outer, inner_at) = (self.positions_of(positions), self.positions_of(inner));
-                let at: Vec<i64> = outer.iter().map(|&p| inner_at.get(p).map_or(-1, |&q| q as i64)).collect();
-                let composed = self.push_leaf_i64(at);
-                self.hdrs[b].refs += 1;
-                self.push(rows, NodeKind::Select { base: b, positions: composed })
-            }
-            _ => {
-                self.hdrs[base].refs += 1;
-                self.hdrs[positions].refs += 1;
-                self.push(rows, NodeKind::Select { base, positions })
-            }
-        }
-    }
-
-    pub(crate) fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {
-        let rows = xs.len();
-        let col = self.push_col(Slot::Local(ColData::i64(xs)));
-        self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 })
-    }
-
-    pub(crate) fn positions_of(&self, positions: usize) -> Vec<usize> {
-        let NodeKind::Leaf { col, .. } = self.hdrs[positions].kind else { unreachable!("positions are a leaf") };
-        if col == NONE { Vec::new() } else { self.col(col).i64s().iter().map(|&p| p as usize).collect() }
-    }
-
     // ---- taking apart --------------------------------------------------------------------------
 
     /// Field `i` of a product, consuming the product's handle. If the handle was the only
@@ -574,121 +505,7 @@ impl<'a> Heap<'a> {
         }
     }
 
-    // ---- leaving and entering ------------------------------------------------------------------
-
-    /// The value as a [`Term`], consuming the handle: its reachable headers renumbered, children
-    /// before parents, and its columns as `Arc`s. A local column gets its `Arc` here, the only
-    /// place one is made. Shared headers are copied once.
-    pub fn extract(&mut self, v: V) -> Term {
-        let mut term = Term { hdrs: Vec::new(), kids: Vec::new(), cols: Vec::new(), root: 0 };
-        let mut memo: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        term.root = self.extract_node(v.0, &mut term, &mut memo);
-        // A term's counts are its parent slots: children of products and sums, and list elements.
-        for i in 0..term.kids.len() { let k = term.kids[i]; term.hdrs[k].refs += 1; }
-        for i in 0..term.hdrs.len() {
-            if let NodeKind::List { elems, .. } = term.hdrs[i].kind { term.hdrs[elems].refs += 1; }
-        }
-        self.release(v);
-        term
-    }
-
-    pub(crate) fn extract_col(&mut self, c: usize, term: &mut Term) -> usize {
-        if c == NONE { return NONE; }
-        let arc = match std::mem::replace(&mut self.cols[c], Slot::Dead) {
-            Slot::Local(d) => Arc::new(d),
-            Slot::Shared(a) => a,
-            // A borrowed lane cannot outlive the arena: its elements are copied, once.
-            Slot::Borrowed(l) => Arc::new(l.view().prefix(l.len())),
-            Slot::Dead => panic!("extract of a released column"),
-        };
-        term.cols.push(arc.clone());
-        self.cols[c] = Slot::Shared(arc);
-        term.cols.len() - 1
-    }
-
-    pub(crate) fn extract_node(&mut self, n: usize, term: &mut Term, memo: &mut std::collections::HashMap<usize, usize>) -> usize {
-        if let Some(&m) = memo.get(&n) { return m; }
-        // A term holds plain data: a route leaves as the rows it names.
-        self.flat_node(n);
-        let rows = self.hdrs[n].rows;
-        let kind = match self.hdrs[n].kind {
-            NodeKind::Select { .. } => unreachable!("resolved above"),
-            NodeKind::Leaf { col, kind } => NodeKind::Leaf { col: self.extract_col(col, term), kind },
-            NodeKind::Prod { start, n: k } => {
-                let mut tmp = Vec::new();
-                for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
-                let s = term.kids.len();
-                term.kids.extend_from_slice(&tmp);
-                NodeKind::Prod { start: s, n: k }
-            }
-            NodeKind::List { bounds, elems } => {
-                let bounds = match bounds { Bounds::Ends { col } => Bounds::Ends { col: self.extract_col(col, term) }, b => b };
-                let elems = self.extract_node(elems, term, memo);
-                NodeKind::List { bounds, elems }
-            }
-            NodeKind::Sum { tags, start, n: k } => {
-                let tags = match tags {
-                    Tags::Column { tags, offs } => Tags::Column { tags: self.extract_col(tags, term), offs: self.extract_col(offs, term) },
-                    t => t,
-                };
-                let mut tmp = Vec::new();
-                for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
-                let s = term.kids.len();
-                term.kids.extend_from_slice(&tmp);
-                NodeKind::Sum { tags, start: s, n: k }
-            }
-        };
-        term.hdrs.push(Header { rows, refs: 0, kind });
-        let m = term.hdrs.len() - 1;
-        memo.insert(n, m);
-        m
-    }
-
-    /// Bring a term in by reference: its headers are appended (renumbered), its columns cloned
-    /// as `Arc`s. No allocation in a warm arena beyond the `Arc` increments.
-    pub fn import(&mut self, t: &Term) -> V {
-        self.import_with(t, |c| c.clone())
-    }
-
-    /// Bring a term in by value: its columns move in, so a column the term held alone stays
-    /// writable in place.
-    pub fn import_owned(&mut self, t: Term) -> V {
-        let ncols = t.cols.len();
-        let mut cols = t.cols.into_iter();
-        let t = Term { hdrs: t.hdrs, kids: t.kids, cols: Vec::new(), root: t.root };
-        self.import_inner(&t, ncols, |_| cols.next().expect("a term's columns, in order"))
-    }
-
-    pub(crate) fn import_with(&mut self, t: &Term, col: impl Fn(&Col) -> Col) -> V {
-        self.import_inner(t, t.cols.len(), |i| col(&t.cols[i]))
-    }
-
-    pub(crate) fn import_inner(&mut self, t: &Term, ncols: usize, mut col: impl FnMut(usize) -> Col) -> V {
-        let (nbase, kbase, cbase) = (self.hdrs.len(), self.kids.len(), self.cols.len());
-        for i in 0..ncols { let c = col(i); self.cols.push(Slot::Shared(c)); }
-        let cmap = |c: usize| if c == NONE { NONE } else { c + cbase };
-        self.kids.extend(t.kids.iter().map(|k| k + nbase));
-        for h in &t.hdrs {
-            let kind = match h.kind {
-                NodeKind::Select { .. } => unreachable!("a term holds no routes"),
-                NodeKind::Leaf { col, kind } => NodeKind::Leaf { col: cmap(col), kind },
-                NodeKind::Prod { start, n } => NodeKind::Prod { start: start + kbase, n },
-                NodeKind::List { bounds, elems } => NodeKind::List {
-                    bounds: match bounds { Bounds::Ends { col } => Bounds::Ends { col: cmap(col) }, b => b },
-                    elems: elems + nbase,
-                },
-                NodeKind::Sum { tags, start, n } => NodeKind::Sum {
-                    tags: match tags { Tags::Column { tags, offs } => Tags::Column { tags: cmap(tags), offs: cmap(offs) }, t => t },
-                    start: start + kbase,
-                    n,
-                },
-            };
-            // A term's counts are its parent slots; the handle returned adds one to the root.
-            self.hdrs.push(Header { rows: h.rows, refs: h.refs, kind });
-        }
-        self.hdrs[t.root + nbase].refs += 1;
-        V(t.root + nbase)
-    }
+    // ---- clearing ------------------------------------------------------------------------------
 
     /// Release everything. Handles from before are invalid after. The arrays keep their capacity.
     pub fn reset(&mut self) {

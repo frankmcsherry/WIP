@@ -3,7 +3,7 @@
 
 use crate::col::ColData;
 use crate::heap::{Heap, V};
-use crate::kernels::wise::key;
+use crate::col::key;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]

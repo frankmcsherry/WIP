@@ -6,7 +6,7 @@
 
 use crate::col::ColData;
 use crate::heap::{Const, Heap, V};
-use crate::kernels::{gather::GatherOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
+use crate::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
 /// One operation on one input value: the structural core, one family of kernels, or a body.
 #[derive(Clone, Debug)]
@@ -24,7 +24,7 @@ pub enum Op {
     Unit,
     /// The kernel families, each in its file under `kernels`.
     Shape(ShapeOp),
-    Gather(GatherOp),
+    Move(MoveOp),
     Wise(WiseOp),
     Rows(RowsOp),
     Order(OrderOp),
@@ -41,7 +41,7 @@ pub enum Op {
 }
 
 impl From<ShapeOp> for Op { fn from(o: ShapeOp) -> Op { Op::Shape(o) } }
-impl From<GatherOp> for Op { fn from(o: GatherOp) -> Op { Op::Gather(o) } }
+impl From<MoveOp> for Op { fn from(o: MoveOp) -> Op { Op::Move(o) } }
 impl From<WiseOp> for Op { fn from(o: WiseOp) -> Op { Op::Wise(o) } }
 impl From<RowsOp> for Op { fn from(o: RowsOp) -> Op { Op::Rows(o) } }
 impl From<OrderOp> for Op { fn from(o: OrderOp) -> Op { Op::Order(o) } }
@@ -160,7 +160,7 @@ impl Eval {
             }
             Op::Unit => { let rows = h.rows(&x); h.release(x); h.unit(rows) }
             Op::Shape(op) => h.apply_shape(op, x),
-            Op::Gather(op) => h.apply_gather(op, x),
+            Op::Move(op) => h.apply_move(op, x),
             Op::Wise(op) => h.apply_wise(op, x),
             Op::Rows(op) => h.apply_rows(op, x),
             Op::Order(op) => h.apply_order(op, x),

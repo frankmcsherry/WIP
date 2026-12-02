@@ -12,9 +12,11 @@
 
 use crate::col::{ColData, ColRef};
 use crate::heap::{Heap, NodeKind, NONE, V};
-use crate::kernels::foldhash;
-use crate::kernels::wise::key;
+
+use crate::col::key;
 use std::cmp::Ordering;
+
+mod foldhash;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]

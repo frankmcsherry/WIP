@@ -6,7 +6,7 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::col::{ColData, Kind, Lane};
+use crate::col::{key, ColData, Kind, Lane};
 use crate::heap::{Heap, NodeKind, Slot, NONE, V};
 use std::sync::Arc;
 
@@ -115,12 +115,6 @@ macro_rules! with_pred {
             Pred::Ge => { let $t = |o: std::cmp::Ordering| o.is_ge(); $body }
         }
     };
-}
-
-/// A float's order key: its bits, flipped so that unsigned order is the float's total order.
-pub fn key(f: f64) -> u64 {
-    let b = f.to_bits();
-    if b >> 63 == 1 { !b } else { b ^ (1 << 63) }
 }
 
 impl<'a> Heap<'a> {
