@@ -161,10 +161,6 @@ impl<'s> ColRef<'s> {
             _ => by_kind!(self.kind(), T => ColData::new(self.get::<T>()[..n].to_vec())),
         }
     }
-    /// The elements in a buffer: a copy of a slice, the values of an affine column.
-    pub fn dense(self) -> ColData {
-        match self { ColRef::Affine(f) => ColData::i64(f.to_vec()), _ => self.prefix(self.len()) }
-    }
 }
 
 /// Parcel one buffer of words into lanes: lane `i` is `(kind, words, len)`, the word range it

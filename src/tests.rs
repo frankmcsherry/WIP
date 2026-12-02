@@ -92,7 +92,7 @@ fn fields_of_a_route_share_its_positions_and_leaves_are_copied() {
     let g1 = h.share(&g);
     let f0 = h.field(g, 0);
     assert!(h.peek(&f0).is_none(), "a leaf field is copied");
-    assert_eq!(h.leaf_i64s(&f0), &[30, 10]);
+    assert_eq!(&*h.ints(&f0), &[30, 10]);
     let f1 = h.field(g1, 1);
     let (_, pos1) = h.peek(&f1).expect("a product field stays a route");
     assert_eq!(pos1, positions, "the field's route shares the positions");
@@ -258,8 +258,8 @@ fn in_place_only_when_unique() {
     let b = h.share(&a);
     let (c, wrote) = add_scalar(&mut h, a, 1);
     assert!(!wrote, "a shared leaf is copied");
-    assert_eq!(h.leaf_i64s(&b), &[2, 3, 4]);
-    assert_eq!(h.leaf_i64s(&c), &[3, 4, 5]);
+    assert_eq!(&*h.ints(&b), &[2, 3, 4]);
+    assert_eq!(&*h.ints(&c), &[3, 4, 5]);
     // Once the other handle is gone, `b` is unique again.
     h.release(c);
     let (_b, wrote) = add_scalar(&mut h, b, 1);
@@ -308,7 +308,7 @@ fn extract_then_import_round_trips_and_keeps_uniqueness() {
     let f = h.field(v, 0);
     let (f, wrote) = add_scalar(&mut h, f, 1);
     assert!(wrote, "an imported-by-value column the term held alone is writable");
-    assert_eq!(h.leaf_i64s(&f), &[4, 5, 6, 7, 8]);
+    assert_eq!(&*h.ints(&f), &[4, 5, 6, 7, 8]);
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn lanes_hydrate_a_value_without_copying() {
         let v = h.prod([n, t]);
         let x = h.share(&v);
         let f = h.field(x, 0);
-        assert_eq!(h.leaf_i64s(&f).as_ptr(), ptr, "the leaf reads the input buffer itself");
+        assert_eq!(h.ints(&f).as_ptr(), ptr, "the leaf reads the input buffer itself");
         h.release(f);
         assert_eq!(h.show_row(&v, 0), "(10, [b104, b101, b108, b108, b111])");
         assert_eq!(h.show_row(&v, 1), "(20, [])");
@@ -431,11 +431,11 @@ mod eval_tests {
     fn map_writes_a_unique_list_in_place() {
         let mut h = Heap::new();
         let v = list(&mut h, &[&[1, 2], &[], &[3]]);
-        let before = { let s = h.share(&v); let e = h.elems(s); let p = h.leaf_i64s(&e).as_ptr(); h.release(e); p };
+        let before = { let s = h.share(&v); let e = h.elems(s); let p = h.ints(&e).as_ptr(); h.release(e); p };
         let out = eval(&mut h, &map_affine(), v);
         assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
         let e = h.elems(out);
-        assert_eq!(h.leaf_i64s(&e).as_ptr(), before, "the elements were written where they were");
+        assert_eq!(h.ints(&e).as_ptr(), before, "the elements were written where they were");
     }
 
     #[test]

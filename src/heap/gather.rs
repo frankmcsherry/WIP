@@ -55,8 +55,9 @@ impl<'a> Heap<'a> {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
                 // A constant, read anywhere in its rows, is the same constant.
                 if let [src] = ids {
-                    if let Some(f) = self.const_leaf(*src) {
-                        if offs.iter().all(|&o| o < f.len) { return self.affine_leaf(Affine::constant(f.a, rows)).0; }
+                    if let Some(k) = self.const_int(&V(*src)) {
+                        let len = self.hdrs[*src].rows;
+                        if offs.iter().all(|&o| o < len) { return self.affine_leaf(Affine::constant(k, rows)).0; }
                     }
                 }
                 for &s in ids { self.densify(s); }
@@ -201,7 +202,7 @@ impl<'a> Heap<'a> {
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
                 if let [src] = ids {
-                    if let Some(f) = self.const_leaf(*src) { return self.affine_leaf(Affine::constant(f.a, rows)).0; }
+                    if let Some(k) = self.const_int(&V(*src)) { return self.affine_leaf(Affine::constant(k, rows)).0; }
                 }
                 for &s in ids { self.densify(s); }
                 let Some(kind) = self.common_kind(ids) else {
@@ -388,14 +389,6 @@ impl<'a> Heap<'a> {
         if kinds.all(|k| k == first) { return Some(first); }
         assert!(ids.iter().filter_map(|&s| kind_of(s)).all(|k| k != Kind::F64), "gather: floats and integers in one column");
         None
-    }
-
-    /// The constant a leaf holds, if it is an affine constant.
-    fn const_leaf(&self, n: usize) -> Option<Affine> {
-        match self.hdrs[n].kind {
-            NodeKind::Leaf { col, .. } if col != NONE => self.col(col).affine().filter(|f| f.b == 0),
-            _ => None,
-        }
     }
 
     fn is_route(&self, n: usize) -> bool { matches!(self.hdrs[n].kind, NodeKind::Select { .. }) }

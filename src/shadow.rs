@@ -8,6 +8,8 @@
 //! `compare_at`, one row pair per call, is only counted. `FLAT_SHADOW_SAMPLE=<n>` (default 300) bounds how many calls of each kind and shape
 //! the flat engine runs; corgi's time is kept for all calls and for the sampled ones apart.
 
+pub mod census;
+
 use crate::bridge::{plain, to_flat, translate};
 use crate::eval::{Eval, Program};
 use crate::heap::{Ends, Heap, V};
