@@ -99,6 +99,8 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Inject(t, shapes) => ShapeOp::Inject(*t, shapes.iter().map(|s| s.as_ref().map(flat_shape).unwrap_or(FShape::Prod(vec![]))).collect()).into(),
             COp::Branch(n) => MoveOp::Branch(*n).into(),
             COp::Unwrap => MoveOp::Unwrap.into(),
+            COp::Weave => ShapeOp::Weave.into(),
+            COp::Unweave => ShapeOp::Unweave.into(),
             COp::Hash => OrderOp::Hash.into(),
             COp::Pattern(_) => Op::Id,
             COp::Ref => Op::Ref,
@@ -108,7 +110,6 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Fold(g) => Op::Fold(translate(g)?),
             COp::FoldScan(g) => Op::FoldScan(translate(g)?),
             COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| translate(g).map(|p| (*k, p))).collect::<Result<_, _>>()?),
-            other => return Err(format!("{other:?}")),
         },
         NumOp::Arith(a) => match a {
             ArithOp::Bin(b) => WiseOp::Bin(bin(b)).into(),

@@ -200,6 +200,17 @@ impl<'a> Heap<'a> {
                 let g = self.gather_at(elems, &inner, spans, e);
                 self.list_like(p, V(g)).0
             }
+            NodeKind::Sum { start, n, .. } => {
+                // Each lane's rows keep their owners: lane row `o` of lane `t` is the row tagged
+                // `t` at offset `o`. A lane row no row reaches is read against row 0's haystack,
+                // and nothing reads it.
+                let (tags, offs) = self.tag_columns(p);
+                let mut owners: Vec<Vec<usize>> = (0..n).map(|l| vec![0; self.hdrs[self.kids[start + l]].rows]).collect();
+                for (i, (&t, &o)) in tags.iter().zip(&offs).enumerate() { owners[t][o] = owner[i]; }
+                let mut lanes = Vec::with_capacity(n);
+                for (l, owners) in owners.iter().enumerate() { lanes.push(V(self.gather_at(self.kids[start + l], owners, spans, e))); }
+                self.sum_like(p, lanes).0
+            }
             k => panic!("gather: positions of {k:?}"),
         }
     }

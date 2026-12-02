@@ -2,7 +2,7 @@
 //! they are; `zip` and `chunk` copy them only when rows disagree in length or leave a remainder.
 
 use crate::col::ColData;
-use crate::heap::{Bounds, BoundsIn, Ends, Heap, NodeKind, Shape, TagsIn, V};
+use crate::heap::{Bounds, BoundsIn, Ends, Heap, NodeKind, Shape, Tags, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -17,6 +17,9 @@ pub enum ShapeOp {
     Cut,
     /// Into lane `t` of a sum whose lanes have these shapes.
     Inject(usize, Vec<Shape>),
+    /// A list of sums as its tags and a list per lane, and back.
+    Unweave,
+    Weave,
 }
 
 impl<'a> Heap<'a> {
@@ -31,6 +34,8 @@ impl<'a> Heap<'a> {
             ShapeOp::Chunk(k) => self.chunk(x, *k),
             ShapeOp::Cut => self.cut(x),
             ShapeOp::Inject(t, lanes) => self.inject(x, *t, lanes),
+            ShapeOp::Unweave => self.unweave(x),
+            ShapeOp::Weave => self.weave(x),
         }
     }
 
@@ -189,5 +194,58 @@ impl<'a> Heap<'a> {
         let mut x = Some(x);
         let vs: Vec<V> = lanes.iter().enumerate().map(|(l, s)| if l == tag { x.take().unwrap() } else { self.empty(s) }).collect();
         self.sum(TagsIn::Const { tag, rows }, vs)
+    }
+
+    /// `List<{A | B | ..}>` → `(List<Byte>, List<A>, List<B>, ..)`: the tags under the list's rows
+    /// (sharing the sum's tag column), and each lane's payloads under per-row counts of its tag.
+    /// A lane whose rows already lie in element order is kept as it is; otherwise its rows are
+    /// gathered into that order.
+    pub fn unweave(&mut self, x: V) -> V {
+        let e = self.elems_of(x.0);
+        self.flat_node(e);
+        let NodeKind::Sum { tags: t, start, n } = self.hdrs[e].kind else { panic!("unweave of a list of non-sums") };
+        let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
+        let (tags, offs) = self.tag_columns(e);
+        let (mut at, mut lane_ends) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+        let mut a = 0;
+        for z in self.ends(x.0).iter() {
+            for i in a..z { at[tags[i]].push(offs[i]); }
+            for (l, ends) in lane_ends.iter_mut().enumerate() { ends.push(at[l].len()); }
+            a = z;
+        }
+        let tag_leaf = match t {
+            Tags::Column { tags: c, .. } => self.leaf_on(c),
+            Tags::Const { tag } => self.leaf(ColData::u8(vec![tag as u8; tags.len()])),
+        };
+        let mut out = vec![self.list_like(x.0, tag_leaf)];
+        for ((&l, at), ends) in lanes.iter().zip(&at).zip(lane_ends) {
+            let in_order = at.len() == self.hdrs[l].rows && at.iter().enumerate().all(|(i, &p)| i == p);
+            let lane = if in_order { self.handle(l) } else { self.gather(&[&V(l)], &vec![0; at.len()], at) };
+            out.push(self.list_with(ends, lane));
+        }
+        self.release(x);
+        self.prod(out)
+    }
+
+    /// `(List<tag>, List<A>, List<B>, ..)` → `List<{A | B | ..}>`, the inverse of `unweave`: each
+    /// element takes its tag's lane's next payload. The lanes' elements are the sum's lanes.
+    pub fn weave(&mut self, x: V) -> V {
+        self.flat(&x);
+        let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("weave of a non-product") };
+        let lists: Vec<usize> = self.kids[start..start + n].to_vec();
+        let elems: Vec<usize> = lists.iter().map(|&l| self.elems_of(l)).collect();
+        let tags: Vec<u8> = self.ints(&V(elems[0])).iter().map(|&t| t as u8).collect();
+        let mut counts = vec![0i64; n - 1];
+        let offs: Vec<i64> = tags.iter().map(|&t| { counts[t as usize] += 1; counts[t as usize] - 1 }).collect();
+        let rows = tags.len();
+        let tags_in = match tags.first() {
+            Some(&t) if tags.iter().all(|&u| u == t) => TagsIn::Const { tag: t as usize, rows },
+            _ => TagsIn::Column { tags, offs },
+        };
+        let lanes: Vec<V> = elems[1..].iter().map(|&e| self.handle(e)).collect();
+        let sum = self.sum(tags_in, lanes);
+        let out = self.list_like(lists[0], sum);
+        self.release(x);
+        out
     }
 }

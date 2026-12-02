@@ -297,6 +297,13 @@ impl<'a> Heap<'a> {
         V(self.push(rows, NodeKind::Leaf { col, kind }))
     }
 
+    /// A leaf over column `c`, which it shares with the headers already holding it.
+    pub(crate) fn leaf_on(&mut self, c: usize) -> V {
+        self.share_col(c);
+        let (rows, kind) = (self.col(c).len(), self.col(c).kind());
+        V(self.push(rows, NodeKind::Leaf { col: c, kind }))
+    }
+
     pub fn empty_leaf(&mut self, kind: Kind) -> V { V(self.push(0, NodeKind::Leaf { col: NONE, kind })) }
 
     /// A product of `fields`, which move into it. At least one field (a fieldless product is `unit`).

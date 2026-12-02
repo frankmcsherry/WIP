@@ -223,6 +223,23 @@ fn gather_range_reads_through_a_route_without_resolving_it() {
 }
 
 #[test]
+fn weave_inverts_unweave() {
+    use crate::kernels::shape::ShapeOp;
+    let mut h = Heap::new();
+    // Rows [#1 7, #0 1, #0 2] and [#1 8]: lane 0 holds 1, 2; lane 1 holds 8, 7 (out of element order).
+    let a = ints(&mut h, &[1, 2]);
+    let b = ints(&mut h, &[8, 7]);
+    let s = h.sum(TagsIn::Column { tags: vec![1, 0, 0, 1], offs: vec![1, 0, 1, 0] }, [a, b]);
+    let l = h.list(BoundsIn::Ends(ColData::i64(vec![3, 4]).into()), s);
+    let before = (h.show_row(&l, 0), h.show_row(&l, 1));
+    let u = h.apply_shape(&ShapeOp::Unweave, l);
+    assert_eq!(h.show_row(&u, 0), "([b1, b0, b0], [1, 2], [7])");
+    assert_eq!(h.show_row(&u, 1), "([b1], [], [8])");
+    let w = h.apply_shape(&ShapeOp::Weave, u);
+    assert_eq!((h.show_row(&w, 0), h.show_row(&w, 1)), before);
+}
+
+#[test]
 fn in_place_only_when_unique() {
     let mut h = Heap::new();
     let a = ints(&mut h, &[1, 2, 3]);
