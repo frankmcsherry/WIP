@@ -574,8 +574,14 @@ mod hash {
                                         buf.clear();
                                         buf.extend(row.iter().map(|&x| x as u8));
                                         foldhash::hash(&buf, LIST)
-                                    } else {
+                                    } else if cfg!(target_endian = "little") {
+                                        // corgi hashes words as their little-endian bytes: the row
+                                        // in place, on a little-endian machine.
                                         foldhash::hash(bytemuck::cast_slice(row), WORDS)
+                                    } else {
+                                        buf.clear();
+                                        buf.extend(row.iter().flat_map(|&x| x.to_le_bytes()));
+                                        foldhash::hash(&buf, WORDS)
                                     }
                                 }).collect();
                             }

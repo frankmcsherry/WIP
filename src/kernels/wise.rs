@@ -317,6 +317,18 @@ impl<'a> Heap<'a> {
         out
     }
 
+    /// The order of element pairs of leaves `a` and `b`, read at their own storage when both are
+    /// `u8` or both `i64` (else `None`): one element compare per pair, no widening copy.
+    fn leaf_signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
+        fn go<T: Ord>(x: &[T], y: &[T], ia: &[usize], ib: &[usize]) -> Vec<i8> { ia.iter().zip(ib).map(|(&i, &j)| x[i].cmp(&y[j]) as i8).collect() }
+        let col = |n: usize| match self.hdrs[n].kind { NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)), _ => None };
+        match (col(a)?, col(b)?) {
+            (ColRef::U8(x), ColRef::U8(y)) => Some(go(x, y, ia, ib)),
+            (ColRef::I64(x), ColRef::I64(y)) => Some(go(x, y, ia, ib)),
+            _ => None,
+        }
+    }
+
     /// The order of row pairs of leaves `a` and `b`, whose rows are the element ranges `ra` and
     /// `rb` give, compared as slices: when both are stored as `u8` or both as `i64`, else `None`.
     /// The storages and the row ends are matched once, and each pair is one slice comparison.
@@ -343,7 +355,7 @@ impl<'a> Heap<'a> {
                 let out = if kind == Kind::F64 {
                     let (x, y) = (self.floats(&va), self.floats(&vb));
                     ia.iter().zip(ib).map(|(&i, &j)| key(x[i]).cmp(&key(y[j])) as i8).collect()
-                } else if let Some(out) = self.row_signs(a, b, Ends::stride(1, self.hdrs[a].rows), Ends::stride(1, self.hdrs[b].rows), ia, ib) {
+                } else if let Some(out) = self.leaf_signs(a, b, ia, ib) {
                     out
                 } else {
                     let (x, y) = (self.ints(&va), self.ints(&vb));

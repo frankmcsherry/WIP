@@ -127,7 +127,6 @@ impl Lane<'_> {
 }
 
 impl<'s> ColRef<'s> {
-    /// The elements, as type `T`; panics if the column holds another type.
     /// The elements, as type `T`; panics if the column holds another type, or is affine.
     pub fn get<T: Elem>(self) -> &'s [T] { T::of_ref(self).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND)) }
     pub fn i64s(self) -> &'s [i64] { self.get() }
