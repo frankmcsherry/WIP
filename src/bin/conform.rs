@@ -10,7 +10,8 @@ use corgi::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, 
 use corgi_flat::col::ColData;
 use corgi_flat::eval::{Builder, Const, Eval, Op, Program};
 use corgi_flat::kernels::wise::{Bin, Num, Pred as P, Shift};
-use corgi_flat::heap::{BoundsIn, Heap, Plain, TagsIn, V};
+use corgi_flat::col::Kind;
+use corgi_flat::heap::{BoundsIn, Heap, Plain, Shape as FShape, TagsIn, V};
 use std::time::Instant;
 
 // ---- translation ---------------------------------------------------------------------------
@@ -48,6 +49,18 @@ fn pred(p: &Pred) -> P {
     match p { Pred::Eq => P::Eq, Pred::Ne => P::Ne, Pred::Lt => P::Lt, Pred::Le => P::Le, Pred::Gt => P::Gt, Pred::Ge => P::Ge }
 }
 
+fn flat_shape(s: &Shape) -> FShape {
+    match s {
+        Shape::Int => FShape::Leaf(Kind::I64),
+        Shape::Float => FShape::Leaf(Kind::F64),
+        Shape::Unit => FShape::Prod(vec![]),
+        Shape::Prod(ss) => FShape::Prod(ss.iter().map(flat_shape).collect()),
+        Shape::Sum(ss) => FShape::Sum(ss.iter().map(flat_shape).collect()),
+        Shape::List(s) => FShape::List(Box::new(flat_shape(s))),
+        Shape::Ref(s) => flat_shape(s),
+    }
+}
+
 /// Row `r` of a plain value, as a constant.
 fn const_of(p: &Plain, r: usize) -> Const {
     match p {
@@ -69,6 +82,21 @@ fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Lit(v) => Op::Lit(const_of(&plain(v), 0)),
             COp::Unit => Op::Unit,
             COp::Select => Op::Select,
+            COp::Enlist => Op::Enlist,
+            COp::Zip => Op::Zip,
+            COp::Transpose => Op::Transpose,
+            COp::Flatten => Op::Flatten,
+            COp::Chunk(k) => Op::Chunk(*k),
+            COp::Cut => Op::Cut,
+            COp::Filter => Op::Filter,
+            COp::Append => Op::Append,
+            COp::CapList => Op::CapList,
+            COp::Gather => Op::Gather,
+            COp::Range => Op::Range,
+            COp::Iota => Op::Iota,
+            COp::Inject(t, shapes) => Op::Inject(*t, shapes.iter().map(|s| s.as_ref().map(flat_shape).unwrap_or(FShape::Prod(vec![]))).collect()),
+            COp::Branch(n) => Op::Branch(*n),
+            COp::Unwrap => Op::Unwrap,
             COp::Pattern(_) => Op::Id,
             COp::Ref => Op::Ref,
             COp::Clone => Op::Clone,
@@ -354,7 +382,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let time = args.iter().any(|a| a == "--time");
     let filter = args.iter().find(|a| !a.starts_with("--")).cloned();
-    std::panic::set_hook(Box::new(|_| {}));
+    if std::env::var("CONFORM_DEBUG").is_err() { std::panic::set_hook(Box::new(|_| {})); }
     let (mut ok, mut bad, mut missing) = (0, 0, 0);
     println!("| case | result{} |", if time { " | corgi ns/row | flat ns/row" } else { "" });
     println!("|---|---{}|", if time { "|---:|---:" } else { "" });

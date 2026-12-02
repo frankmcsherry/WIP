@@ -4,7 +4,7 @@
 //! step's value is moved to its last reader and shared (one increment) with the others, so an op
 //! that receives the only handle to a column may write it in place.
 
-use crate::heap::{Heap, V};
+use crate::heap::{Heap, Shape, V};
 use crate::kernels::wise::{Bin, Num, Pred, Shift};
 
 /// One operation on one input value.
@@ -33,6 +33,22 @@ pub enum Op {
     CmpK(Pred, Num),
     /// `(mask, then, else)`: per-row blend.
     Select,
+    /// Structure and movement (see `kernels::shape`).
+    Enlist,
+    Zip,
+    Transpose,
+    Flatten,
+    Chunk(usize),
+    Cut,
+    Filter,
+    Append,
+    CapList,
+    Gather,
+    Range,
+    Iota,
+    Inject(usize, Vec<Shape>),
+    Branch(usize),
+    Unwrap,
     /// `x + y`, `x - y`, `x * y` on a pair of integer columns.
     Add,
     Sub,
@@ -173,6 +189,21 @@ impl Eval {
             Op::Shift(s, n) => h.shift(x, *s, *n),
             Op::Cmp(p) => { let (a, b) = h.unpair(x); h.cmp(a, b, *p) }
             Op::CmpK(p, k) => h.cmp_k(x, *p, *k),
+            Op::Enlist => h.enlist(x),
+            Op::Zip => h.zip(x),
+            Op::Transpose => h.transpose(x),
+            Op::Flatten => h.flatten(x),
+            Op::Chunk(k) => h.chunk(x, *k),
+            Op::Cut => h.cut(x),
+            Op::Filter => h.filter(x),
+            Op::Append => h.append(x),
+            Op::CapList => h.cap_list(x),
+            Op::Gather => h.gather_in(x),
+            Op::Range => h.range(x),
+            Op::Iota => h.iota(x),
+            Op::Inject(t, lanes) => h.inject(x, *t, lanes),
+            Op::Branch(n) => h.branch(x, *n),
+            Op::Unwrap => h.unwrap(x),
             Op::Select => {
                 let m = h.field_of(&x, 0);
                 let t = h.field_of(&x, 1);

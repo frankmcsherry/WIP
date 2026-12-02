@@ -1303,8 +1303,11 @@ impl Plain {
             Plain::List(ends, inner) => {
                 let (mut out, mut picks) = (Vec::new(), Vec::new());
                 for &i in at {
-                    let (a, z) = (if i == 0 { 0 } else { ends[i - 1] }, ends[i]);
-                    picks.extend(a..z);
+                    // A miss is an empty row.
+                    if i < ends.len() {
+                        let (a, z) = (if i == 0 { 0 } else { ends[i - 1] }, ends[i]);
+                        picks.extend(a..z);
+                    }
                     out.push(picks.len());
                 }
                 Plain::List(out, Box::new(inner.pick(&picks)))
