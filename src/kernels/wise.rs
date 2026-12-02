@@ -6,9 +6,26 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::col::{ColData, ColRef, Kind};
-use crate::heap::{Heap, NodeKind, NONE, V};
-use std::borrow::Cow;
+use crate::col::{ColData, Kind, Lane};
+use crate::heap::{Heap, NodeKind, Slot, NONE, V};
+use std::sync::Arc;
+
+/// The family's ops, as programs name them.
+#[derive(Clone, Debug)]
+pub enum WiseOp {
+    /// Element-wise on leaves: two operands, or one and a constant (`x op k`, or `k op x` when
+    /// the flag is set).
+    Bin(Bin),
+    BinK(Bin, Num, bool),
+    Neg,
+    ToFloat,
+    Shift(Shift, u32),
+    /// Structural comparison of two values, or of a leaf with a constant: a mask.
+    Cmp(Pred),
+    CmpK(Pred, Num),
+    /// `(mask, then, else)`: per-row blend.
+    Select,
+}
 
 /// A binary operation on numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,46 +124,63 @@ pub fn key(f: f64) -> u64 {
 }
 
 impl<'a> Heap<'a> {
-    /// A leaf's elements as `i64`: borrowed when stored as `i64`, widened when stored narrower.
-    pub fn ints(&self, v: &V) -> Cow<'_, [i64]> {
-        match self.hdrs[v.id()].kind {
-            NodeKind::Leaf { col, .. } if col == NONE => Cow::Borrowed(&[]),
-            NodeKind::Leaf { col, .. } => match self.col(col) {
-                ColRef::I64(s) => Cow::Borrowed(s),
-                ColRef::U8(s) => Cow::Owned(s.iter().map(|&x| x as i64).collect()),
-                ColRef::F64(_) => panic!("integers expected, found floats"),
-            },
-            k => panic!("integers expected, found {k:?}"),
+    /// Apply one of the family's ops.
+    pub fn apply_wise(&mut self, op: &WiseOp, x: V) -> V {
+        match op {
+            WiseOp::Bin(op) => { let (a, b) = self.unpair(x); self.bin(a, b, *op) }
+            WiseOp::BinK(op, k, left) => self.bin_k(x, *op, *k, *left),
+            WiseOp::Neg => self.neg(x),
+            WiseOp::ToFloat => self.to_float(x),
+            WiseOp::Shift(s, n) => self.shift(x, *s, *n),
+            WiseOp::Cmp(p) => { let (a, b) = self.unpair(x); self.cmp(a, b, *p) }
+            WiseOp::CmpK(p, k) => self.cmp_k(x, *p, *k),
+            WiseOp::Select => {
+                let m = self.field_of(&x, 0);
+                let t = self.field_of(&x, 1);
+                let e = self.field_of(&x, 2);
+                self.release(x);
+                self.select(m, t, e)
+            }
         }
     }
 
-    /// A mask leaf's elements as booleans (nonzero is set), read at their own storage.
-    pub fn mask(&self, v: &V) -> Vec<bool> {
-        match self.hdrs[v.id()].kind {
-            NodeKind::Leaf { col, .. } if col == NONE => Vec::new(),
-            NodeKind::Leaf { col, .. } => match self.col(col) {
-                ColRef::U8(s) => s.iter().map(|&x| x != 0).collect(),
-                ColRef::I64(s) => s.iter().map(|&x| x != 0).collect(),
-                ColRef::F64(_) => panic!("a mask of floats"),
-            },
-            k => panic!("a mask expected, found {k:?}"),
+    /// `f(x)` for each element of an `i64` leaf: in place when the leaf is unique, else into a
+    /// new column.
+    pub fn map_i64(&mut self, v: V, f: impl Fn(i64) -> i64) -> V {
+        if let Some(xs) = self.leaf_i64s_mut(&v) {
+            for x in xs.iter_mut() { *x = f(*x); }
+            return v;
         }
+        let out: Vec<i64> = self.leaf_i64s(&v).iter().map(|&x| f(x)).collect();
+        self.release(v);
+        self.leaf(ColData::i64(out))
     }
 
-    pub fn floats(&self, v: &V) -> &[f64] {
-        match self.hdrs[v.id()].kind {
-            NodeKind::Leaf { col, .. } if col == NONE => &[],
-            NodeKind::Leaf { col, .. } => self.col(col).get(),
-            k => panic!("floats expected, found {k:?}"),
+    /// `f(x, y)` element by element over two `i64` leaves of one length: into `x` in place when
+    /// it is unique and not the same column as `y`, else into a new column.
+    pub fn zip_i64(&mut self, x: V, y: V, f: impl Fn(i64, i64) -> i64) -> V {
+        let (cx, cy) = (self.leaf_col(&x), self.leaf_col(&y));
+        if cx != NONE && cx != cy && self.leaf_i64s_mut(&x).is_some() {
+            // Lift x's slot out of the vector, so y's column can be read while x's is written.
+            let mut slot = std::mem::replace(&mut self.cols[cx], Slot::Dead);
+            {
+                let ys = self.leaf_i64s(&y);
+                let xs: &mut [i64] = match &mut slot {
+                    Slot::Local(d) => d.i64s_mut(),
+                    Slot::Shared(a) => Arc::get_mut(a).expect("checked unique").i64s_mut(),
+                    Slot::Borrowed(Lane::I64(s)) => s,
+                    _ => unreachable!("checked writable"),
+                };
+                for (a, &b) in xs.iter_mut().zip(ys) { *a = f(*a, b); }
+            }
+            self.cols[cx] = slot;
+            self.release(y);
+            return x;
         }
-    }
-
-    pub fn is_float(&self, v: &V) -> bool {
-        matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::F64, .. })
-    }
-
-    fn is_i64(&self, v: &V) -> bool {
-        matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::I64, .. })
+        let out: Vec<i64> = self.leaf_i64s(&x).iter().zip(self.leaf_i64s(&y)).map(|(&a, &b)| f(a, b)).collect();
+        self.release(x);
+        self.release(y);
+        self.leaf(ColData::i64(out))
     }
 
     /// `op` element by element over two leaves of one length.

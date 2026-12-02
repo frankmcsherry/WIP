@@ -4,16 +4,16 @@
 //! step's value is moved to its last reader and shared (one increment) with the others, so an op
 //! that receives the only handle to a column may write it in place.
 
-use crate::heap::{Heap, Shape, V};
-use crate::kernels::rows::Red;
-use crate::kernels::wise::{Bin, Num, Pred, Shift};
+use crate::col::ColData;
+use crate::heap::{Const, Heap, V};
+use crate::kernels::{gather::GatherOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
-/// One operation on one input value.
+/// One operation on one input value: the structural core, one family of kernels, or a body.
 #[derive(Clone, Debug)]
 pub enum Op {
     /// The input unchanged (corgi's `Pattern`, a type check).
     Id,
-    /// Make a route over the input (`ref`), or resolve one (`clone`): no change to the value.
+    /// `ref` and `clone`: no change to the value. `ref` does nothing; `clone` resolves a route.
     Ref,
     Clone,
     /// Field `i` of a product.
@@ -22,55 +22,12 @@ pub enum Op {
     Lit(Const),
     /// Forget the payload, keep the row count.
     Unit,
-    /// Element-wise on leaves: two operands, or one and a constant (`x op k`, or `k op x` when
-    /// the flag is set).
-    Bin(Bin),
-    BinK(Bin, Num, bool),
-    Neg,
-    ToFloat,
-    Shift(Shift, u32),
-    /// Structural comparison of two values, or of a leaf with a constant: a mask.
-    Cmp(Pred),
-    CmpK(Pred, Num),
-    /// `(mask, then, else)`: per-row blend.
-    Select,
-    /// Structure and movement (see `kernels::shape`).
-    Enlist,
-    Zip,
-    Transpose,
-    Flatten,
-    Chunk(usize),
-    Cut,
-    Filter,
-    Append,
-    CapList,
-    Gather,
-    Range,
-    Iota,
-    Inject(usize, Vec<Shape>),
-    Branch(usize),
-    Unwrap,
-    /// Per list row: folds, scans, and splitting bytes at a delimiter.
-    Reduce(Red),
-    Scan(Red),
-    Split(u8),
-    /// Order: sort with runs, top-k, run starts, equal ranges, content hash.
-    SortBy,
-    SortLimit(usize),
-    Adjacent,
-    Find,
-    Hash,
-    /// `x + y`, `x - y`, `x * y` on a pair of integer columns.
-    Add,
-    Sub,
-    Mul,
-    /// `x + k`, `x * k` on an integer column (corgi's immediates).
-    AddK(i64),
-    MulK(i64),
-    /// Each list row's length.
-    Len,
-    /// Each list row's sum, for a list of integers.
-    FoldAdd,
+    /// The kernel families, each in its file under `kernels`.
+    Shape(ShapeOp),
+    Gather(GatherOp),
+    Wise(WiseOp),
+    Rows(RowsOp),
+    Order(OrderOp),
     /// The body, run once over a list's whole element column.
     Map(Program),
     /// On a pair `(seed, list)`: each row's left fold of its list from its seed. The body maps
@@ -83,14 +40,11 @@ pub enum Op {
     MapSum(Vec<(usize, Program)>),
 }
 
-/// A constant value: one row of it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Const {
-    Int(i64),
-    Float(f64),
-    Tuple(Vec<Const>),
-    List(Vec<Const>),
-}
+impl From<ShapeOp> for Op { fn from(o: ShapeOp) -> Op { Op::Shape(o) } }
+impl From<GatherOp> for Op { fn from(o: GatherOp) -> Op { Op::Gather(o) } }
+impl From<WiseOp> for Op { fn from(o: WiseOp) -> Op { Op::Wise(o) } }
+impl From<RowsOp> for Op { fn from(o: RowsOp) -> Op { Op::Rows(o) } }
+impl From<OrderOp> for Op { fn from(o: OrderOp) -> Op { Op::Order(o) } }
 
 /// One step of a program.
 #[derive(Clone, Debug)]
@@ -194,8 +148,8 @@ impl Eval {
                 h.release(x);
                 // A number fills a column; anything else is one row, routed to every row.
                 match c {
-                    Const::Int(k) => return h.leaf(crate::col::ColData::i64(vec![*k; rows])),
-                    Const::Float(k) => return h.leaf(crate::col::ColData::f64(vec![*k; rows])),
+                    Const::Int(k) => return h.leaf(ColData::i64(vec![*k; rows])),
+                    Const::Float(k) => return h.leaf(ColData::f64(vec![*k; rows])),
                     _ => {}
                 }
                 let one = h.constant(c);
@@ -205,55 +159,11 @@ impl Eval {
                 out
             }
             Op::Unit => { let rows = h.rows(&x); h.release(x); h.unit(rows) }
-            Op::Bin(op) => { let (a, b) = h.unpair(x); h.bin(a, b, *op) }
-            Op::BinK(op, k, left) => h.bin_k(x, *op, *k, *left),
-            Op::Neg => h.neg(x),
-            Op::ToFloat => h.to_float(x),
-            Op::Shift(s, n) => h.shift(x, *s, *n),
-            Op::Cmp(p) => { let (a, b) = h.unpair(x); h.cmp(a, b, *p) }
-            Op::CmpK(p, k) => h.cmp_k(x, *p, *k),
-            Op::Enlist => h.enlist(x),
-            Op::Zip => h.zip(x),
-            Op::Transpose => h.transpose(x),
-            Op::Flatten => h.flatten(x),
-            Op::Chunk(k) => h.chunk(x, *k),
-            Op::Cut => h.cut(x),
-            Op::Filter => h.filter(x),
-            Op::Append => h.append(x),
-            Op::CapList => h.cap_list(x),
-            Op::Gather => h.gather_in(x),
-            Op::Range => h.range(x),
-            Op::Iota => h.iota(x),
-            Op::Inject(t, lanes) => h.inject(x, *t, lanes),
-            Op::Branch(n) => h.branch(x, *n),
-            Op::Unwrap => h.unwrap(x),
-            Op::Reduce(r) => h.reduce(x, *r),
-            Op::Scan(r) => h.scan(x, *r),
-            Op::Split(d) => h.split(x, *d),
-            Op::SortBy => h.sort_by(x).expect("sort_by: a key shape not handled yet"),
-            Op::SortLimit(k) => h.sort_limit(x, *k).expect("sort_limit: a key shape not handled yet"),
-            Op::Adjacent => h.adjacent(x),
-            Op::Find => h.find(x).expect("find: a key shape not handled yet"),
-            Op::Hash => h.hash_rows(x),
-            Op::Select => {
-                let m = h.field_of(&x, 0);
-                let t = h.field_of(&x, 1);
-                let e = h.field_of(&x, 2);
-                h.release(x);
-                h.select(m, t, e)
-            }
-            Op::Add | Op::Sub | Op::Mul => {
-                let (a, b) = h.unpair(x);
-                match op {
-                    Op::Add => h.zip_i64(a, b, |p, q| p.wrapping_add(q)),
-                    Op::Sub => h.zip_i64(a, b, |p, q| p.wrapping_sub(q)),
-                    _ => h.zip_i64(a, b, |p, q| p.wrapping_mul(q)),
-                }
-            }
-            Op::AddK(k) => { let k = *k; h.map_i64(x, |p| p.wrapping_add(k)) }
-            Op::MulK(k) => { let k = *k; h.map_i64(x, |p| p.wrapping_mul(k)) }
-            Op::Len => h.len(x),
-            Op::FoldAdd => h.fold_add(x),
+            Op::Shape(op) => h.apply_shape(op, x),
+            Op::Gather(op) => h.apply_gather(op, x),
+            Op::Wise(op) => h.apply_wise(op, x),
+            Op::Rows(op) => h.apply_rows(op, x),
+            Op::Order(op) => h.apply_order(op, x),
             Op::Map(body) => h.map_elems(x, |h, e| self.run(h, body, e)),
             Op::FoldScan(body) => {
                 let (seed, list) = h.unpair(x);
@@ -280,7 +190,7 @@ pub struct Builder {
 impl Builder {
     pub fn input(&mut self) -> usize { self.push(Step::Input) }
     pub fn tuple(&mut self, xs: &[usize]) -> usize { self.push(Step::Tuple(xs.to_vec())) }
-    pub fn op(&mut self, op: Op, x: usize) -> usize { self.push(Step::Op(op, x)) }
+    pub fn op(&mut self, op: impl Into<Op>, x: usize) -> usize { self.push(Step::Op(op.into(), x)) }
     pub fn finish(self, output: usize) -> Program {
         let uses = Program::uses(&self.steps, output);
         Program { steps: self.steps, output, uses }

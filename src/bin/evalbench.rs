@@ -4,7 +4,9 @@
 
 use corgi_flat::col::ColData;
 use corgi_flat::eval::{Builder, Eval, Op, Program};
-use corgi_flat::heap::{BoundsIn, Heap, Plain, V};
+use corgi_flat::heap::{BoundsIn, Heap, V};
+use corgi_flat::inspect::Plain;
+use corgi_flat::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
 use std::alloc::{GlobalAlloc, Layout};
 #[cfg(not(feature = "mi"))]
 use std::alloc::System;
@@ -102,8 +104,8 @@ fn programs() -> Vec<(&'static str, &'static str, Program, usize)> {
     {
         let mut body = Builder::default();
         let x = body.input();
-        let m = body.op(Op::MulK(3), x);
-        let a = body.op(Op::AddK(1), m);
+        let m = body.op(WiseOp::BinK(Bin::Mul, Num::I(3), false), x);
+        let a = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), m);
         let body = body.finish(a);
         let mut b = Builder::default();
         let i = b.input();
@@ -114,8 +116,8 @@ fn programs() -> Vec<(&'static str, &'static str, Program, usize)> {
     {
         let mut b = Builder::default();
         let i = b.input();
-        let f = b.op(Op::FoldAdd, i);
-        let l = b.op(Op::Len, i);
+        let f = b.op(RowsOp::Reduce(Red::Add), i);
+        let l = b.op(ShapeOp::Len, i);
         let o = b.tuple(&[f, l]);
         out.push(("sum and length of each row", "(input fold_add, input len)", b.finish(o), 0));
     }
@@ -126,9 +128,9 @@ fn programs() -> Vec<(&'static str, &'static str, Program, usize)> {
         let x = b.op(Op::Field(0), i);
         let y = b.op(Op::Field(1), i);
         let p = b.tuple(&[x, y]);
-        let s = b.op(Op::Add, p);
+        let s = b.op(WiseOp::Bin(Bin::Add), p);
         let q = b.tuple(&[x, y]);
-        let m = b.op(Op::Mul, q);
+        let m = b.op(WiseOp::Bin(Bin::Mul), q);
         let o = b.tuple(&[s, m]);
         out.push(("sum and product of a pair, each field read twice", "let (a, b) = input in ((a, b) add, (a, b) mul)", b.finish(o), 1));
     }
@@ -137,18 +139,18 @@ fn programs() -> Vec<(&'static str, &'static str, Program, usize)> {
         let mut b = Builder::default();
         let i = b.input();
         let t0 = b.op(Op::Field(0), i);
-        let l0 = b.op(Op::Len, t0);
+        let l0 = b.op(ShapeOp::Len, t0);
         let t2 = b.op(Op::Field(2), i);
-        let l2 = b.op(Op::Len, t2);
+        let l2 = b.op(ShapeOp::Len, t2);
         let p = b.tuple(&[l0, l2]);
-        let o = b.op(Op::Add, p);
+        let o = b.op(WiseOp::Bin(Bin::Add), p);
         out.push(("lengths of two of three texts, added", "(input.0 len, input.2 len) add", b.finish(o), 2));
     }
     // let (s, xs) = input in (s, xs) fold ((acc, x) -> (acc, x) add)
     let sum_body = {
         let mut body = Builder::default();
         let p = body.input();
-        let o = body.op(Op::Add, p);
+        let o = body.op(WiseOp::Bin(Bin::Add), p);
         body.finish(o)
     };
     // let (s, xs) = input in (s, xs) fold ((acc, x) -> ((acc.0, x) add, (acc.1, 1) add))
@@ -160,8 +162,8 @@ fn programs() -> Vec<(&'static str, &'static str, Program, usize)> {
         let a0 = body.op(Op::Field(0), acc);
         let a1 = body.op(Op::Field(1), acc);
         let t = body.tuple(&[a0, x]);
-        let s = body.op(Op::Add, t);
-        let c = body.op(Op::AddK(1), a1);
+        let s = body.op(WiseOp::Bin(Bin::Add), t);
+        let c = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), a1);
         let o = body.tuple(&[s, c]);
         body.finish(o)
     };

@@ -179,3 +179,9 @@ impl ColData {
     }
     pub fn i64s_mut(&mut self) -> &mut [i64] { self.get_mut() }
 }
+
+impl std::fmt::Debug for ColData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Col({:?}, {} rows)", self.kind(), self.len())
+    }
+}

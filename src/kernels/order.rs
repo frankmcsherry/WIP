@@ -4,6 +4,7 @@
 //! - a leaf becomes a lane of `u64` order words (integers with the sign bit flipped, floats by
 //!   their order keys), and a product the lanes of its fields in order;
 //! - a list of leaves stays a slice per row, compared as a slice.
+//!
 //! A key of lanes alone is packed into as few `u64` words as the lanes' value ranges allow, and
 //! sorted by a least-significant-digit radix sort over the bytes that vary. A key with slices is
 //! sorted by a stable comparison sort over the key columns. Keys with sums, or lists of
@@ -14,6 +15,16 @@ use crate::heap::{Heap, NodeKind, NONE, V};
 use crate::kernels::foldhash;
 use crate::kernels::wise::key;
 use std::cmp::Ordering;
+
+/// The family's ops, as programs name them.
+#[derive(Clone, Debug)]
+pub enum OrderOp {
+    SortBy,
+    SortLimit(usize),
+    Adjacent,
+    Find,
+    Hash,
+}
 
 /// One column of a sort key, read off a value.
 enum KeyCol {
@@ -50,6 +61,17 @@ impl KeyCol {
 const SIGN: u64 = 1 << 63;
 
 impl<'a> Heap<'a> {
+    /// Apply one of the family's ops.
+    pub fn apply_order(&mut self, op: &OrderOp, x: V) -> V {
+        match op {
+            OrderOp::SortBy => self.sort_by(x).expect("sort_by: a key shape not handled yet"),
+            OrderOp::SortLimit(k) => self.sort_limit(x, *k).expect("sort_limit: a key shape not handled yet"),
+            OrderOp::Adjacent => self.adjacent(x),
+            OrderOp::Find => self.find(x).expect("find: a key shape not handled yet"),
+            OrderOp::Hash => self.hash_rows(x),
+        }
+    }
+
     /// A leaf's elements as order words.
     fn order_words(&self, n: usize) -> Vec<u64> {
         match self.hdrs[n].kind {
@@ -133,7 +155,7 @@ impl<'a> Heap<'a> {
     pub fn sort_by(&mut self, x: V) -> Option<V> {
         let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
-        let pair = { self.hdrs[e].refs += 1; V(e) };
+        let pair = self.handle(e);
         let (k, v) = self.unpair(pair);
         let (perm, starts) = self.sort_by_key(&ends, k.0)?;
         let mut run = -1i64;
@@ -163,7 +185,7 @@ impl<'a> Heap<'a> {
             out.push(keep.len());
             a = z;
         }
-        let eh = { self.hdrs[e].refs += 1; V(e) };
+        let eh = self.handle(e);
         let g = self.gather(&[&eh], &vec![0; keep.len()], &keep);
         self.release(eh);
         self.release(x);

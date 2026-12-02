@@ -1,21 +1,42 @@
-//! Family 4: kernels over each list row of a leaf. One shape: walk the row ends, and for each
-//! row apply a scalar fold to the slice of elements in hand.
+//! Family 4: kernels per list row. Folds, scans and splits walk the row ends and work on each
+//! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
 use crate::col::ColData;
 use crate::heap::{Heap, V};
 use crate::kernels::wise::key;
+
+/// The family's ops, as programs name them.
+#[derive(Clone, Debug)]
+pub enum RowsOp {
+    Reduce(Red),
+    Scan(Red),
+    /// Split each row of bytes at a delimiter.
+    Split(u8),
+    Range,
+    Iota,
+}
 
 /// A monoid for per-row folds and scans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Red { Add, Mul, Min, Max, All, Any }
 
 impl<'a> Heap<'a> {
+    /// Apply one of the family's ops.
+    pub fn apply_rows(&mut self, op: &RowsOp, x: V) -> V {
+        match op {
+            RowsOp::Reduce(r) => self.reduce(x, *r),
+            RowsOp::Scan(r) => self.scan(x, *r),
+            RowsOp::Split(d) => self.split(x, *d),
+            RowsOp::Range => self.range(x),
+            RowsOp::Iota => self.iota(x),
+        }
+    }
+
     /// The list's row ends and its elements as a leaf handle.
     fn rows_and_leaf(&mut self, x: &V) -> (Vec<usize>, V) {
         let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
-        self.hdrs[e].refs += 1;
-        (ends, V(e))
+        (ends, self.handle(e))
     }
 
     /// Each row's fold. An empty row gives 0 for `add`, 1 for `mul`, 0 for `min` and `max`
@@ -127,8 +148,8 @@ impl<'a> Heap<'a> {
         let (mut keep, mut inner, mut outer) = (Vec::new(), Vec::new(), Vec::with_capacity(ends.len()));
         let mut a = 0;
         for &z in &ends {
-            for i in a..z {
-                if xs[i] == d as i64 { inner.push(keep.len()); } else { keep.push(i); }
+            for (i, &x) in xs.iter().enumerate().take(z).skip(a) {
+                if x == d as i64 { inner.push(keep.len()); } else { keep.push(i); }
             }
             inner.push(keep.len());
             outer.push(inner.len());
@@ -138,5 +159,28 @@ impl<'a> Heap<'a> {
         self.release(e);
         let inner = self.list_with(inner, g);
         self.list_with(outer, inner)
+    }
+
+    /// Per row the integers `lo .. hi`, empty when `lo >= hi`.
+    pub fn range(&mut self, x: V) -> V {
+        let (lo, hi) = self.unpair(x);
+        let (l, h) = (self.ints(&lo).into_owned(), self.ints(&hi).into_owned());
+        self.release(lo);
+        self.release(hi);
+        let (mut ends, mut xs) = (Vec::with_capacity(l.len()), Vec::new());
+        for (&a, &b) in l.iter().zip(&h) {
+            if b > a { xs.extend(a..b); }
+            ends.push(xs.len());
+        }
+        let e = self.leaf(ColData::i64(xs));
+        self.list_with(ends, e)
+    }
+
+    /// Per row the integers `0 .. n`.
+    pub fn iota(&mut self, x: V) -> V {
+        let rows = self.rows(&x);
+        let zeros = self.leaf(ColData::i64(vec![0; rows]));
+        let p = self.prod([zeros, x]);
+        self.range(p)
     }
 }

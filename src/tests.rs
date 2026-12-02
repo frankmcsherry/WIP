@@ -2,6 +2,12 @@ use crate::col::{parcel, ColData, Kind};
 use crate::heap::{BoundsIn, Heap, Shape, TagsIn, V};
 use std::sync::Arc;
 
+/// `v + k` on an `i64` leaf, and whether it was written in place.
+fn add_scalar(h: &mut Heap<'_>, v: V, k: i64) -> (V, bool) {
+    let wrote = h.leaf_i64s_mut(&v).is_some();
+    (h.map_i64(v, |x| x + k), wrote)
+}
+
 fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
 
 fn text(h: &mut Heap, rows: &[&str]) -> V {
@@ -150,23 +156,23 @@ fn floats_gather_and_travel() {
     let term = h.extract(g);
     let mut j = Heap::new();
     let v = j.import(&term);
-    assert_eq!(j.plain(&v), crate::heap::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
+    assert_eq!(j.plain(&v), crate::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
 }
 
 #[test]
 fn in_place_only_when_unique() {
     let mut h = Heap::new();
     let a = ints(&mut h, &[1, 2, 3]);
-    let (a, wrote) = h.add_scalar(a, 1);
+    let (a, wrote) = add_scalar(&mut h, a, 1);
     assert!(wrote, "a unique leaf is written in place");
     let b = h.share(&a);
-    let (c, wrote) = h.add_scalar(a, 1);
+    let (c, wrote) = add_scalar(&mut h, a, 1);
     assert!(!wrote, "a shared leaf is copied");
     assert_eq!(h.leaf_i64s(&b), &[2, 3, 4]);
     assert_eq!(h.leaf_i64s(&c), &[3, 4, 5]);
     // Once the other handle is gone, `b` is unique again.
     h.release(c);
-    let (_b, wrote) = h.add_scalar(b, 1);
+    let (_b, wrote) = add_scalar(&mut h, b, 1);
     assert!(wrote);
 }
 
@@ -177,7 +183,7 @@ fn field_of_unique_product_stays_writable() {
     let b = ints(&mut h, &[3, 4]);
     let p = h.prod([a, b]);
     let f = h.field(p, 0);
-    let (_, wrote) = h.add_scalar(f, 1);
+    let (_, wrote) = add_scalar(&mut h, f, 1);
     assert!(wrote, "the product was consumed, so its field is unique");
 
     let a = ints(&mut h, &[1, 2]);
@@ -185,7 +191,7 @@ fn field_of_unique_product_stays_writable() {
     let p = h.prod([a, b]);
     let keep = h.share(&p);
     let f = h.field(p, 0);
-    let (_, wrote) = h.add_scalar(f, 1);
+    let (_, wrote) = add_scalar(&mut h, f, 1);
     assert!(!wrote, "the product is still held, so its field is shared");
     assert_eq!(h.show_row(&keep, 0), "(1, 3)", "the held product did not change");
 }
@@ -203,14 +209,14 @@ fn extract_then_import_round_trips_and_keeps_uniqueness() {
     let v = h.import(&term);
     for (i, r) in rows.iter().enumerate() { assert_eq!(&h.show_row(&v, i), r); }
     let f = h.field(v, 0);
-    let (_, wrote) = h.add_scalar(f, 1);
+    let (_, wrote) = add_scalar(&mut h, f, 1);
     assert!(!wrote, "an imported-by-reference column is shared with the term");
     h.reset();
 
     // By value: the columns move in, and stay writable.
     let v = h.import_owned(term);
     let f = h.field(v, 0);
-    let (f, wrote) = h.add_scalar(f, 1);
+    let (f, wrote) = add_scalar(&mut h, f, 1);
     assert!(wrote, "an imported-by-value column the term held alone is writable");
     assert_eq!(h.leaf_i64s(&f), &[4, 5, 6, 7, 8]);
 }
@@ -286,10 +292,10 @@ fn a_borrowed_lane_held_alone_is_written_in_the_input_buffer() {
         let mut h = Heap::new();
         let a = h.leaf(a);
         let b = h.leaf(b);
-        let (a, wrote) = h.add_scalar(a, 10);
+        let (a, wrote) = add_scalar(&mut h, a, 10);
         assert!(wrote, "a lane held alone is written in place");
         let b2 = h.share(&b);
-        let (_, wrote) = h.add_scalar(b, 10);
+        let (_, wrote) = add_scalar(&mut h, b, 10);
         assert!(!wrote, "a shared lane is copied, and the input is left alone");
         h.release(a);
         h.release(b2);
@@ -307,7 +313,9 @@ fn lanes_must_not_overlap() {
 mod eval_tests {
     use crate::col::ColData;
     use crate::eval::{eval, Builder, Op, Program};
-    use crate::heap::{BoundsIn, Heap, Plain, V};
+    use crate::heap::{BoundsIn, Heap, V};
+    use crate::inspect::Plain;
+    use crate::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
 
     fn list(h: &mut Heap, rows: &[&[i64]]) -> V {
         let (mut ends, mut xs) = (Vec::new(), Vec::new());
@@ -320,8 +328,8 @@ mod eval_tests {
     fn map_affine() -> Program {
         let mut body = Builder::default();
         let x = body.input();
-        let m = body.op(Op::MulK(3), x);
-        let a = body.op(Op::AddK(1), m);
+        let m = body.op(WiseOp::BinK(Bin::Mul, Num::I(3), false), x);
+        let a = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), m);
         let body = body.finish(a);
         let mut b = Builder::default();
         let i = b.input();
@@ -358,9 +366,9 @@ mod eval_tests {
         let x = b.op(Op::Field(0), i);
         let y = b.op(Op::Field(1), i);
         let p = b.tuple(&[x, y]);
-        let s = b.op(Op::Add, p);
+        let s = b.op(WiseOp::Bin(Bin::Add), p);
         let q = b.tuple(&[x, y]);
-        let m = b.op(Op::Mul, q);
+        let m = b.op(WiseOp::Bin(Bin::Mul), q);
         let o = b.tuple(&[s, m]);
         let prog = b.finish(o);
         let mut h = Heap::new();
@@ -376,8 +384,8 @@ mod eval_tests {
         // (input fold_add, input len)
         let mut b = Builder::default();
         let i = b.input();
-        let f = b.op(Op::FoldAdd, i);
-        let l = b.op(Op::Len, i);
+        let f = b.op(RowsOp::Reduce(Red::Add), i);
+        let l = b.op(ShapeOp::Len, i);
         let o = b.tuple(&[f, l]);
         let prog = b.finish(o);
         let mut h = Heap::new();
@@ -390,7 +398,7 @@ mod eval_tests {
     fn fold_sum() -> Program {
         let mut body = Builder::default();
         let p = body.input();
-        let o = body.op(Op::Add, p);
+        let o = body.op(WiseOp::Bin(Bin::Add), p);
         let body = body.finish(o);
         let mut b = Builder::default();
         let i = b.input();
@@ -407,8 +415,8 @@ mod eval_tests {
         let a0 = body.op(Op::Field(0), acc);
         let a1 = body.op(Op::Field(1), acc);
         let t = body.tuple(&[a0, x]);
-        let s = body.op(Op::Add, t);
-        let c = body.op(Op::AddK(1), a1);
+        let s = body.op(WiseOp::Bin(Bin::Add), t);
+        let c = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), a1);
         let o = body.tuple(&[s, c]);
         let body = body.finish(o);
         let mut b = Builder::default();
@@ -456,12 +464,12 @@ mod eval_tests {
         let mut body = Builder::default();
         let x = body.input();
         let p = body.tuple(&[x, x]);
-        let m = body.op(Op::Mul, p);
+        let m = body.op(WiseOp::Bin(Bin::Mul), p);
         let body = body.finish(m);
         let mut b = Builder::default();
         let i = b.input();
         let sq = b.op(Op::Map(body), i);
-        let l = b.op(Op::Len, i);
+        let l = b.op(ShapeOp::Len, i);
         let o = b.tuple(&[sq, l]);
         let prog = b.finish(o);
         let mut h = Heap::new();
