@@ -36,13 +36,16 @@ impl<'a> Heap<'a> {
         let (mask, vals) = self.unpair(pair);
         let m = self.mask(&mask);
         self.release(mask);
-        let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
-        let mut a = 0;
-        for &z in &ends {
-            keep.extend((a..z).filter(|&i| m[i]));
-            out.push(keep.len());
-            a = z;
-        }
+        // Branch-free compress: every position is written, and the count advances only when
+        // its mask is set, so a random mask costs no mispredictions.
+        let mut keep = vec![0usize; m.len()];
+        let mut n = 0;
+        for (i, &b) in m.iter().enumerate() { keep[n] = i; n += b as usize; }
+        keep.truncate(n);
+        // Each row's end in `keep`: the running count of set bits at the row's end.
+        let mut out = Vec::with_capacity(ends.len());
+        let (mut a, mut c) = (0, 0);
+        for &z in &ends { c += m[a..z].iter().filter(|&&b| b).count(); out.push(c); a = z; }
         let g = self.gather(&[&vals], &vec![0; keep.len()], &keep);
         self.release(vals);
         self.release(x);

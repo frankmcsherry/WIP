@@ -289,10 +289,10 @@ impl<'a> Heap<'a> {
         if matches!(self.hdrs[then.id()].kind, NodeKind::Leaf { .. }) {
             let out = if self.is_float(&then) {
                 let (t, o) = (self.floats(&then), self.floats(&other));
-                ColData::f64(m.iter().enumerate().map(|(i, &b)| if b { t[i] } else { o[i] }).collect())
+                ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| if b { x } else { y }).collect())
             } else {
                 let (t, o) = (self.ints(&then), self.ints(&other));
-                ColData::i64(m.iter().enumerate().map(|(i, &b)| if b { t[i] } else { o[i] }).collect())
+                ColData::i64(m.iter().zip(t.iter()).zip(o.iter()).map(|((&b, &x), &y)| if b { x } else { y }).collect())
             };
             self.release(then);
             self.release(other);
