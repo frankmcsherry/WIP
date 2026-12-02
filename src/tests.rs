@@ -159,6 +159,49 @@ fn floats_gather_and_travel() {
     assert_eq!(j.plain(&v), crate::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
 }
 
+/// The column holding a list's row ends.
+fn ends_col(h: &Heap, v: &V) -> usize {
+    match h.header(v).kind {
+        crate::heap::NodeKind::List { bounds: crate::heap::Bounds::Ends { col }, .. } => col,
+        k => panic!("a list with row ends expected, found {k:?}"),
+    }
+}
+
+/// `[(1, 10), (2, 20), (3, 30)]` and `[(4, 40)]`, as a list of pairs.
+fn pairs(h: &mut Heap) -> V {
+    let a = ints(h, &[1, 2, 3, 4]);
+    let b = ints(h, &[10, 20, 30, 40]);
+    let p = h.prod([a, b]);
+    h.list(BoundsIn::Ends(ColData::i64(vec![3, 4]).into()), p)
+}
+
+#[test]
+fn transpose_shares_row_ends_and_a_prefix_of_one_leaves_the_other() {
+    let mut h = Heap::new();
+    let l = pairs(&mut h);
+    let t = h.transpose(l);
+    let (a, b) = h.unpair(t);
+    assert_eq!(ends_col(&h, &a), ends_col(&h, &b), "both lists hold one row-ends column");
+    // `a` is held alone, but its row ends are not: shortening it copies them.
+    let a = h.prefix(a, 1);
+    assert_ne!(ends_col(&h, &a), ends_col(&h, &b));
+    assert_eq!(h.show_row(&a, 0), "[1, 2, 3]");
+    assert_eq!(h.show_row(&b, 1), "[40]", "the other list keeps both rows");
+}
+
+#[test]
+fn a_shared_column_leaves_once_and_comes_back_shared() {
+    let mut h = Heap::new();
+    let l = pairs(&mut h);
+    let t = h.transpose(l);
+    let term = h.extract(t);
+    assert_eq!(term.cols.len(), 3, "two leaves and one row-ends column");
+    let v = h.import_owned(term);
+    let (a, b) = h.unpair(v);
+    assert_eq!(ends_col(&h, &a), ends_col(&h, &b));
+    assert_eq!(h.show_row(&b, 0), "[10, 20, 30]");
+}
+
 #[test]
 fn in_place_only_when_unique() {
     let mut h = Heap::new();

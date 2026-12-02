@@ -32,22 +32,21 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// The list's row ends and its elements as a leaf handle.
-    fn rows_and_leaf(&mut self, x: &V) -> (Vec<usize>, V) {
-        let ends = self.ends_of(x.0);
+    /// A handle to the list's elements, a leaf. The list is resolved, so its row ends can be read.
+    fn elems_leaf(&mut self, x: &V) -> V {
         let e = self.elems_of(x.0);
-        (ends, self.handle(e))
+        self.handle(e)
     }
 
     /// Each row's fold. An empty row gives 0 for `add`, 1 for `mul`, 0 for `min` and `max`
     /// (as corgi does), 1 for `all` and 0 for `any`. `all` and `any` give a mask.
     pub fn reduce(&mut self, x: V, r: Red) -> V {
-        let (ends, e) = self.rows_and_leaf(&x);
-        self.release(x);
+        let e = self.elems_leaf(&x);
+        let ends = self.ends(x.0);
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
             let mut a = 0;
-            let v: Vec<f64> = ends.iter().map(|&z| {
+            let v: Vec<f64> = ends.iter().map(|z| {
                 let s = &xs[a..z];
                 a = z;
                 match r {
@@ -63,12 +62,12 @@ impl<'a> Heap<'a> {
             let xs = self.ints(&e);
             let mut a = 0;
             match r {
-                Red::All | Red::Any => ColData::u8(ends.iter().map(|&z| {
+                Red::All | Red::Any => ColData::u8(ends.iter().map(|z| {
                     let s = &xs[a..z];
                     a = z;
                     (if r == Red::All { s.iter().all(|&q| q != 0) } else { s.iter().any(|&q| q != 0) }) as u8
                 }).collect()),
-                _ => ColData::i64(ends.iter().map(|&z| {
+                _ => ColData::i64(ends.iter().map(|z| {
                     let s = &xs[a..z];
                     a = z;
                     match r {
@@ -82,18 +81,19 @@ impl<'a> Heap<'a> {
             }
         };
         self.release(e);
+        self.release(x);
         self.leaf(out)
     }
 
     /// Each row's inclusive prefix fold, as a list with the same row ends.
     pub fn scan(&mut self, x: V, r: Red) -> V {
-        let (ends, e) = self.rows_and_leaf(&x);
-        self.release(x);
+        let e = self.elems_leaf(&x);
+        let ends = self.ends(x.0);
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
             let mut v = Vec::with_capacity(xs.len());
             let mut a = 0;
-            for &z in &ends {
+            for z in ends.iter() {
                 let mut acc: Option<f64> = None;
                 for &q in &xs[a..z] {
                     let n = match (acc, r) {
@@ -114,7 +114,7 @@ impl<'a> Heap<'a> {
             let xs = self.ints(&e);
             let mut v = Vec::with_capacity(xs.len());
             let mut a = 0;
-            for &z in &ends {
+            for z in ends.iter() {
                 let mut acc: Option<i64> = None;
                 for &q in &xs[a..z] {
                     let n = match (acc, r) {
@@ -136,18 +136,20 @@ impl<'a> Heap<'a> {
         };
         self.release(e);
         let col = self.leaf(out);
-        self.list_with(ends, col)
+        let out = self.list_like(x.0, col);
+        self.release(x);
+        out
     }
 
     /// Each row of bytes split at `d`, which is dropped: a list of pieces per row. Adjacent
     /// delimiters and delimiters at either end give empty pieces, and an empty row one empty piece.
     pub fn split(&mut self, x: V, d: u8) -> V {
-        let (ends, e) = self.rows_and_leaf(&x);
-        self.release(x);
-        let xs = self.ints(&e).into_owned();
-        let (mut keep, mut inner, mut outer) = (Vec::new(), Vec::new(), Vec::with_capacity(ends.len()));
+        let e = self.elems_leaf(&x);
+        let ends = self.ends(x.0);
+        let xs = self.ints(&e);
+        let (mut keep, mut inner, mut outer) = (Vec::new(), Vec::new(), Vec::with_capacity(ends.rows()));
         let mut a = 0;
-        for &z in &ends {
+        for z in ends.iter() {
             for (i, &x) in xs.iter().enumerate().take(z).skip(a) {
                 if x == d as i64 { inner.push(keep.len()); } else { keep.push(i); }
             }
@@ -155,6 +157,7 @@ impl<'a> Heap<'a> {
             outer.push(inner.len());
             a = z;
         }
+        self.release(x);
         let g = self.gather(&[&e], &vec![0; keep.len()], &keep);
         self.release(e);
         let inner = self.list_with(inner, g);

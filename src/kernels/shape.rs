@@ -2,7 +2,7 @@
 //! they are; `zip` and `chunk` copy them only when rows disagree in length or leave a remainder.
 
 use crate::col::ColData;
-use crate::heap::{Bounds, BoundsIn, Heap, NodeKind, Shape, TagsIn, V};
+use crate::heap::{Bounds, BoundsIn, Ends, Heap, NodeKind, Shape, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -73,39 +73,47 @@ impl<'a> Heap<'a> {
     }
 
     /// `(List<X>, List<Y>, ..)` → `List<(X, Y, ..)>`. Lists of equal row lengths are rewrapped
-    /// with nothing moved; a row whose lists differ in length keeps the shortest.
+    /// with nothing moved, under the first list's row ends; a row whose lists differ in length
+    /// keeps the shortest.
     pub fn zip(&mut self, x: V) -> V {
         self.flat(&x);
         let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("zip of a non-product") };
         let lists: Vec<usize> = self.kids[start..start + n].to_vec();
-        let ends: Vec<Vec<usize>> = lists.iter().map(|&l| self.ends_of(l)).collect();
         let rows = self.hdrs[x.0].rows;
-        let agree = ends.windows(2).all(|w| w[0] == w[1]);
-        let mut fields = Vec::with_capacity(n);
-        let out_ends: Vec<usize> = if agree {
-            for &l in &lists { let e = self.elems_of(l); fields.push(self.handle(e)); }
-            ends.first().cloned().unwrap_or_else(|| vec![0; rows])
-        } else {
-            // Each row keeps its shortest list's length; every field's elements are copied.
-            let start_of = |e: &[usize], r: usize| if r == 0 { 0 } else { e[r - 1] };
-            let keep: Vec<usize> = (0..rows).map(|r| ends.iter().map(|e| e[r] - start_of(e, r)).min().unwrap_or(0)).collect();
-            for (f, &l) in lists.iter().enumerate() {
-                let (sa, sz): (Vec<usize>, Vec<usize>) = (0..rows).map(|r| { let a = start_of(&ends[f], r); (a, a + keep[r]) }).unzip();
-                let e = self.elems_of(l);
-                let g = self.gather_spans(&[e], &vec![0; rows], &sa, &sz);
-                fields.push(V(g));
-            }
-            let mut acc = 0;
-            keep.iter().map(|k| { acc += k; acc }).collect()
+        let elems: Vec<usize> = lists.iter().map(|&l| self.elems_of(l)).collect();
+        if lists.is_empty() {
+            self.release(x);
+            let u = self.unit(0);
+            return self.list_with(vec![0; rows], u);
+        }
+        if lists.windows(2).all(|w| self.ends(w[0]).same(&self.ends(w[1]))) {
+            let fields: Vec<V> = elems.iter().map(|&e| self.handle(e)).collect();
+            let p = self.prod(fields);
+            let out = self.list_like(lists[0], p);
+            self.release(x);
+            return out;
+        }
+        // Each row keeps its shortest list's length; every field's elements are copied.
+        let keep: Vec<usize> = {
+            let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
+            (0..rows).map(|r| ends.iter().map(|e| e.end(r) - e.start(r)).min().unwrap_or(0)).collect()
         };
+        let mut fields = Vec::with_capacity(n);
+        for (&l, &e) in lists.iter().zip(&elems) {
+            let (sa, sz): (Vec<usize>, Vec<usize>) = {
+                let ends = self.ends(l);
+                (0..rows).map(|r| { let a = ends.start(r); (a, a + keep[r]) }).unzip()
+            };
+            fields.push(V(self.gather_spans(&[e], &vec![0; rows], &sa, &sz)));
+        }
         self.release(x);
-        let elems = if fields.is_empty() { self.unit(*out_ends.last().unwrap_or(&0)) } else { self.prod(fields) };
-        self.list_with(out_ends, elems)
+        let p = self.prod(fields);
+        let mut acc = 0;
+        self.list_with(keep.iter().map(|k| { acc += k; acc }).collect(), p)
     }
 
-    /// `List<(X, Y, ..)>` → `(List<X>, List<Y>, ..)`: each list has the same row ends.
+    /// `List<(X, Y, ..)>` → `(List<X>, List<Y>, ..)`: each list shares the input's row ends.
     pub fn transpose(&mut self, x: V) -> V {
-        let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
         self.flat_node(e);
         let NodeKind::Prod { n, .. } = self.hdrs[e].kind else { panic!("transpose of a list of non-products") };
@@ -113,19 +121,21 @@ impl<'a> Heap<'a> {
         for f in 0..n {
             let eh = self.handle(e);
             let field = self.field(eh, f);
-            out.push(self.list_with(ends.clone(), field));
+            out.push(self.list_like(x.0, field));
         }
+        let rows = self.hdrs[x.0].rows;
         self.release(x);
-        if out.is_empty() { let rows = ends.len(); self.unit(rows) } else { self.prod(out) }
+        if out.is_empty() { self.unit(rows) } else { self.prod(out) }
     }
 
     /// `List<List<X>>` → `List<X>`: the inner elements, under new row ends.
     pub fn flatten(&mut self, x: V) -> V {
-        let outer = self.ends_of(x.0);
         let inner_list = self.elems_of(x.0);
-        let inner = self.ends_of(inner_list);
-        let ends = outer.iter().map(|&o| if o == 0 { 0 } else { inner[o - 1] }).collect();
         let e = self.elems_of(inner_list);
+        let ends = {
+            let (outer, inner) = (self.ends(x.0), self.ends(inner_list));
+            outer.iter().map(|o| if o == 0 { 0 } else { inner.end(o - 1) }).collect()
+        };
         let e = self.handle(e);
         self.release(x);
         self.list_with(ends, e)
@@ -133,15 +143,14 @@ impl<'a> Heap<'a> {
 
     /// Each row cut into pieces of `k` elements; a remainder is dropped.
     pub fn chunk(&mut self, x: V, k: usize) -> V {
-        let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
-        let rows = ends.len();
-        let starts: Vec<usize> = (0..rows).map(|r| if r == 0 { 0 } else { ends[r - 1] }).collect();
-        let pieces: Vec<usize> = (0..rows).map(|r| (ends[r] - starts[r]).checked_div(k).unwrap_or(0)).collect();
-        let exact = (0..rows).all(|r| pieces[r] * k == ends[r] - starts[r]);
+        let ends = self.ends(x.0);
+        let rows = ends.rows();
+        let pieces: Vec<usize> = (0..rows).map(|r| (ends.end(r) - ends.start(r)).checked_div(k).unwrap_or(0)).collect();
+        let exact = (0..rows).all(|r| pieces[r] * k == ends.end(r) - ends.start(r));
         let elems = if exact { self.handle(e) } else {
-            let sz: Vec<usize> = (0..rows).map(|r| starts[r] + pieces[r] * k).collect();
-            V(self.gather_spans(&[e], &vec![0; rows], &starts, &sz))
+            let (sa, sz): (Vec<usize>, Vec<usize>) = (0..rows).map(|r| { let a = ends.start(r); (a, a + pieces[r] * k) }).unzip();
+            V(self.gather_spans(&[e], &vec![0; rows], &sa, &sz))
         };
         self.release(x);
         let total: usize = pieces.iter().sum();
@@ -154,15 +163,15 @@ impl<'a> Heap<'a> {
     /// `List<(mask, X)>` → `List<List<X>>`: a piece starts at each marked element and at each
     /// row's first. Only row ends are written.
     pub fn cut(&mut self, x: V) -> V {
-        let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
         let m = self.mask(&mask);
         self.release(mask);
-        let (mut inner, mut outer) = (Vec::new(), Vec::with_capacity(ends.len()));
+        let ends = self.ends(x.0);
+        let (mut inner, mut outer) = (Vec::new(), Vec::with_capacity(ends.rows()));
         let mut a = 0;
-        for &z in &ends {
+        for z in ends.iter() {
             #[allow(clippy::needless_range_loop)]
             for i in a..z { if i > a && m[i] { inner.push(i); } }
             if z > a { inner.push(z); }

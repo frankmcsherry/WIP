@@ -315,7 +315,10 @@ impl<'a> Heap<'a> {
         }
         match self.hdrs[id].kind {
             NodeKind::Select { .. } => unreachable!("resolved on entry"),
-            NodeKind::Leaf { col, .. } => if col != NONE { self.truncate_col(col, n) },
+            NodeKind::Leaf { col, kind } => if col != NONE {
+                let col = self.truncate_col(col, n);
+                self.hdrs[id].kind = NodeKind::Leaf { col, kind };
+            },
             NodeKind::Prod { start, n: k } => {
                 for i in start..start + k {
                     // The product's slot hands its count to the child's handle and takes the result's.
@@ -324,11 +327,11 @@ impl<'a> Heap<'a> {
                 }
             }
             NodeKind::List { bounds, elems } => {
-                let total = match bounds {
-                    Bounds::Stride { k } => n * k,
+                let (bounds, total) = match bounds {
+                    Bounds::Stride { k } => (bounds, n * k),
                     Bounds::Ends { col } => {
-                        self.truncate_col(col, n);
-                        if n == 0 { 0 } else { self.col(col).i64s()[n - 1] as usize }
+                        let col = self.truncate_col(col, n);
+                        (Bounds::Ends { col }, if n == 0 { 0 } else { self.col(col).i64s()[n - 1] as usize })
                     }
                 };
                 let e = self.prefix(V(elems), total);
@@ -340,9 +343,15 @@ impl<'a> Heap<'a> {
         v
     }
 
-    /// Keep a column's first `n` elements: in place, unless it is an `Arc` held elsewhere too, in
-    /// which case the slot takes a copy of the prefix.
-    pub(crate) fn truncate_col(&mut self, col: usize, n: usize) {
+    /// Keep a column's first `n` elements, returning the column that holds them: in place,
+    /// unless another header or another `Arc` holds it too, in which case a new column takes a
+    /// copy of the prefix.
+    pub(crate) fn truncate_col(&mut self, col: usize, n: usize) -> usize {
+        if self.crefs[col] > 1 {
+            let d = self.col(col).prefix(n);
+            self.release_col(col);
+            return self.push_col(Slot::Local(d));
+        }
         match &mut self.cols[col] {
             Slot::Local(d) => d.truncate(n),
             Slot::Shared(a) => match Arc::get_mut(a) {
@@ -352,5 +361,6 @@ impl<'a> Heap<'a> {
             Slot::Borrowed(l) => l.truncate(n),
             Slot::Dead => unreachable!("a live column"),
         }
+        col
     }
 }

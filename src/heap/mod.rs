@@ -3,7 +3,8 @@
 //! Three vectors hold everything:
 //! - `hdrs`: one [`Header`] per node: its row count, its reference count, and its [`NodeKind`].
 //! - `kids`: the children of products and sums, as contiguous ranges of indices into `hdrs`.
-//! - `cols`: the columns (leaf data, list row ends, sum tags and offsets), one [`Slot`] each.
+//! - `cols`: the columns (leaf data, list row ends, sum tags and offsets), one [`Slot`] each,
+//!   with a count of the headers that hold it (`crefs`): row ends and tags may be shared.
 //!
 //! A value is a handle `V`, the index of its root header. Only columns that arrive as `Arc`s, or
 //! leave through [`Heap::extract`], are behind an `Arc`; columns borrowed from an input buffer
@@ -16,7 +17,7 @@
 //! allocates nothing to build headers; gather allocates its output columns and scratch.
 //!
 //! A leaf may be written in place when its header's count is one (no other handle or parent reaches
-//! it) and its column is local, borrowed from an input, or shared with an `Arc` that `get_mut`
+//! it), one header holds its column, and the column is local, borrowed from an input, or shared with an `Arc` that `get_mut`
 //! finds unique. This is the same rule corgi applies today with `Arc::get_mut` on leaves, moved to
 //! the header counts.
 
@@ -132,6 +133,33 @@ pub enum BoundsIn<'a> {
     Ends(ColIn<'a>),
 }
 
+/// A list's row ends, read in place: row `r` is elements `start(r) .. end(r)`.
+#[derive(Clone, Copy, Debug)]
+pub enum Ends<'s> {
+    Stride { k: usize, rows: usize },
+    Col(&'s [i64]),
+}
+
+impl Ends<'_> {
+    pub fn rows(&self) -> usize { match self { Ends::Stride { rows, .. } => *rows, Ends::Col(e) => e.len() } }
+    pub fn end(&self, r: usize) -> usize { match self { Ends::Stride { k, .. } => (r + 1) * k, Ends::Col(e) => e[r] as usize } }
+    pub fn start(&self, r: usize) -> usize { if r == 0 { 0 } else { self.end(r - 1) } }
+    /// The number of elements.
+    pub fn total(&self) -> usize { if self.rows() == 0 { 0 } else { self.end(self.rows() - 1) } }
+    /// Each row's end, in order.
+    /// (A range mapped through `end` measured faster than an iterator with a variant per kind of
+    /// bounds, in `reduce`: 4.0 against 5.4 ns per row.)
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ { (0..self.rows()).map(|r| self.end(r)) }
+    pub fn to_vec(&self) -> Vec<usize> { self.iter().collect() }
+    /// Whether two lists have the same rows.
+    pub fn same(&self, other: &Ends) -> bool {
+        match (self, other) {
+            (Ends::Col(a), Ends::Col(b)) if a.as_ptr() == b.as_ptr() && a.len() == b.len() => true,
+            _ => self.rows() == other.rows() && self.iter().eq(other.iter()),
+        }
+    }
+}
+
 /// A sum's tags as handed to [`Heap::sum`].
 pub enum TagsIn {
     Const { tag: usize, rows: usize },
@@ -148,6 +176,9 @@ pub struct Heap<'a> {
     /// Children of products and sums: indices into `hdrs`.
     pub(crate) kids: Vec<usize>,
     pub(crate) cols: Vec<Slot<'a>>,
+    /// How many headers hold each column. A column may be shared, such as one list's row ends
+    /// under several lists; it is written in place only when one header holds it.
+    pub(crate) crefs: Vec<usize>,
 }
 
 impl<'a> Heap<'a> {
@@ -231,7 +262,7 @@ impl<'a> Heap<'a> {
     pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> {
         if self.hdrs[v.0].refs != 1 { return None; }
         let NodeKind::Leaf { col, kind: Kind::I64 } = self.hdrs[v.0].kind else { return None };
-        if col == NONE { return None; }
+        if col == NONE || self.crefs[col] != 1 { return None; }
         match &mut self.cols[col] {
             Slot::Local(d) => Some(d.i64s_mut()),
             Slot::Shared(a) => Arc::get_mut(a).map(|d| d.i64s_mut()),
@@ -249,6 +280,7 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn push_col(&mut self, s: Slot<'a>) -> usize {
         self.cols.push(s);
+        self.crefs.push(1);
         self.cols.len() - 1
     }
 
@@ -288,6 +320,14 @@ impl<'a> Heap<'a> {
         self.list(BoundsIn::Ends(ColData::i64(ends.into_iter().map(|e| e as i64).collect()).into()), elems)
     }
 
+    /// A list over `elems` (moved in) with the rows of list `like`: its bounds are shared, not copied.
+    pub fn list_like(&mut self, like: usize, elems: V) -> V {
+        self.flat_node(like);
+        let NodeKind::List { bounds, .. } = self.hdrs[like].kind else { panic!("a list expected") };
+        if let Bounds::Ends { col } = bounds { self.share_col(col); }
+        V(self.push(self.hdrs[like].rows, NodeKind::List { bounds, elems: elems.0 }))
+    }
+
     pub fn sum(&mut self, tags: TagsIn, lanes: impl IntoIterator<Item = V>) -> V {
         let (rows, tags) = match tags {
             TagsIn::Const { tag, rows } => (rows, Tags::Const { tag }),
@@ -302,6 +342,16 @@ impl<'a> Heap<'a> {
         self.kids.extend(lanes.into_iter().map(|l| l.0));
         let n = self.kids.len() - start;
         V(self.push(rows, NodeKind::Sum { tags, start, n }))
+    }
+
+    /// A sum over `lanes` (moved in) with the rows of sum `like`: its tags are shared, not copied.
+    pub fn sum_like(&mut self, like: usize, lanes: impl IntoIterator<Item = V>) -> V {
+        let tags = self.tags_of(like);
+        if let Tags::Column { tags, offs } = tags { self.share_col(tags); self.share_col(offs); }
+        let start = self.kids.len();
+        self.kids.extend(lanes.into_iter().map(|l| l.0));
+        let n = self.kids.len() - start;
+        V(self.push(self.hdrs[like].rows, NodeKind::Sum { tags, start, n }))
     }
 
     /// A zero-row value of `shape`: headers only, no column, no allocation in a warm arena.
@@ -390,9 +440,16 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Another header holds column `c`.
+    pub(crate) fn share_col(&mut self, c: usize) {
+        if c != NONE { self.crefs[c] += 1; }
+    }
+
+    /// One header lets go of column `c`; the last one drops its buffer.
     pub(crate) fn release_col(&mut self, c: usize) {
         if c == NONE { return; }
-        self.cols[c] = Slot::Dead;
+        self.crefs[c] -= 1;
+        if self.crefs[c] == 0 { self.cols[c] = Slot::Dead; }
     }
 
     // ---- taking apart --------------------------------------------------------------------------
@@ -445,14 +502,14 @@ impl<'a> Heap<'a> {
         e
     }
 
-    /// A list's row ends, as positions in its elements.
-    pub fn ends_of(&mut self, list: usize) -> Vec<usize> {
-        self.flat_node(list);
+    /// A list's row ends, read in place. The list must be plain, not a route: resolve it first
+    /// (as [`Heap::elems_of`] does).
+    pub fn ends(&self, list: usize) -> Ends<'_> {
         let rows = self.hdrs[list].rows;
         match self.hdrs[list].kind {
-            NodeKind::List { bounds: Bounds::Stride { k }, .. } => (1..=rows).map(|r| r * k).collect(),
-            NodeKind::List { bounds: Bounds::Ends { col }, .. } => self.col(col).i64s().iter().map(|&e| e as usize).collect(),
-            k => panic!("a list expected, found {k:?}"),
+            NodeKind::List { bounds: Bounds::Stride { k }, .. } => Ends::Stride { k, rows },
+            NodeKind::List { bounds: Bounds::Ends { col }, .. } => Ends::Col(self.col(col).i64s()),
+            k => panic!("a plain list expected, found {k:?}"),
         }
     }
 
@@ -510,6 +567,7 @@ impl<'a> Heap<'a> {
     /// Release everything. Handles from before are invalid after. The arrays keep their capacity.
     pub fn reset(&mut self) {
         self.cols.clear();
+        self.crefs.clear();
         self.hdrs.clear();
         self.kids.clear();
     }

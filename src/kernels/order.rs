@@ -96,7 +96,7 @@ impl<'a> Heap<'a> {
             NodeKind::List { elems, .. } => {
                 self.flat_node(elems);
                 if !matches!(self.hdrs[elems].kind, NodeKind::Leaf { .. }) { return None; }
-                let ends = self.ends_of(n);
+                let ends = self.ends(n).to_vec();
                 let words = self.order_words(elems);
                 out.push(KeyCol::Slices { ends, words });
             }
@@ -111,17 +111,18 @@ impl<'a> Heap<'a> {
     /// Rows are contiguous, so each row's span of the permutation is sorted on its own: short
     /// rows by insertion sort, long ones by the radix sort, and keys with slices by a stable
     /// comparison sort. No row label enters the key.
-    fn sort_by_key(&mut self, ends: &[usize], k: usize) -> Option<(Vec<usize>, Vec<bool>)> {
-        let n = *ends.last().unwrap_or(&0);
+    fn sort_by_key(&mut self, list: usize, k: usize) -> Option<(Vec<usize>, Vec<bool>)> {
         let mut cols = Vec::new();
         self.key_cols(k, &mut cols)?;
+        let ends = self.ends(list);
+        let n = ends.total();
         let mut perm: Vec<usize> = (0..n).collect();
         if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
             let lanes: Vec<&[u64]> = cols.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
             let words = pack(&lanes, n);
             let lt = |i: usize, j: usize| words.iter().map(|w| w[i].cmp(&w[j])).find(|o| o.is_ne()) == Some(Ordering::Less);
             let mut a = 0;
-            for &z in ends {
+            for z in ends.iter() {
                 let seg = &mut perm[a..z];
                 if seg.len() > 1 && !words.is_empty() {
                     if seg.len() <= 32 {
@@ -142,24 +143,23 @@ impl<'a> Heap<'a> {
             }
         } else {
             let mut a = 0;
-            for &z in ends {
+            for z in ends.iter() {
                 perm[a..z].sort_by(|&i, &j| cols.iter().map(|c| c.cmp(i, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
                 a = z;
             }
         }
         let mut starts: Vec<bool> = (0..n).map(|q| q == 0 || cols.iter().any(|c| c.cmp(perm[q - 1], perm[q]).is_ne())).collect();
-        for &z in ends { if z < n { starts[z] = true; } }
+        for z in ends.iter() { if z < n { starts[z] = true; } }
         Some((perm, starts))
     }
 
     /// `List<(K, V)>` → `List<(K, V, Int)>`: each row sorted by `K` (stable), `V` carried, and
     /// each element's run of equal keys, numbered densely over the whole column.
     pub fn sort_by(&mut self, x: V) -> Option<V> {
-        let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (k, v) = self.unpair(pair);
-        let (perm, starts) = self.sort_by_key(&ends, k.0)?;
+        let (perm, starts) = self.sort_by_key(x.0, k.0)?;
         let mut run = -1i64;
         let runs: Vec<i64> = starts.iter().map(|&s| { if s { run += 1; } run }).collect();
         let zeros = vec![0; perm.len()];
@@ -167,22 +167,23 @@ impl<'a> Heap<'a> {
         let sv = self.gather(&[&v], &zeros, &perm);
         self.release(k);
         self.release(v);
-        self.release(x);
         let r = self.leaf(ColData::i64(runs));
         let p = self.prod([sk, sv, r]);
-        Some(self.list_with(ends, p))
+        let out = self.list_like(x.0, p);
+        self.release(x);
+        Some(out)
     }
 
     /// Each row's first `k` elements in sorted order.
     pub fn sort_limit(&mut self, x: V, k: usize) -> Option<V> {
-        let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
-        let (perm, _) = self.sort_by_key(&ends, e)?;
+        let (perm, _) = self.sort_by_key(x.0, e)?;
         // The sort keeps each row's elements in the row's place, so a row's first k sorted
         // elements are the first k of its span of the permutation.
-        let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
+        let ends = self.ends(x.0);
+        let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.rows()));
         let mut a = 0;
-        for &z in &ends {
+        for z in ends.iter() {
             keep.extend_from_slice(&perm[a..(a + k).min(z)]);
             out.push(keep.len());
             a = z;
@@ -197,33 +198,33 @@ impl<'a> Heap<'a> {
     /// `List<X>` → a mask: 1 at each row's first element and wherever an element differs from
     /// the one before it.
     pub fn adjacent(&mut self, x: V) -> V {
-        let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
-        let n = *ends.last().unwrap_or(&0);
+        let n = self.ends(x.0).total();
         let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|i| (i - 1, i)).unzip();
         let s = self.signs(e, e, &prev, &cur);
         let mut mask = vec![1u8; n];
         for (i, s) in s.into_iter().enumerate() { mask[i + 1] = (s != 0) as u8; }
-        for &z in &ends { if z < n { mask[z] = 1; } }
-        self.release(x);
+        for z in self.ends(x.0).iter() { if z < n { mask[z] = 1; } }
         let col = self.leaf(ColData::u8(mask));
-        self.list_with(ends, col)
+        let out = self.list_like(x.0, col);
+        self.release(x);
+        out
     }
 
     /// `(needles, haystack)`, both lists: each needle's equal range `(lo, hi)` in its row of the
     /// sorted haystack, as positions in that row.
     pub fn find(&mut self, x: V) -> Option<V> {
         let (nd, hs) = self.unpair(x);
-        let (ne, he) = (self.ends_of(nd.0), self.ends_of(hs.0));
         let (nel, hel) = (self.elems_of(nd.0), self.elems_of(hs.0));
         let (mut nc, mut hc) = (Vec::new(), Vec::new());
         self.key_cols(nel, &mut nc)?;
         self.key_cols(hel, &mut hc)?;
+        let (ne, he) = (self.ends(nd.0), self.ends(hs.0));
         let cmp = |i: usize, j: usize| nc.iter().zip(&hc).map(|(a, b)| a.cmp_with(i, b, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
         let (mut lo, mut hi) = (Vec::new(), Vec::new());
         let mut a = 0;
-        for (r, &z) in ne.iter().enumerate() {
-            let (h0, h1) = (if r == 0 { 0 } else { he[r - 1] }, he[r]);
+        for (r, z) in ne.iter().enumerate() {
+            let (h0, h1) = (he.start(r), he.end(r));
             // Binary search over the row's positions, without materializing them.
             let point = |pred: &dyn Fn(usize) -> bool| { let (mut l, mut h) = (h0, h1); while l < h { let m = l + (h - l) / 2; if pred(m) { l = m + 1 } else { h = m } } l - h0 };
             for i in a..z {
@@ -232,11 +233,12 @@ impl<'a> Heap<'a> {
             }
             a = z;
         }
-        self.release(nd);
         self.release(hs);
         let (l, h) = (self.leaf(ColData::i64(lo)), self.leaf(ColData::i64(hi)));
         let p = self.prod([l, h]);
-        Some(self.list_with(ne, p))
+        let out = self.list_like(nd.0, p);
+        self.release(nd);
+        Some(out)
     }
 
     /// The content hash of each row, identical to corgi's: leaves by their words, products field
@@ -268,14 +270,14 @@ impl<'a> Heap<'a> {
                 (0..rows).map(|r| { let (t, o) = self.lane_at(n, r); combine(combine(SUM, t as u64), lanes[t][o]) }).collect()
             }
             NodeKind::List { elems, .. } => {
-                let ends = self.ends_of(n);
                 self.flat_node(elems);
                 if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
+                    let ends = self.ends(n);
                     let bytes_storage = col != NONE && matches!(self.col(col), ColRef::U8(_));
                     let words = self.leaf_words(elems);
                     let mut buf = Vec::new();
                     let mut a = 0;
-                    ends.iter().map(|&z| {
+                    ends.iter().map(|z| {
                         let row = &words[a..z];
                         a = z;
                         let is_bytes = bytes_storage || row.iter().all(|&x| x <= 255);
@@ -285,8 +287,9 @@ impl<'a> Heap<'a> {
                     }).collect()
                 } else {
                     let ch = self.hash_node(elems);
+                    let ends = self.ends(n);
                     let mut a = 0;
-                    ends.iter().map(|&z| { let h = ch[a..z].iter().fold(combine(LIST, (z - a) as u64), |p, &x| combine(p, x)); a = z; h }).collect()
+                    ends.iter().map(|z| { let h = ch[a..z].iter().fold(combine(LIST, (z - a) as u64), |p, &x| combine(p, x)); a = z; h }).collect()
                 }
             }
             NodeKind::Select { .. } => unreachable!("resolved above"),

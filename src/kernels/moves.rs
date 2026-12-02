@@ -1,7 +1,7 @@
 //! Family 2: kernels that move rows. Each works out positions from a mask, row ends, or tags,
 //! and hands them to the arena's gather ([`Heap::gather`]).
 
-use crate::heap::{Heap, NodeKind, Tags, TagsIn, MISS, V};
+use crate::heap::{Ends, Heap, NodeKind, Tags, TagsIn, MISS, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -30,7 +30,6 @@ impl<'a> Heap<'a> {
 
     /// `List<(mask, X)>` → `List<X>`: the elements whose mask is set.
     pub fn filter(&mut self, x: V) -> V {
-        let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
@@ -43,9 +42,10 @@ impl<'a> Heap<'a> {
         for (i, &b) in m.iter().enumerate() { keep[n] = i; n += b as usize; }
         keep.truncate(n);
         // Each row's end in `keep`: the running count of set bits at the row's end.
-        let mut out = Vec::with_capacity(ends.len());
+        let ends = self.ends(x.0);
+        let mut out = Vec::with_capacity(ends.rows());
         let (mut a, mut c) = (0, 0);
-        for &z in &ends { c += m[a..z].iter().filter(|&&b| b).count(); out.push(c); a = z; }
+        for z in ends.iter() { c += m[a..z].iter().filter(|&&b| b).count(); out.push(c); a = z; }
         let g = self.gather(&[&vals], &vec![0; keep.len()], &keep);
         self.release(vals);
         self.release(x);
@@ -57,14 +57,15 @@ impl<'a> Heap<'a> {
         self.flat(&x);
         let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("append of a non-product") };
         let lists: Vec<usize> = self.kids[start..start + n].to_vec();
-        let ends: Vec<Vec<usize>> = lists.iter().map(|&l| self.ends_of(l)).collect();
         let elems: Vec<usize> = lists.iter().map(|&l| self.elems_of(l)).collect();
+        let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
         let rows = self.hdrs[x.0].rows;
-        let (mut tags, mut sa, mut sz, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::with_capacity(rows));
+        let spans = rows * n;
+        let (mut tags, mut sa, mut sz, mut out) = (Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(rows));
         let mut acc = 0;
         for r in 0..rows {
             for (f, e) in ends.iter().enumerate() {
-                let (a, z) = (if r == 0 { 0 } else { e[r - 1] }, e[r]);
+                let (a, z) = (e.start(r), e.end(r));
                 tags.push(f);
                 sa.push(a);
                 sz.push(z);
@@ -81,17 +82,15 @@ impl<'a> Heap<'a> {
     /// rather than copied when it is not a leaf.
     pub fn cap_list(&mut self, x: V) -> V {
         let (ctx, list) = self.unpair(x);
-        let ends = self.ends_of(list.0);
-        let mut owner = Vec::with_capacity(*ends.last().unwrap_or(&0));
-        let mut a = 0;
-        for (r, &z) in ends.iter().enumerate() { owner.extend(std::iter::repeat_n(r, z - a)); a = z; }
+        let e = self.elems_of(list.0);
+        let owner = owners(self.ends(list.0));
         let c = self.gather(&[&ctx], &vec![0; owner.len()], &owner);
         self.release(ctx);
-        let e = self.elems_of(list.0);
         let e = self.handle(e);
-        self.release(list);
         let p = self.prod([c, e]);
-        self.list_with(ends, p)
+        let out = self.list_like(list.0, p);
+        self.release(list);
+        out
     }
 
     /// Each row's positions `p` (any shape whose leaves are integers) read in that row's list:
@@ -99,23 +98,23 @@ impl<'a> Heap<'a> {
     /// its row is a miss.
     pub fn gather_in(&mut self, x: V) -> V {
         let (p, list) = self.unpair(x);
-        let ends = self.ends_of(list.0);
         let e = self.elems_of(list.0);
-        let rows: Vec<usize> = (0..ends.len()).collect();
-        let out = self.gather_at(p.0, &rows, &ends, e);
+        let rows: Vec<usize> = (0..self.ends(list.0).rows()).collect();
+        let out = self.gather_at(p.0, &rows, list.0, e);
         self.release(p);
         self.release(list);
         V(out)
     }
 
-    /// Positions node `p`, whose row `i` belongs to haystack row `owner[i]`.
-    fn gather_at(&mut self, p: usize, owner: &[usize], ends: &[usize], e: usize) -> usize {
+    /// Positions node `p`, whose row `i` belongs to row `owner[i]` of the haystack, list node
+    /// `list` with elements `e`.
+    fn gather_at(&mut self, p: usize, owner: &[usize], list: usize, e: usize) -> usize {
         self.flat_node(p);
         match self.hdrs[p].kind {
             NodeKind::Leaf { .. } => {
-                let pos = self.ints(&V(p)).into_owned();
+                let (pos, ends) = (self.ints(&V(p)), self.ends(list));
                 let abs: Vec<usize> = pos.iter().zip(owner).map(|(&q, &r)| {
-                    let (a, z) = (if r == 0 { 0 } else { ends[r - 1] }, ends[r]);
+                    let (a, z) = (ends.start(r), ends.end(r));
                     if q >= 0 && (q as usize) < z - a { a + q as usize } else { MISS }
                 }).collect();
                 let g = self.gather(&[&V(e)], &vec![0; abs.len()], &abs);
@@ -123,16 +122,13 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Prod { start, n } => {
                 let mut fs = Vec::with_capacity(n);
-                for i in 0..n { let k = self.kids[start + i]; fs.push(V(self.gather_at(k, owner, ends, e))); }
+                for i in 0..n { let k = self.kids[start + i]; fs.push(V(self.gather_at(k, owner, list, e))); }
                 if fs.is_empty() { self.unit(owner.len()).0 } else { self.prod(fs).0 }
             }
             NodeKind::List { elems, .. } => {
-                let pe = self.ends_of(p);
-                let mut inner = Vec::with_capacity(*pe.last().unwrap_or(&0));
-                let mut a = 0;
-                for (i, &z) in pe.iter().enumerate() { inner.extend(std::iter::repeat_n(owner[i], z - a)); a = z; }
-                let g = self.gather_at(elems, &inner, ends, e);
-                self.list_with(pe, V(g)).0
+                let inner: Vec<usize> = owners(self.ends(p)).into_iter().map(|i| owner[i]).collect();
+                let g = self.gather_at(elems, &inner, list, e);
+                self.list_like(p, V(g)).0
             }
             k => panic!("gather: positions of {k:?}"),
         }
@@ -170,4 +166,12 @@ impl<'a> Heap<'a> {
         self.release(x);
         V(out)
     }
+}
+
+/// Each element's row.
+pub(crate) fn owners(ends: Ends) -> Vec<usize> {
+    let mut out = Vec::with_capacity(ends.total());
+    let mut a = 0;
+    for (r, z) in ends.iter().enumerate() { out.extend(std::iter::repeat_n(r, z - a)); a = z; }
+    out
 }

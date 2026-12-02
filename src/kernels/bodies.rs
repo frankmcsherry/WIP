@@ -2,40 +2,34 @@
 //! whole element column, a `match` once per lane of a sum, and `fold` and `foldscan` once per
 //! round: the round engine, [`Heap::fold_core`].
 
-use crate::col::ColData;
-use crate::heap::{Bounds, BoundsIn, Heap, NodeKind, Tags, TagsIn, V};
+use crate::heap::{Bounds, Heap, NodeKind, V};
 
 impl<'a> Heap<'a> {
     /// A list with `f` applied to its elements, consuming the list. `f` runs once, on the whole
     /// element column. A unique list is rewritten in place (its bounds stay where they are); a
-    /// shared one gets a new header, with its row ends copied.
+    /// shared one gets a new header, sharing its row ends.
     pub fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> V) -> V {
         self.flat(&v);
         let NodeKind::List { bounds, elems } = self.hdrs[v.0].kind else { panic!("map_elems of a non-list") };
-        let rows = self.hdrs[v.0].rows;
         if self.hdrs[v.0].refs == 1 {
             // The list's slot hands its count to the elements' handle, and takes the result's.
             let out = f(self, V(elems));
             self.hdrs[v.0].kind = NodeKind::List { bounds, elems: out.0 };
             return v;
         }
-        let bounds = match bounds {
-            Bounds::Stride { k } => BoundsIn::Stride { k, rows },
-            Bounds::Ends { col } => BoundsIn::Ends(ColData::i64(self.col(col).i64s().to_vec()).into()),
-        };
         let e = self.handle(elems);
         let out = f(self, e);
-        let w = self.list(bounds, out);
+        let w = self.list_like(v.0, out);
         self.release(v);
         w
     }
 
     /// A sum with `f` applied to the lanes in `arms` (lane `arms[i]` gets `f(i, lane)`); the
-    /// tags and the other lanes are kept. A sum held alone is rewritten in place.
+    /// tags and the other lanes are kept. A sum held alone is rewritten in place; a shared one
+    /// gets a new header, sharing its tags.
     pub fn map_lanes(&mut self, x: V, arms: &[usize], mut f: impl FnMut(&mut Self, usize, V) -> V) -> V {
         self.flat(&x);
-        let NodeKind::Sum { tags, start, n } = self.hdrs[x.0].kind else { panic!("match on a non-sum") };
-        let rows = self.hdrs[x.0].rows;
+        let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("match on a non-sum") };
         if self.hdrs[x.0].refs == 1 {
             for (i, &k) in arms.iter().enumerate() {
                 // The sum's slot hands its count to the lane's handle, and takes the result's.
@@ -44,20 +38,14 @@ impl<'a> Heap<'a> {
             }
             return x;
         }
-        let tags_in = match tags {
-            Tags::Const { tag } => TagsIn::Const { tag, rows },
-            Tags::Column { tags, offs } => TagsIn::Column {
-                tags: self.col(tags).get::<u8>().to_vec(),
-                offs: self.col(offs).i64s().to_vec(),
-            },
-        };
         let mut lanes = Vec::with_capacity(n);
         for l in 0..n {
             let h = self.handle(self.kids[start + l]);
             lanes.push(match arms.iter().position(|&k| k == l) { Some(i) => f(self, i, h), None => h });
         }
+        let out = self.sum_like(x.0, lanes);
         self.release(x);
-        self.sum(tags_in, lanes)
+        out
     }
 
     // ---- the round engine ----------------------------------------------------------------------
@@ -82,24 +70,24 @@ impl<'a> Heap<'a> {
         self.flat(&list);
         let NodeKind::List { bounds, elems } = self.hdrs[list.0].kind else { panic!("fold of a non-list") };
         let rows = self.hdrs[list.0].rows;
-        let (mut starts, mut lens) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+        let (mut starts, mut row_lens) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
         match bounds {
-            Bounds::Stride { k } => for r in 0..rows { starts.push(r * k); lens.push(k); },
+            Bounds::Stride { k } => for r in 0..rows { starts.push(r * k); row_lens.push(k); },
             Bounds::Ends { col } => {
                 let mut lo = 0;
-                for &e in self.col(col).i64s() { starts.push(lo); lens.push(e as usize - lo); lo = e as usize; }
+                for &e in self.col(col).i64s() { starts.push(lo); row_lens.push(e as usize - lo); lo = e as usize; }
             }
         }
         // Rank: longest first, ties in row order.
-        let in_order = lens.windows(2).all(|w| w[0] >= w[1]);
+        let in_order = row_lens.windows(2).all(|w| w[0] >= w[1]);
         let order: Vec<usize> = if in_order { (0..rows).collect() } else {
             let mut o: Vec<usize> = (0..rows).collect();
-            o.sort_by_key(|&r| std::cmp::Reverse(lens[r]));
+            o.sort_by_key(|&r| std::cmp::Reverse(row_lens[r]));
             o
         };
-        let lens: Vec<usize> = order.iter().map(|&r| lens[r]).collect();
+        // Lengths by rank.
+        let lens: Vec<usize> = order.iter().map(|&r| row_lens[r]).collect();
         let mut running = lens.partition_point(|&l| l > 0);
-        let list_ends: Vec<usize> = { let mut a = 0; lens_in_row_order(&order, &lens, rows).into_iter().map(|l| { a += l; a }).collect() };
         // No row has an element: every row keeps its seed. A scan's outputs are empty lists, of
         // the shape the body gives on zero rows.
         if running == 0 {
@@ -110,7 +98,7 @@ impl<'a> Heap<'a> {
                 let out = body(self, p);
                 let (s, r) = self.unpair(out);
                 self.release(s);
-                self.list_with(list_ends.clone(), r)
+                self.list_like(list.0, r)
             });
             self.release(list);
             return (seed, outs);
@@ -155,22 +143,21 @@ impl<'a> Heap<'a> {
         }
         debug_assert!(state.is_none(), "every running row finished");
         self.release(elems);
-        self.release(list);
         // Each row's final state, in row order: source 0 is the seed, source 1 + i is piece i.
         // A scan's outputs in list order: row r's t-th output is row rank(r) of round t's.
         let outs = emit.then(|| {
             let mut rank = vec![0; rows];
             for (q, &r) in order.iter().enumerate() { rank[r] = q; }
             let (mut tags, mut offs) = (Vec::new(), Vec::new());
-            for r in 0..rows {
-                let len = list_ends[r] - if r == 0 { 0 } else { list_ends[r - 1] };
+            for (r, &len) in row_lens.iter().enumerate() {
                 tags.extend(0..len);
                 offs.extend(std::iter::repeat_n(rank[r], len));
             }
             let refs: Vec<&V> = chunks.iter().collect();
             let g = self.gather_copy(&refs, &tags, &offs);
-            self.list_with(list_ends.clone(), g)
+            self.list_like(list.0, g)
         });
+        self.release(list);
         for c in chunks { self.release(c); }
         if all_run && done.len() == 1 {
             return (done.pop().unwrap().1, outs);
@@ -191,11 +178,4 @@ impl<'a> Heap<'a> {
         for (_, p) in done { self.release(p); }
         (out, outs)
     }
-}
-
-/// Row lengths in row order, from the ranked lengths.
-fn lens_in_row_order(order: &[usize], ranked: &[usize], rows: usize) -> Vec<usize> {
-    let mut out = vec![0; rows];
-    for (q, &r) in order.iter().enumerate() { out[r] = ranked[q]; }
-    out
 }
