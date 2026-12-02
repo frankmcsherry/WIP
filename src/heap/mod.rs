@@ -154,7 +154,9 @@ impl Ends<'_> {
     /// Whether two lists have the same rows.
     pub fn same(&self, other: &Ends) -> bool {
         match (self, other) {
+            // One column, shared: no element is read.
             (Ends::Col(a), Ends::Col(b)) if a.as_ptr() == b.as_ptr() && a.len() == b.len() => true,
+            (Ends::Stride { k: j, rows: r }, Ends::Stride { k, rows }) => r == rows && (j == k || *r == 0),
             _ => self.rows() == other.rows() && self.iter().eq(other.iter()),
         }
     }
