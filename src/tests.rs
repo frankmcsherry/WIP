@@ -57,7 +57,7 @@ fn gather_of_one_lane_keeps_constant_tags_and_strides() {
     let l = h.list(BoundsIn::Stride { k: 2, rows: 3 }, e);
     let g = h.gather(&[&l], &[0, 0], &[2, 0]);
     h.flat(&g);
-    assert!(matches!(h.header(&g).kind, crate::heap::NodeKind::List { bounds: crate::heap::Bounds::Stride { k: 2 }, .. }));
+    assert!(matches!(h.ends(g.id()), crate::heap::Ends::Affine(f) if (f.a, f.b) == (2, 2)));
     assert_eq!(h.show_row(&g, 0), "[5, 6]");
     assert_eq!(h.show_row(&g, 1), "[1, 2]");
 }
@@ -162,7 +162,7 @@ fn floats_gather_and_travel() {
 /// The column holding a list's row ends.
 fn ends_col(h: &Heap, v: &V) -> usize {
     match h.header(v).kind {
-        crate::heap::NodeKind::List { bounds: crate::heap::Bounds::Ends { col }, .. } => col,
+        crate::heap::NodeKind::List { ends, .. } => ends,
         k => panic!("a list with row ends expected, found {k:?}"),
     }
 }

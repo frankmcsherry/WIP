@@ -3,7 +3,7 @@
 //! [`Heap::import`] brings one back. Nothing else in the crate depends on this module.
 
 use crate::col::Col;
-use crate::heap::{Bounds, Header, Heap, NodeKind, Slot, Tags, NONE, V};
+use crate::heap::{Header, Heap, NodeKind, Slot, NONE, V};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -73,21 +73,18 @@ impl<'a> Heap<'a> {
                 term.kids.extend_from_slice(&tmp);
                 NodeKind::Prod { start: s, n: k }
             }
-            NodeKind::List { bounds, elems } => {
-                let bounds = match bounds { Bounds::Ends { col } => Bounds::Ends { col: self.extract_col(col, term, memo) }, b => b };
+            NodeKind::List { ends, elems } => {
+                let ends = self.extract_col(ends, term, memo);
                 let elems = self.extract_node(elems, term, memo);
-                NodeKind::List { bounds, elems }
+                NodeKind::List { ends, elems }
             }
-            NodeKind::Sum { tags, start, n: k } => {
-                let tags = match tags {
-                    Tags::Column { tags, offs } => Tags::Column { tags: self.extract_col(tags, term, memo), offs: self.extract_col(offs, term, memo) },
-                    t => t,
-                };
+            NodeKind::Sum { tags, offs, start, n: k } => {
+                let (tags, offs) = (self.extract_col(tags, term, memo), self.extract_col(offs, term, memo));
                 let mut tmp = Vec::new();
                 for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
                 let s = term.kids.len();
                 term.kids.extend_from_slice(&tmp);
-                NodeKind::Sum { tags, start: s, n: k }
+                NodeKind::Sum { tags, offs, start: s, n: k }
             }
         };
         term.hdrs.push(Header { rows, refs: 0, kind });
@@ -125,20 +122,13 @@ impl<'a> Heap<'a> {
                 NodeKind::Select { .. } => unreachable!("a term holds no routes"),
                 NodeKind::Leaf { col, kind } => NodeKind::Leaf { col: cmap(col), kind },
                 NodeKind::Prod { start, n } => NodeKind::Prod { start: start + kbase, n },
-                NodeKind::List { bounds, elems } => NodeKind::List {
-                    bounds: match bounds { Bounds::Ends { col } => Bounds::Ends { col: cmap(col) }, b => b },
-                    elems: elems + nbase,
-                },
-                NodeKind::Sum { tags, start, n } => NodeKind::Sum {
-                    tags: match tags { Tags::Column { tags, offs } => Tags::Column { tags: cmap(tags), offs: cmap(offs) }, t => t },
-                    start: start + kbase,
-                    n,
-                },
+                NodeKind::List { ends, elems } => NodeKind::List { ends: cmap(ends), elems: elems + nbase },
+                NodeKind::Sum { tags, offs, start, n } => NodeKind::Sum { tags: cmap(tags), offs: cmap(offs), start: start + kbase, n },
             };
             // Each column counts the headers that hold it.
             match kind {
-                NodeKind::Leaf { col, .. } | NodeKind::List { bounds: Bounds::Ends { col }, .. } => self.share_col(col),
-                NodeKind::Sum { tags: Tags::Column { tags, offs }, .. } => { self.share_col(tags); self.share_col(offs); }
+                NodeKind::Leaf { col, .. } | NodeKind::List { ends: col, .. } => self.share_col(col),
+                NodeKind::Sum { tags, offs, .. } => { self.share_col(tags); self.share_col(offs); }
                 _ => {}
             }
             // A term's counts are its parent slots; the handle returned adds one to the root.

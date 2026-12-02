@@ -2,7 +2,7 @@
 //! whole element column, a `match` once per lane of a sum, and `fold` and `foldscan` once per
 //! round: the round engine, [`Heap::fold_core`].
 
-use crate::heap::{Bounds, Heap, NodeKind, V};
+use crate::heap::{Heap, NodeKind, V};
 
 impl<'a> Heap<'a> {
     /// A list with `f` applied to its elements, consuming the list. `f` runs once, on the whole
@@ -10,11 +10,11 @@ impl<'a> Heap<'a> {
     /// shared one gets a new header, sharing its row ends.
     pub fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> V) -> V {
         self.flat(&v);
-        let NodeKind::List { bounds, elems } = self.hdrs[v.0].kind else { panic!("map_elems of a non-list") };
+        let NodeKind::List { ends, elems } = self.hdrs[v.0].kind else { panic!("map_elems of a non-list") };
         if self.hdrs[v.0].refs == 1 {
             // The list's slot hands its count to the elements' handle, and takes the result's.
             let out = f(self, V(elems));
-            self.hdrs[v.0].kind = NodeKind::List { bounds, elems: out.0 };
+            self.hdrs[v.0].kind = NodeKind::List { ends, elems: out.0 };
             return v;
         }
         let e = self.handle(elems);
@@ -68,16 +68,11 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn fold_core(&mut self, seed: V, list: V, emit: bool, mut body: impl FnMut(&mut Self, V) -> V) -> (V, Option<V>) {
         self.flat(&list);
-        let NodeKind::List { bounds, elems } = self.hdrs[list.0].kind else { panic!("fold of a non-list") };
+        let NodeKind::List { elems, .. } = self.hdrs[list.0].kind else { panic!("fold of a non-list") };
         let rows = self.hdrs[list.0].rows;
         let (mut starts, mut row_lens) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
-        match bounds {
-            Bounds::Stride { k } => for r in 0..rows { starts.push(r * k); row_lens.push(k); },
-            Bounds::Ends { col } => {
-                let mut lo = 0;
-                for &e in self.col(col).i64s() { starts.push(lo); row_lens.push(e as usize - lo); lo = e as usize; }
-            }
-        }
+        let mut lo = 0;
+        for e in self.ends(list.0).iter() { starts.push(lo); row_lens.push(e - lo); lo = e; }
         // Rank: longest first, ties in row order.
         let in_order = row_lens.windows(2).all(|w| w[0] >= w[1]);
         let order: Vec<usize> = if in_order { (0..rows).collect() } else {

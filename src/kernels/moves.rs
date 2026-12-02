@@ -1,7 +1,7 @@
 //! Family 2: kernels that move rows. Each works out positions from a mask, row ends, or tags,
 //! and hands them to the arena's gather ([`Heap::gather`]).
 
-use crate::heap::{Ends, Heap, NodeKind, Tags, TagsIn, MISS, V};
+use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -237,7 +237,7 @@ impl<'a> Heap<'a> {
         let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("unwrap of a non-sum") };
         let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
         // Every row in one lane: the lane is the answer.
-        if let Tags::Const { tag } = self.tags_of(x.0) {
+        if let Some(tag) = self.const_tag(x.0) {
             let l = self.handle(lanes[tag]);
             self.release(x);
             return l;

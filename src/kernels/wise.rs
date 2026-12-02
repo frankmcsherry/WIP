@@ -145,7 +145,7 @@ impl<'a> Heap<'a> {
             for x in xs.iter_mut() { *x = f(*x); }
             return v;
         }
-        let out: Vec<i64> = self.leaf_i64s(&v).iter().map(|&x| f(x)).collect();
+        let out: Vec<i64> = self.ints(&v).iter().map(|&x| f(x)).collect();
         self.release(v);
         self.leaf(ColData::i64(out))
     }
@@ -158,20 +158,20 @@ impl<'a> Heap<'a> {
             // Lift x's slot out of the vector, so y's column can be read while x's is written.
             let mut slot = std::mem::replace(&mut self.cols[cx], Slot::Dead);
             {
-                let ys = self.leaf_i64s(&y);
+                let ys = self.ints(&y);
                 let xs: &mut [i64] = match &mut slot {
                     Slot::Local(d) => d.i64s_mut(),
                     Slot::Shared(a) => Arc::get_mut(a).expect("checked unique").i64s_mut(),
                     Slot::Borrowed(Lane::I64(s)) => s,
                     _ => unreachable!("checked writable"),
                 };
-                for (a, &b) in xs.iter_mut().zip(ys) { *a = f(*a, b); }
+                for (a, &b) in xs.iter_mut().zip(ys.iter()) { *a = f(*a, b); }
             }
             self.cols[cx] = slot;
             self.release(y);
             return x;
         }
-        let out: Vec<i64> = self.leaf_i64s(&x).iter().zip(self.leaf_i64s(&y)).map(|(&a, &b)| f(a, b)).collect();
+        let out: Vec<i64> = self.ints(&x).iter().zip(self.ints(&y).iter()).map(|(&a, &b)| f(a, b)).collect();
         self.release(x);
         self.release(y);
         self.leaf(ColData::i64(out))
@@ -185,6 +185,9 @@ impl<'a> Heap<'a> {
             self.release(b);
             return self.leaf(ColData::f64(out));
         }
+        // An operand that is a constant is the op with a constant.
+        if let Some(k) = self.const_int(&b) { self.release(b); return self.bin_k(a, op, Num::I(k), false); }
+        if let Some(k) = self.const_int(&a) { self.release(a); return self.bin_k(b, op, Num::I(k), true); }
         if self.is_i64(&a) && self.is_i64(&b) { return with_int_op!(op, f => self.zip_i64(a, b, f)); }
         let out: Vec<i64> = with_int_op!(op, f => self.ints(&a).iter().zip(self.ints(&b).iter()).map(|(&x, &y)| f(x, y)).collect());
         self.release(a);
@@ -291,8 +294,16 @@ impl<'a> Heap<'a> {
                 let (t, o) = (self.floats(&then), self.floats(&other));
                 ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| if b { x } else { y }).collect())
             } else {
-                let (t, o) = (self.ints(&then), self.ints(&other));
-                ColData::i64(m.iter().zip(t.iter()).zip(o.iter()).map(|((&b, &x), &y)| if b { x } else { y }).collect())
+                // A constant on either side is read as itself, not filled first.
+                match (self.const_int(&then), self.const_int(&other)) {
+                    (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| if b { x } else { y }).collect()),
+                    (Some(x), None) => ColData::i64(m.iter().zip(self.ints(&other).iter()).map(|(&b, &y)| if b { x } else { y }).collect()),
+                    (None, Some(y)) => ColData::i64(m.iter().zip(self.ints(&then).iter()).map(|(&b, &x)| if b { x } else { y }).collect()),
+                    (None, None) => {
+                        let (t, o) = (self.ints(&then), self.ints(&other));
+                        ColData::i64(m.iter().zip(t.iter()).zip(o.iter()).map(|((&b, &x), &y)| if b { x } else { y }).collect())
+                    }
+                }
             };
             self.release(then);
             self.release(other);

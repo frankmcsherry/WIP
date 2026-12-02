@@ -29,6 +29,31 @@ pub enum Store {
     I64(Vec<i64>),
     U8(Vec<u8>),
     F64(Vec<f64>),
+    /// Integers that are a function of their position, held as that function.
+    Affine(Affine),
+}
+
+/// A column of `len` integers whose element `i` is `a + b * i`, held without a buffer. It covers
+/// every column whose values follow from their position: a constant (`b = 0`), the row numbers
+/// (`a = 0, b = 1`), and the row ends of rows of one length `k` (`a = b = k`). Its kind is `I64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Affine {
+    pub a: i64,
+    pub b: i64,
+    pub len: usize,
+}
+
+impl Affine {
+    pub fn constant(a: i64, len: usize) -> Self { Affine { a, b: 0, len } }
+    pub fn iota(len: usize) -> Self { Affine { a: 0, b: 1, len } }
+    /// The row ends of `len` rows of `k` elements each.
+    pub fn stride(k: usize, len: usize) -> Self { Affine { a: k as i64, b: k as i64, len } }
+    #[inline]
+    pub fn at(&self, i: usize) -> i64 { self.a + self.b * i as i64 }
+    /// The values in a buffer (a constant as a fill, which a zero makes a zeroed allocation).
+    pub fn to_vec(&self) -> Vec<i64> {
+        if self.b == 0 { vec![self.a; self.len] } else { (0..self.len).map(|i| self.at(i)).collect() }
+    }
 }
 
 /// A column's elements, read-only, wherever they live.
@@ -37,6 +62,8 @@ pub enum ColRef<'s> {
     I64(&'s [i64]),
     U8(&'s [u8]),
     F64(&'s [f64]),
+    /// No slice to borrow: read it with [`ColRef::int`], or materialize it.
+    Affine(Affine),
 }
 
 /// An element type a column can hold: one line per type below, and the matches on `Kind`,
@@ -101,14 +128,43 @@ impl Lane<'_> {
 
 impl<'s> ColRef<'s> {
     /// The elements, as type `T`; panics if the column holds another type.
-    pub fn get<T: Elem>(self) -> &'s [T] { T::of_ref(self).unwrap_or_else(|| panic!("column is not {:?}", T::KIND)) }
+    /// The elements, as type `T`; panics if the column holds another type, or is affine.
+    pub fn get<T: Elem>(self) -> &'s [T] { T::of_ref(self).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND)) }
     pub fn i64s(self) -> &'s [i64] { self.get() }
     pub fn u8s(self) -> &'s [u8] { self.get() }
-    pub fn kind(self) -> Kind { match self { ColRef::I64(_) => Kind::I64, ColRef::U8(_) => Kind::U8, ColRef::F64(_) => Kind::F64 } }
-    pub fn len(self) -> usize { by_kind!(self.kind(), T => self.get::<T>().len()) }
+    pub fn kind(self) -> Kind {
+        match self { ColRef::I64(_) | ColRef::Affine(_) => Kind::I64, ColRef::U8(_) => Kind::U8, ColRef::F64(_) => Kind::F64 }
+    }
+    pub fn len(self) -> usize {
+        match self { ColRef::I64(s) => s.len(), ColRef::U8(s) => s.len(), ColRef::F64(s) => s.len(), ColRef::Affine(f) => f.len }
+    }
     pub fn is_empty(self) -> bool { self.len() == 0 }
-    /// The first `n` elements, as an owned column.
-    pub fn prefix(self, n: usize) -> ColData { by_kind!(self.kind(), T => ColData::new(self.get::<T>()[..n].to_vec())) }
+    /// Integer `i`, from any integer storage.
+    #[inline]
+    pub fn int(self, i: usize) -> i64 {
+        match self { ColRef::I64(s) => s[i], ColRef::U8(s) => s[i] as i64, ColRef::Affine(f) => f.at(i), ColRef::F64(_) => panic!("integers expected, found floats") }
+    }
+    /// The integers, each through `f`, collected: one match on the storage, not one per element.
+    pub fn map_ints<R>(self, f: impl Fn(i64) -> R) -> Vec<R> {
+        match self {
+            ColRef::I64(s) => s.iter().map(|&x| f(x)).collect(),
+            ColRef::U8(s) => s.iter().map(|&x| f(x as i64)).collect(),
+            ColRef::Affine(a) => (0..a.len).map(|i| f(a.at(i))).collect(),
+            ColRef::F64(_) => panic!("integers expected, found floats"),
+        }
+    }
+    pub fn affine(self) -> Option<Affine> { if let ColRef::Affine(f) = self { Some(f) } else { None } }
+    /// The first `n` elements, as an owned column (an affine column stays affine).
+    pub fn prefix(self, n: usize) -> ColData {
+        match self {
+            ColRef::Affine(f) => ColData::affine(Affine { len: n, ..f }),
+            _ => by_kind!(self.kind(), T => ColData::new(self.get::<T>()[..n].to_vec())),
+        }
+    }
+    /// The elements in a buffer: a copy of a slice, the values of an affine column.
+    pub fn dense(self) -> ColData {
+        match self { ColRef::Affine(f) => ColData::i64(f.to_vec()), _ => self.prefix(self.len()) }
+    }
 }
 
 /// Parcel one buffer of words into lanes: lane `i` is `(kind, words, len)`, the word range it
@@ -156,9 +212,13 @@ impl ColData {
     pub fn i64(v: Vec<i64>) -> Self { Self::new(v) }
     pub fn u8(v: Vec<u8>) -> Self { Self::new(v) }
     pub fn f64(v: Vec<f64>) -> Self { Self::new(v) }
+    pub fn affine(f: Affine) -> Self { ColData { store: Store::Affine(f) } }
 
     pub fn view(&self) -> ColRef<'_> {
-        match &self.store { Store::I64(v) => ColRef::I64(v), Store::U8(v) => ColRef::U8(v), Store::F64(v) => ColRef::F64(v) }
+        match &self.store {
+            Store::I64(v) => ColRef::I64(v), Store::U8(v) => ColRef::U8(v), Store::F64(v) => ColRef::F64(v),
+            Store::Affine(f) => ColRef::Affine(*f),
+        }
     }
     pub fn kind(&self) -> Kind { self.view().kind() }
     pub fn len(&self) -> usize { self.view().len() }
@@ -166,7 +226,10 @@ impl ColData {
 
     /// Keep the first `n` elements.
     pub fn truncate(&mut self, n: usize) {
-        match &mut self.store { Store::I64(v) => v.truncate(n), Store::U8(v) => v.truncate(n), Store::F64(v) => v.truncate(n) }
+        match &mut self.store {
+            Store::I64(v) => v.truncate(n), Store::U8(v) => v.truncate(n), Store::F64(v) => v.truncate(n),
+            Store::Affine(f) => f.len = f.len.min(n),
+        }
     }
 
     pub fn get<T: Elem>(&self) -> &[T] { self.view().get() }
@@ -175,7 +238,7 @@ impl ColData {
 
     /// The elements, writable. The caller has `&mut`, so it holds the only reference.
     pub fn get_mut<T: Elem>(&mut self) -> &mut [T] {
-        T::of_store_mut(&mut self.store).unwrap_or_else(|| panic!("column is not {:?}", T::KIND))
+        T::of_store_mut(&mut self.store).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND))
     }
     pub fn i64s_mut(&mut self) -> &mut [i64] { self.get_mut() }
 }

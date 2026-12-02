@@ -287,6 +287,7 @@ mod keys {
                 NodeKind::Leaf { col, .. } => match self.col(col) {
                     ColRef::I64(s) => s.iter().map(|&x| x as u64 ^ SIGN).collect(),
                     ColRef::U8(s) => s.iter().map(|&x| x as u64 ^ SIGN).collect(),
+                    ColRef::Affine(f) => (0..f.len).map(|i| f.at(i) as u64 ^ SIGN).collect(),
                     ColRef::F64(s) => s.iter().map(|&x| key(x)).collect(),
                 },
                 k => panic!("a leaf expected, found {k:?}"),
@@ -331,7 +332,7 @@ mod keys {
             let mut cols = Vec::new();
             self.key_cols(n, &mut cols, true);
             let rows = self.hdrs[n].rows;
-            let (perm, starts) = order(&cols, Ends::Stride { k: rows, rows: 1 });
+            let (perm, starts) = order(&cols, Ends::stride(rows, 1));
             let (mut ranks, mut run) = (vec![0; rows], 0);
             for (q, &i) in perm.iter().enumerate() {
                 if q > 0 && starts[q] { run += 1; }
@@ -593,6 +594,7 @@ mod hash {
                 NodeKind::Leaf { col, .. } => match self.col(col) {
                     ColRef::I64(s) => s.iter().map(|&x| x as u64).collect(),
                     ColRef::U8(s) => s.iter().map(|&x| x as u64).collect(),
+                    ColRef::Affine(f) => (0..f.len).map(|i| f.at(i) as u64).collect(),
                     ColRef::F64(s) => s.iter().map(|&x| key(x)).collect(),
                 },
                 k => panic!("a leaf expected, found {k:?}"),

@@ -1,7 +1,7 @@
 //! Inspection, for tests and the harness: a value as plain vectors ([`Plain`]), and a row as text.
 
 use crate::col::{ColRef, Kind};
-use crate::heap::{Bounds, Heap, NodeKind, NONE, V};
+use crate::heap::{Heap, NodeKind, NONE, V};
 
 /// A value as plain vectors: integer columns, lists as row ends and elements, and tuples.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,15 +64,12 @@ impl<'a> Heap<'a> {
                     ColRef::I64(s) => Plain::Ints(s.to_vec()),
                     ColRef::U8(s) => Plain::Ints(s.iter().map(|&b| b as i64).collect()),
                     ColRef::F64(s) => Plain::Floats(s.iter().map(|x| x.to_bits()).collect()),
+                    ColRef::Affine(f) => Plain::Ints(f.to_vec()),
                 },
             },
             NodeKind::Prod { start, n } => Plain::Tuple(self.kids[start..start + n].iter().map(|&k| self.plain_of(k)).collect()),
-            NodeKind::List { bounds, elems } => {
-                let ends = match bounds {
-                    Bounds::Stride { k } => (1..=h.rows).map(|i| i * k).collect(),
-                    Bounds::Ends { col } => self.col(col).i64s().iter().map(|&e| e as usize).collect(),
-                };
-                Plain::List(ends, Box::new(self.plain_of(elems)))
+            NodeKind::List { elems, .. } => {
+                Plain::List(self.ends(n).to_vec(), Box::new(self.plain_of(elems)))
             }
             NodeKind::Sum { start, n: k, .. } => {
                 // Canonical form: each row's tag, and each lane's payload rows in row order.
@@ -102,6 +99,7 @@ impl<'a> Heap<'a> {
                 ColRef::I64(c) => write!(s, "{}", c[i]).unwrap(),
                 ColRef::U8(c) => write!(s, "b{}", c[i]).unwrap(),
                 ColRef::F64(c) => write!(s, "{:?}", c[i]).unwrap(),
+                ColRef::Affine(f) => write!(s, "{}", f.at(i)).unwrap(),
             },
             NodeKind::Prod { start, n: k, .. } => {
                 s.push('(');

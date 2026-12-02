@@ -2,7 +2,7 @@
 //! ([`NodeKind::Select`]). A gather from one non-leaf source makes one; ops that do not look
 //! through routes resolve them in place with [`Heap::flat`], which is a gather.
 
-use crate::col::{ColData, Kind};
+use crate::col::{ColData, ColRef, Kind};
 use crate::heap::{Header, Heap, NodeKind, Slot, NONE, V};
 
 impl<'a> Heap<'a> {
@@ -55,6 +55,15 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Rows `positions` (an integer leaf, a miss -1) of `base`: a route, or for a leaf a copy.
+    pub fn route_to(&mut self, base: &V, positions: &V) -> V {
+        if !self.routes {
+            let offs = self.positions_of(positions.0);
+            return self.gather_copy(&[base], &vec![0; offs.len()], &offs);
+        }
+        V(self.route(base.0, positions.0))
+    }
+
     pub(crate) fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {
         let rows = xs.len();
         let col = self.push_col(Slot::Local(ColData::i64(xs)));
@@ -63,14 +72,16 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn positions_of(&self, positions: usize) -> Vec<usize> {
         let NodeKind::Leaf { col, .. } = self.hdrs[positions].kind else { unreachable!("positions are a leaf") };
-        if col == NONE { Vec::new() } else { self.col(col).i64s().iter().map(|&p| p as usize).collect() }
+        if col == NONE { return Vec::new(); }
+        self.col(col).map_ints(|p| p as usize)
     }
 
-    /// Route `positions`, as stored: a miss is -1, which reads back as `MISS` through `as usize`.
-    pub(crate) fn positions(&self, positions: usize) -> &[i64] {
+    /// Route `positions`, as stored (affine for a constant row): a miss is -1, which reads back
+    /// as `MISS` through `as usize`.
+    pub(crate) fn positions(&self, positions: usize) -> ColRef<'_> {
         match self.hdrs[positions].kind {
-            NodeKind::Leaf { col, .. } if col != NONE => self.col(col).i64s(),
-            _ => &[],
+            NodeKind::Leaf { col, .. } if col != NONE => self.col(col),
+            _ => ColRef::I64(&[]),
         }
     }
 
@@ -81,7 +92,7 @@ impl<'a> Heap<'a> {
         if let NodeKind::Select { base, positions } = self.hdrs[list].kind {
             let NodeKind::List { elems, .. } = self.hdrs[base].kind else { panic!("a list expected") };
             let (b, at) = (self.ends(base), self.positions(positions));
-            let spans = at.iter().map(|&p| { let p = p as usize; if p < b.rows() { (b.start(p), b.end(p)) } else { (0, 0) } }).collect();
+            let spans = (0..at.len()).map(|i| { let p = at.int(i) as usize; if p < b.rows() { (b.start(p), b.end(p)) } else { (0, 0) } }).collect();
             return (elems, spans);
         }
         let e = self.elems_of(list);

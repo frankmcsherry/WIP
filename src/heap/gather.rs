@@ -4,8 +4,8 @@
 //! routes and gather depend on each other, and both live in the arena's module.
 
 use crate::by_kind;
-use crate::col::{ColData, ColRef, Kind};
-use crate::heap::{Bounds, Heap, NodeKind, Slot, Tags, MISS, NONE, V};
+use crate::col::{Affine, ColData, ColRef, Kind};
+use crate::heap::{Ends, Heap, NodeKind, Slot, MISS, NONE, V};
 use std::sync::Arc;
 
 impl<'a> Heap<'a> {
@@ -53,6 +53,13 @@ impl<'a> Heap<'a> {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
+                // A constant, read anywhere in its rows, is the same constant.
+                if let [src] = ids {
+                    if let Some(f) = self.const_leaf(*src) {
+                        if offs.iter().all(|&o| o < f.len) { return self.affine_leaf(Affine::constant(f.a, rows)).0; }
+                    }
+                }
+                for &s in ids { self.densify(s); }
                 // Integers stored at different widths are read, and written, as `i64`.
                 let Some(kind) = self.common_kind(ids) else {
                     let srcs: Vec<_> = ids.iter().map(|&s| self.ints(&V(s))).collect();
@@ -119,8 +126,8 @@ impl<'a> Heap<'a> {
                     ends.push(acc);
                 }
                 let elems = self.gather_spans(&eids, &et, &ea, &ez);
-                let col = self.push_col(Slot::Local(ColData::i64(ends)));
-                self.push(rows, NodeKind::List { bounds: Bounds::Ends { col }, elems })
+                let ends = self.push_col(Slot::Local(ColData::i64(ends)));
+                self.push(rows, NodeKind::List { ends, elems })
             }
             NodeKind::Sum { n, .. } => {
                 // Each row's lane and offset in its source, then rows grouped by lane (a counting
@@ -161,22 +168,19 @@ impl<'a> Heap<'a> {
                     let g = self.gather_nodes(&lids, &ptags[a..z], &poffs[a..z]);
                     out.push(g);
                 }
+                // Every row in one lane is a constant tag, at the row numbers.
                 let one_lane = (0..n).find(|&l| starts[l + 1] - starts[l] == rows);
-                let tags_out = match one_lane {
-                    Some(l) => {
-                        Tags::Const { tag: l }
-                    }
+                let (t, o) = match one_lane {
+                    Some(l) => (self.push_affine(Affine::constant(l as i64, rows)), self.push_affine(Affine::iota(rows))),
                     None => {
                         let mut t8 = Vec::new();
                         t8.extend(lane_of.iter().map(|&l| l as u8));
-                        let t = self.push_col(Slot::Local(ColData::u8(t8)));
-                        let o = self.push_col(Slot::Local(ColData::i64(new_offs)));
-                        Tags::Column { tags: t, offs: o }
+                        (self.push_col(Slot::Local(ColData::u8(t8))), self.push_col(Slot::Local(ColData::i64(new_offs))))
                     }
                 };
                 let start = self.kids.len();
                 self.kids.extend_from_slice(&out);
-                self.push(rows, NodeKind::Sum { tags: tags_out, start, n })
+                self.push(rows, NodeKind::Sum { tags: t, offs: o, start, n })
             }
         }
     }
@@ -196,6 +200,10 @@ impl<'a> Heap<'a> {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
+                if let [src] = ids {
+                    if let Some(f) = self.const_leaf(*src) { return self.affine_leaf(Affine::constant(f.a, rows)).0; }
+                }
+                for &s in ids { self.densify(s); }
                 let Some(kind) = self.common_kind(ids) else {
                     let srcs: Vec<_> = ids.iter().map(|&s| self.ints(&V(s))).collect();
                     let mut out: Vec<i64> = Vec::with_capacity(rows);
@@ -231,68 +239,56 @@ impl<'a> Heap<'a> {
                 self.push(rows, NodeKind::Prod { start, n })
             }
             NodeKind::List { .. } => {
-                let mut eids = Vec::new();
-                let mut stride: Option<usize> = None;
+                let eids: Vec<usize> = ids.iter().map(|&s| match self.hdrs[s].kind {
+                    NodeKind::List { elems, .. } => elems,
+                    _ => panic!("gather: shape mismatch"),
+                }).collect();
+                // Rows of one length `k` in every source (ignoring empty sources) stay so.
+                let mut stride: Option<i64> = None;
                 let mut uniform = true;
                 for &s in ids {
-                    let srows = self.hdrs[s].rows;
-                    let NodeKind::List { bounds, elems } = self.hdrs[s].kind else { panic!("gather: shape mismatch") };
-                    eids.push(elems);
-                    match bounds {
-                        Bounds::Stride { k } if srows > 0 => {
-                            if stride.is_some_and(|k0| k0 != k) { uniform = false; }
-                            stride = Some(k);
-                        }
-                        Bounds::Stride { .. } => {}
-                        Bounds::Ends { .. } => uniform = false,
+                    if self.hdrs[s].rows == 0 { continue; }
+                    match self.ends(s) {
+                        Ends::Affine(f) if f.a == f.b && stride.is_none_or(|k| k == f.a) => stride = Some(f.a),
+                        _ => uniform = false,
                     }
                 }
                 let (mut ea, mut ez) = (Vec::with_capacity(tags.len()), Vec::with_capacity(tags.len()));
-                let mut ends = Vec::with_capacity(rows);
+                let mut ends = Vec::with_capacity(if uniform { 0 } else { rows });
                 {
-                    // Each source's bounds, read once: a stride, or its row ends.
-                    let view = |s: usize| -> (usize, &[i64]) {
-                        match self.hdrs[s].kind {
-                            NodeKind::List { bounds: Bounds::Stride { k }, .. } => (k, &[][..]),
-                            NodeKind::List { bounds: Bounds::Ends { col }, .. } => (0, self.col(col).i64s()),
-                            _ => unreachable!(),
-                        }
-                    };
-                    let mut views: [(usize, &[i64]); 16] = [(0, &[]); 16];
+                    // Each source's row ends, read once.
+                    let mut views: [Ends; 16] = [Ends::Col(&[]); 16];
                     let mut many = Vec::new();
-                    let views: &[(usize, &[i64])] = if ids.len() <= 16 {
-                        for (i, &s) in ids.iter().enumerate() { views[i] = view(s); }
+                    let views: &[Ends] = if ids.len() <= 16 {
+                        for (i, &s) in ids.iter().enumerate() { views[i] = self.ends(s); }
                         &views[..ids.len()]
                     } else {
-                        many.extend(ids.iter().map(|&s| view(s)));
+                        many.extend(ids.iter().map(|&s| self.ends(s)));
                         &many
                     };
                     let mut acc = 0i64;
                     for i in 0..tags.len() {
                         let (a, z) = (sa[i], sz[i]);
-                        let (k, e) = views[tags[i]];
-                        // A source with no row ends is strided (a list with rows always has ends).
-                        let (ra, rz) = if e.is_empty() {
-                            ends.extend((1..=(z - a) as i64).map(|j| acc + j * k as i64));
-                            (a * k, z * k)
-                        } else {
-                            let (ra, rz) = (if a == 0 { 0 } else { e[a - 1] as usize }, if z == 0 { 0 } else { e[z - 1] as usize });
+                        let e = views[tags[i]];
+                        let (ra, rz) = if a == z { (0, 0) } else { (e.start(a), e.end(z - 1)) };
+                        if !uniform {
                             let shift = acc - ra as i64;
-                            ends.extend(e[a..z].iter().map(|&x| x + shift));
-                            (ra, rz)
-                        };
+                            match e {
+                                Ends::Col(c) => ends.extend(c[a..z].iter().map(|&x| x + shift)),
+                                Ends::Affine(_) => ends.extend((a..z).map(|r| e.end(r) as i64 + shift)),
+                            }
+                        }
                         acc += (rz - ra) as i64;
                         ea.push(ra);
                         ez.push(rz);
                     }
                 }
                 let elems = self.gather_spans(&eids, tags, &ea, &ez);
-                let bounds = match (uniform, stride) {
-                    (true, Some(k)) => Bounds::Stride { k },
-                    (true, None) => Bounds::Stride { k: 0 },
-                    _ => Bounds::Ends { col: self.push_col(Slot::Local(ColData::i64(ends))) },
+                let ends = match (uniform, stride) {
+                    (true, k) => self.push_affine(Affine::stride(k.unwrap_or(0) as usize, rows)),
+                    _ => self.push_col(Slot::Local(ColData::i64(ends))),
                 };
-                self.push(rows, NodeKind::List { bounds, elems })
+                self.push(rows, NodeKind::List { ends, elems })
             }
             NodeKind::Sum { .. } => {
                 // A sum routes rows one at a time: expand the spans into rows.
@@ -347,16 +343,11 @@ impl<'a> Heap<'a> {
                     self.kids[i] = c.0;
                 }
             }
-            NodeKind::List { bounds, elems } => {
-                let (bounds, total) = match bounds {
-                    Bounds::Stride { k } => (bounds, n * k),
-                    Bounds::Ends { col } => {
-                        let col = self.truncate_col(col, n);
-                        (Bounds::Ends { col }, if n == 0 { 0 } else { self.col(col).i64s()[n - 1] as usize })
-                    }
-                };
+            NodeKind::List { ends, elems } => {
+                let ends = self.truncate_col(ends, n);
+                let total = if n == 0 { 0 } else { self.col(ends).int(n - 1) as usize };
                 let e = self.prefix(V(elems), total);
-                self.hdrs[id].kind = NodeKind::List { bounds, elems: e.0 };
+                self.hdrs[id].kind = NodeKind::List { ends, elems: e.0 };
             }
             NodeKind::Sum { .. } => unreachable!("gathered above"),
         }
@@ -399,18 +390,30 @@ impl<'a> Heap<'a> {
         None
     }
 
+    /// The constant a leaf holds, if it is an affine constant.
+    fn const_leaf(&self, n: usize) -> Option<Affine> {
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { col, .. } if col != NONE => self.col(col).affine().filter(|f| f.b == 0),
+            _ => None,
+        }
+    }
+
     fn is_route(&self, n: usize) -> bool { matches!(self.hdrs[n].kind, NodeKind::Select { .. }) }
 
     /// Sources `ids` with each route replaced by its base, and `offs` read through the routes'
     /// positions. A miss, in `offs` or in a route, stays a miss.
     fn through_routes(&self, ids: &[usize], tags: &[usize], offs: &[usize]) -> (Vec<usize>, Vec<usize>) {
         let bases: Vec<usize> = ids.iter().map(|&id| match self.hdrs[id].kind { NodeKind::Select { base, .. } => base, _ => id }).collect();
-        let at: Vec<Option<&[i64]>> = ids.iter().map(|&id| match self.hdrs[id].kind {
+        let at: Vec<Option<ColRef>> = ids.iter().map(|&id| match self.hdrs[id].kind {
             NodeKind::Select { positions, .. } => Some(self.positions(positions)),
             _ => None,
         }).collect();
         // A stored miss is -1, which reads back as `MISS`.
-        let offs = tags.iter().zip(offs).map(|(&t, &o)| match at[t] { Some(p) => p.get(o).map_or(MISS, |&q| q as usize), None => o }).collect();
+        let offs = tags.iter().zip(offs).map(|(&t, &o)| match at[t] {
+            Some(ColRef::I64(p)) => p.get(o).map_or(MISS, |&q| q as usize),
+            Some(p) => if o < p.len() { p.int(o) as usize } else { MISS },
+            None => o,
+        }).collect();
         (bases, offs)
     }
 }
