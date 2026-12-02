@@ -4,7 +4,7 @@
 //! routes and gather depend on each other, and both live in the arena's module.
 
 use crate::by_kind;
-use crate::col::{ColData, ColRef};
+use crate::col::{ColData, ColRef, Kind};
 use crate::heap::{Bounds, Heap, NodeKind, Slot, Tags, NONE, V};
 use std::sync::Arc;
 
@@ -48,6 +48,14 @@ impl<'a> Heap<'a> {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
+                // Integers stored at different widths are read, and written, as `i64`.
+                let Some(kind) = self.common_kind(ids) else {
+                    let srcs: Vec<_> = ids.iter().map(|&s| self.ints(&V(s))).collect();
+                    let out: Vec<i64> = tags.iter().zip(offs).map(|(&t, &o)| srcs[t].get(o).copied().unwrap_or_default()).collect();
+                    drop(srcs);
+                    let col = self.push_col(Slot::Local(ColData::i64(out)));
+                    return self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 });
+                };
                 // A position past a source's rows is a miss, and reads as the default (zero).
                 let d = by_kind!(kind, T => {
                     let mut out: Vec<T> = Vec::with_capacity(rows);
@@ -178,6 +186,14 @@ impl<'a> Heap<'a> {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
+                let Some(kind) = self.common_kind(ids) else {
+                    let srcs: Vec<_> = ids.iter().map(|&s| self.ints(&V(s))).collect();
+                    let mut out: Vec<i64> = Vec::with_capacity(rows);
+                    for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
+                    drop(srcs);
+                    let col = self.push_col(Slot::Local(ColData::i64(out)));
+                    return self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 });
+                };
                 let d = by_kind!(kind, T => {
                     let mut out: Vec<T> = Vec::with_capacity(rows);
                     self.with_leaves(ids, |c| c.get::<T>(), |srcs| {
@@ -362,5 +378,19 @@ impl<'a> Heap<'a> {
             Slot::Dead => unreachable!("a live column"),
         }
         col
+    }
+
+    /// The storage that leaves `ids` share, ignoring empty leaves; `None` when integer leaves are
+    /// stored at different widths.
+    fn common_kind(&self, ids: &[usize]) -> Option<Kind> {
+        let kind_of = |s: usize| match self.hdrs[s].kind {
+            NodeKind::Leaf { col, kind } => (col != NONE).then_some(kind),
+            _ => panic!("gather: shape mismatch"),
+        };
+        let mut kinds = ids.iter().filter_map(|&s| kind_of(s));
+        let Some(first) = kinds.next() else { return match self.hdrs[ids[0]].kind { NodeKind::Leaf { kind, .. } => Some(kind), _ => None } };
+        if kinds.all(|k| k == first) { return Some(first); }
+        assert!(ids.iter().filter_map(|&s| kind_of(s)).all(|k| k != Kind::F64), "gather: floats and integers in one column");
+        None
     }
 }

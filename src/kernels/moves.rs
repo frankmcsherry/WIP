@@ -11,6 +11,8 @@ pub enum MoveOp {
     CapList,
     /// Positions read in each row's list.
     Gather,
+    /// `range` then `gather`, without writing the positions.
+    GatherRange,
     Branch(usize),
     Unwrap,
 }
@@ -23,6 +25,7 @@ impl<'a> Heap<'a> {
             MoveOp::Append => self.append(x),
             MoveOp::CapList => self.cap_list(x),
             MoveOp::Gather => self.gather_in(x),
+            MoveOp::GatherRange => self.gather_range(x),
             MoveOp::Branch(n) => self.branch(x, *n),
             MoveOp::Unwrap => self.unwrap(x),
         }
@@ -104,6 +107,47 @@ impl<'a> Heap<'a> {
         self.release(p);
         self.release(list);
         V(out)
+    }
+
+    /// `((lo, hi), List<X>)` → `List<X>`: each row's elements at positions `lo .. hi` of its row
+    /// (empty when `hi <= lo`); a position outside the row is a miss. Without misses the rows are
+    /// copied as spans; with them, position by position.
+    pub fn gather_range(&mut self, x: V) -> V {
+        let (range, list) = self.unpair(x);
+        let (lo, hi) = self.unpair(range);
+        let e = self.elems_of(list.0);
+        let (spans, out) = {
+            let (l, h, ends) = (self.ints(&lo), self.ints(&hi), self.ends(list.0));
+            let mut spans: Vec<(i64, i64, usize)> = Vec::with_capacity(l.len());
+            let (mut out, mut total) = (Vec::with_capacity(l.len()), 0);
+            for (r, (&a, &z)) in l.iter().zip(h.iter()).enumerate() {
+                let z = z.max(a);
+                spans.push((a, z, r));
+                total += (z - a) as usize;
+                out.push(total);
+            }
+            let inside = spans.iter().all(|&(a, z, r)| a >= 0 && z as usize <= ends.end(r) - ends.start(r));
+            let spans = spans.into_iter().map(|(a, z, r)| (ends.start(r) as i64 + a, ends.start(r) as i64 + z, r, ends.start(r), ends.end(r)));
+            (if inside { Ok(spans.map(|(a, z, ..)| (a as usize, z as usize)).collect::<Vec<_>>()) } else { Err(spans.collect::<Vec<_>>()) }, out)
+        };
+        self.release(lo);
+        self.release(hi);
+        let g = match spans {
+            Ok(spans) => {
+                let (sa, sz): (Vec<usize>, Vec<usize>) = spans.into_iter().unzip();
+                V(self.gather_spans(&[e], &vec![0; sa.len()], &sa, &sz))
+            }
+            Err(spans) => {
+                let mut at = Vec::with_capacity(*out.last().unwrap_or(&0));
+                for (a, z, _, s, t) in spans { at.extend((a..z).map(|p| if p >= s as i64 && p < t as i64 { p as usize } else { MISS })); }
+                let eh = self.handle(e);
+                let g = self.gather(&[&eh], &vec![0; at.len()], &at);
+                self.release(eh);
+                g
+            }
+        };
+        self.release(list);
+        self.list_with(out, g)
     }
 
     /// Positions node `p`, whose row `i` belongs to row `owner[i]` of the haystack, list node

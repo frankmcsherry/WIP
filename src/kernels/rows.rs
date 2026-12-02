@@ -1,9 +1,8 @@
 //! Family 4: kernels per list row. Folds, scans and splits walk the row ends and work on each
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
-use crate::col::ColData;
-use crate::heap::{Heap, V};
-use crate::col::key;
+use crate::col::{key, ColData};
+use crate::heap::{Heap, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -12,6 +11,8 @@ pub enum RowsOp {
     Scan(Red),
     /// Split each row of bytes at a delimiter.
     Split(u8),
+    /// Each row of bytes as a decimal: `{Int | ()}`.
+    ParseInt,
     Range,
     Iota,
 }
@@ -27,6 +28,7 @@ impl<'a> Heap<'a> {
             RowsOp::Reduce(r) => self.reduce(x, *r),
             RowsOp::Scan(r) => self.scan(x, *r),
             RowsOp::Split(d) => self.split(x, *d),
+            RowsOp::ParseInt => self.parse_int(x),
             RowsOp::Range => self.range(x),
             RowsOp::Iota => self.iota(x),
         }
@@ -162,6 +164,37 @@ impl<'a> Heap<'a> {
         self.release(e);
         let inner = self.list_with(inner, g);
         self.list_with(outer, inner)
+    }
+
+    /// Each row of bytes read as a non-negative decimal: lane 0 holds the value, lane 1 (unit) the
+    /// rows that are empty, hold a non-digit, or overflow. While every row parses the tags are
+    /// one constant.
+    pub fn parse_int(&mut self, x: V) -> V {
+        let e = self.elems_leaf(&x);
+        let (mut tags, mut oks, mut offs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut errs = 0;
+        {
+            let (xs, ends) = (self.ints(&e), self.ends(x.0));
+            let mut a = 0;
+            for z in ends.iter() {
+                let mut acc = Some(0i64);
+                for &d in &xs[a..z] {
+                    acc = acc.filter(|_| (b'0' as i64..=b'9' as i64).contains(&d)).and_then(|v| v.checked_mul(10)?.checked_add(d - b'0' as i64));
+                }
+                match acc.filter(|_| z > a) {
+                    Some(v) => { tags.push(0u8); offs.push(oks.len() as i64); oks.push(v); }
+                    None => { tags.push(1); offs.push(errs); errs += 1; }
+                }
+                a = z;
+            }
+        }
+        let rows = tags.len();
+        self.release(e);
+        self.release(x);
+        let ok = self.leaf(ColData::i64(oks));
+        let err = self.unit(errs as usize);
+        let t = if errs == 0 && rows > 0 { TagsIn::Const { tag: 0, rows } } else { TagsIn::Column { tags, offs } };
+        self.sum(t, [ok, err])
     }
 
     /// Per row the integers `lo .. hi`, empty when `lo >= hi`.
