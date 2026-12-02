@@ -5,6 +5,8 @@
 //! that receives the only handle to a column may write it in place.
 
 use crate::col::ColData;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use crate::heap::{Const, Heap, V};
 use crate::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
@@ -38,6 +40,21 @@ pub enum Op {
     FoldScan(Program),
     /// On a sum: a body for each listed lane; the other lanes are kept.
     MapSum(Vec<(usize, Program)>),
+}
+
+impl Op {
+    /// A short name, for profiles: the variant and its arguments, but not a body's program.
+    pub fn name(&self) -> String {
+        match self {
+            Op::Map(_) => "Map".into(),
+            Op::Fold(_) => "Fold".into(),
+            Op::FoldScan(_) => "FoldScan".into(),
+            Op::MapSum(_) => "MapSum".into(),
+            Op::Lit(_) => "Lit".into(),
+            Op::Shape(ShapeOp::Inject(t, _)) => format!("Shape(Inject({t}))"),
+            op => format!("{op:?}"),
+        }
+    }
 }
 
 impl From<ShapeOp> for Op { fn from(o: ShapeOp) -> Op { Op::Shape(o) } }
@@ -89,6 +106,16 @@ pub struct Eval {
     vals: Vec<Option<V>>,
     uses: Vec<usize>,
     fields: Vec<V>,
+    /// Time per op, when asked for ([`Eval::profiled`]).
+    prof: Option<Profile>,
+}
+
+/// Each op's runs and own time (its time less the ops its body ran), as corgi's profile counts.
+#[derive(Default)]
+struct Profile {
+    /// The time of the ops run inside each op still running.
+    stack: Vec<Duration>,
+    ops: HashMap<String, (u64, Duration)>,
 }
 
 /// Run `p` on `arg` in `h`, consuming `arg`, with fresh scratch.
@@ -97,6 +124,16 @@ pub fn eval(h: &mut Heap<'_>, p: &Program, arg: V) -> V {
 }
 
 impl Eval {
+    /// An evaluator that times each op.
+    pub fn profiled() -> Self { Eval { prof: Some(Profile::default()), ..Self::default() } }
+
+    /// (op, runs, own time), most time first, since this evaluator was made.
+    pub fn report(&self) -> Vec<(String, u64, Duration)> {
+        let mut v: Vec<_> = self.prof.iter().flat_map(|p| p.ops.iter().map(|(k, &(n, t))| (k.clone(), n, t))).collect();
+        v.sort_by_key(|r| std::cmp::Reverse(r.2));
+        v
+    }
+
     /// Run `p` on `arg` in `h`, consuming `arg`. Once the scratch has grown, a run allocates only
     /// the columns its ops write.
     pub fn run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> V {
@@ -115,7 +152,7 @@ impl Eval {
                 }
                 Step::Op(op, x) => {
                     let x = self.take(h, base, *x);
-                    self.apply(h, op, x)
+                    if self.prof.is_some() { self.timed(h, op, x) } else { self.apply(h, op, x) }
                 }
             };
             self.vals.push(Some(v));
@@ -134,6 +171,20 @@ impl Eval {
         *u -= 1;
         let slot = &mut self.vals[base.0 + i];
         if *u == 0 { slot.take().expect("read after last use") } else { h.share(slot.as_ref().expect("read after last use")) }
+    }
+
+    fn timed(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> V {
+        self.prof.as_mut().unwrap().stack.push(Duration::ZERO);
+        let t = Instant::now();
+        let out = self.apply(h, op, x);
+        let dt = t.elapsed();
+        let p = self.prof.as_mut().unwrap();
+        let inner = p.stack.pop().unwrap_or_default();
+        if let Some(top) = p.stack.last_mut() { *top += dt; }
+        let e = p.ops.entry(op.name()).or_default();
+        e.0 += 1;
+        e.1 += dt.saturating_sub(inner);
+        out
     }
 
     fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> V {

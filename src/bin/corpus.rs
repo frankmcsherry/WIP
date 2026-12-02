@@ -4,7 +4,8 @@
 //! a flat program, checks the flat result against corgi's, and times both.
 //!
 //! `corpus` runs every case at 65,536 rows; `corpus NAME ..` the cases whose name contains a NAME;
-//! `--rows N` sets the rows; `--check` skips the timing.
+//! `--rows N` sets the rows; `--check` skips the timing; `--profile` prints each engine's time per
+//! op for one run (corgi's needs `--features cprofile`).
 
 #[path = "bridge/mod.rs"]
 mod bridge;
@@ -39,6 +40,33 @@ mod common {
         best
     }
 
+    /// Each engine's ops by own time, side by side, for one run of the program.
+    fn profile(name: &str, rows: usize, p: &Program, prog: &corgi_flat::eval::Program, input: &Value) {
+        #[cfg(feature = "cprofile")]
+        let corgi: Vec<(String, u64, std::time::Duration)> = {
+            corgi::explain::profile::reset();
+            std::hint::black_box(p.run(input.clone()));
+            corgi::explain::profile::report()
+        };
+        #[cfg(not(feature = "cprofile"))]
+        let corgi: Vec<(String, u64, std::time::Duration)> = { let _ = p; Vec::new() };
+        let mut ev = Eval::profiled();
+        let mut h = Heap::new();
+        let v = to_flat(&mut h, input);
+        let out = ev.run(&mut h, prog, v);
+        h.flat(&out);
+        let flat = ev.report();
+        let per = |t: std::time::Duration| t.as_nanos() as f64 / rows as f64;
+        let total = |r: &[(String, u64, std::time::Duration)]| r.iter().map(|x| per(x.2)).sum::<f64>();
+        println!("\n**{name}**: corgi {:.0} ns/row, flat {:.0} ns/row (own time per op)\n", total(&corgi), total(&flat));
+        println!("| corgi op | ns/row | flat op | ns/row |\n|---|---:|---|---:|");
+        for i in 0..12.min(corgi.len().max(flat.len())) {
+            let c = corgi.get(i).map_or(String::from("| | "), |r| format!("| {} | {:.1} ", r.0, per(r.2)));
+            let f = flat.get(i).map_or(String::from("| | "), |r| format!("| {} | {:.1} ", r.0, per(r.2)));
+            println!("{c}{f}|");
+        }
+    }
+
     pub fn run_case<R>(cfg: &Cfg, name: &str, _what: &str, src: &str, input: Value, expected: Value, _rust: impl FnMut() -> R) {
         if !cfg.names.is_empty() && !cfg.names.iter().any(|n| name.contains(n.as_str())) { return; }
         let rows = input.len();
@@ -63,6 +91,7 @@ mod common {
             Ok(_) => {}
         }
         if cfg.check { println!("| {name} | ok | | | |"); return; }
+        if cfg.profile { profile(name, rows, &p, &prog, &input); return; }
         let tc = best(|| input.clone(), |i| { std::hint::black_box(p.run(i)); });
         let tf = best(
             || { let mut h = Heap::new(); let v = to_flat(&mut h, &input); (h, v) },
@@ -122,7 +151,8 @@ fn main() {
     let arg = |f: &str| args.iter().position(|a| a == f).map(|i| args[i + 1].parse::<usize>().expect("a number"));
     let names: Vec<String> = args.iter().filter(|a| !a.starts_with("--") && a.parse::<usize>().is_err()).cloned().collect();
     let check = args.iter().any(|a| a == "--check");
-    let cfg = Cfg { rows: arg("--rows").unwrap_or(1 << 16), check, explain: false, profile: false, optimize: true, scale: 1, names };
+    let profile = args.iter().any(|a| a == "--profile");
+    let cfg = Cfg { rows: arg("--rows").unwrap_or(1 << 16), check, explain: false, profile, optimize: true, scale: 1, names };
     if std::env::var("CONFORM_DEBUG").is_err() { std::panic::set_hook(Box::new(|_| {})); }
     println!("| program | result | corgi ns/row | flat ns/row | flat / corgi |");
     println!("|---|---|---:|---:|---:|");

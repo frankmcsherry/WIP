@@ -12,6 +12,8 @@ corgi = { path = "vendor/corgi-6131694/corgi" }
 
 [features]
 mi = ["dep:mimalloc"]
+# corgi's own time per op, for `corpus --profile`.
+cprofile = ["corgi/profile"]
 
 [profile.release]
 debug = true
