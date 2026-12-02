@@ -50,7 +50,7 @@ fn gather_of_one_lane_keeps_constant_tags_and_strides() {
     let e = ints(&mut h, &[1, 2, 3, 4, 5, 6]);
     let l = h.list(BoundsIn::Stride { k: 2, rows: 3 }, e);
     let g = h.gather(&[&l], &[0, 0], &[2, 0]);
-    assert!(matches!(h.node(&g), crate::heap::Node::List { bounds: crate::heap::Bounds::Stride { k: 2 }, .. }));
+    assert!(matches!(h.header(&g).kind, crate::heap::NodeKind::List { bounds: crate::heap::Bounds::Stride { k: 2 }, .. }));
     assert_eq!(h.show_row(&g, 0), "[5, 6]");
     assert_eq!(h.show_row(&g, 1), "[1, 2]");
 }
@@ -124,7 +124,7 @@ fn extract_copies_a_shared_header_once() {
     let a2 = h.share(&a);
     let p = h.prod([a, a2]);
     let term = h.extract(p);
-    assert_eq!(term.nodes.len(), 2, "one leaf and one product");
+    assert_eq!(term.hdrs.len(), 2, "one leaf and one product");
     assert_eq!(term.cols.len(), 1);
     let v = h.import(&term);
     assert_eq!(h.show_row(&v, 1), "(2, 2)");
