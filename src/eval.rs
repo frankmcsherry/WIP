@@ -24,6 +24,9 @@ pub enum Op {
     FoldAdd,
     /// The body, run once over a list's whole element column.
     Map(Program),
+    /// On a pair `(seed, list)`: each row's left fold of its list from its seed. The body maps
+    /// `(state, element)` to the next state, and runs once per round over every row still running.
+    Fold(Program),
 }
 
 /// One step of a program.
@@ -80,7 +83,8 @@ impl Eval {
     /// Run `p` on `arg` in `h`, consuming `arg`. Once the scratch has grown, a run allocates only
     /// the columns its ops write.
     pub fn run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> V {
-        let base = self.vals.len();
+        // This run's frame on each stack: a map's or fold's body runs nested, above its caller's.
+        let base = (self.vals.len(), self.uses.len());
         self.uses.extend_from_slice(&p.uses);
         let rows = h.rows(&arg);
         let mut arg = Some(arg);
@@ -100,18 +104,18 @@ impl Eval {
             self.vals.push(Some(v));
         }
         // Steps nothing read are released now; an unused Input never became a step's value.
-        let out = self.vals[base + p.output].take().expect("the output");
-        for v in self.vals.drain(base..).flatten() { h.release(v); }
-        self.uses.truncate(base);
+        let out = self.vals[base.0 + p.output].take().expect("the output");
+        for v in self.vals.drain(base.0..).flatten() { h.release(v); }
+        self.uses.truncate(base.1);
         if let Some(a) = arg { h.release(a); }
         out
     }
 
     /// Step `i`'s value: moved out on its last read, shared before that.
-    fn take(&mut self, h: &mut Heap<'_>, base: usize, i: usize) -> V {
-        let u = &mut self.uses[base + i];
+    fn take(&mut self, h: &mut Heap<'_>, base: (usize, usize), i: usize) -> V {
+        let u = &mut self.uses[base.1 + i];
         *u -= 1;
-        let slot = &mut self.vals[base + i];
+        let slot = &mut self.vals[base.0 + i];
         if *u == 0 { slot.take().expect("read after last use") } else { h.share(slot.as_ref().expect("read after last use")) }
     }
 
@@ -131,6 +135,10 @@ impl Eval {
             Op::Len => h.len(x),
             Op::FoldAdd => h.fold_add(x),
             Op::Map(body) => h.map_elems(x, |h, e| self.run(h, body, e)),
+            Op::Fold(body) => {
+                let (seed, list) = h.unpair(x);
+                h.fold_rows(seed, list, |h, pair| self.run(h, body, pair))
+            }
         }
     }
 }

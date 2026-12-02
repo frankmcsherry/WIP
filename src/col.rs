@@ -22,6 +22,13 @@ pub enum Lane<'a> {
 }
 
 impl Lane<'_> {
+    /// Keep the first `n` elements.
+    pub fn truncate(&mut self, n: usize) {
+        match self {
+            Lane::I64(s) => { let all = std::mem::take(s); *s = &mut all[..n]; }
+            Lane::U8(s) => { let all = std::mem::take(s); *s = &mut all[..n]; }
+        }
+    }
     pub fn kind(&self) -> Kind { match self { Lane::I64(_) => Kind::I64, Lane::U8(_) => Kind::U8 } }
     pub fn len(&self) -> usize { match self { Lane::I64(s) => s.len(), Lane::U8(s) => s.len() } }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
@@ -94,6 +101,11 @@ impl ColData {
     }
 
     pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// Keep the first `n` elements.
+    pub fn truncate(&mut self, n: usize) {
+        match &mut self.store { Store::I64(v) => v.truncate(n), Store::U8(v) => v.truncate(n) }
+    }
 
     pub fn i64s(&self) -> &[i64] {
         match &self.store {

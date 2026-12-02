@@ -47,6 +47,10 @@ enum Data {
     List((Vec<i64>, Vec<i64>)),
     Pair(Vec<i64>, Vec<i64>),
     Texts([(Vec<i64>, Vec<i64>); 3]),
+    /// A seed per row and a list per row.
+    SeedList(Vec<i64>, (Vec<i64>, Vec<i64>)),
+    /// A pair of seeds per row and a list per row.
+    PairSeedList(Vec<i64>, Vec<i64>, (Vec<i64>, Vec<i64>)),
 }
 
 fn corgi_list((ends, xs): &(Vec<i64>, Vec<i64>)) -> corgi::Value {
@@ -57,6 +61,11 @@ fn corgi_input(d: &Data) -> corgi::Value {
         Data::List(l) => corgi_list(l),
         Data::Pair(a, b) => corgi::Value::Prod(vec![corgi::Value::i64(a.clone()), corgi::Value::i64(b.clone())]),
         Data::Texts(ts) => corgi::Value::Prod(ts.iter().map(corgi_list).collect()),
+        Data::SeedList(s, l) => corgi::Value::Prod(vec![corgi::Value::i64(s.clone()), corgi_list(l)]),
+        Data::PairSeedList(a, b, l) => corgi::Value::Prod(vec![
+            corgi::Value::Prod(vec![corgi::Value::i64(a.clone()), corgi::Value::i64(b.clone())]),
+            corgi_list(l),
+        ]),
     }
 }
 fn flat_list(h: &mut Heap, (ends, xs): &(Vec<i64>, Vec<i64>)) -> V {
@@ -68,6 +77,14 @@ fn flat_input(h: &mut Heap, d: &Data) -> V {
         Data::List(l) => flat_list(h, l),
         Data::Pair(a, b) => { let a = h.leaf(ColData::i64(a.clone())); let b = h.leaf(ColData::i64(b.clone())); h.prod([a, b]) }
         Data::Texts(ts) => { let fs: Vec<V> = ts.iter().map(|t| flat_list(h, t)).collect(); h.prod(fs) }
+        Data::SeedList(s, l) => { let s = h.leaf(ColData::i64(s.clone())); let l = flat_list(h, l); h.prod([s, l]) }
+        Data::PairSeedList(a, b, l) => {
+            let a = h.leaf(ColData::i64(a.clone()));
+            let b = h.leaf(ColData::i64(b.clone()));
+            let s = h.prod([a, b]);
+            let l = flat_list(h, l);
+            h.prod([s, l])
+        }
     }
 }
 
@@ -127,15 +144,62 @@ fn programs() -> Vec<(&'static str, &'static str, Program, usize)> {
         let o = b.op(Op::Add, p);
         out.push(("lengths of two of three texts, added", "(input.0 len, input.2 len) add", b.finish(o), 2));
     }
+    // let (s, xs) = input in (s, xs) fold ((acc, x) -> (acc, x) add)
+    let sum_body = {
+        let mut body = Builder::default();
+        let p = body.input();
+        let o = body.op(Op::Add, p);
+        body.finish(o)
+    };
+    // let (s, xs) = input in (s, xs) fold ((acc, x) -> ((acc.0, x) add, (acc.1, 1) add))
+    let sum_count_body = {
+        let mut body = Builder::default();
+        let p = body.input();
+        let acc = body.op(Op::Field(0), p);
+        let x = body.op(Op::Field(1), p);
+        let a0 = body.op(Op::Field(0), acc);
+        let a1 = body.op(Op::Field(1), acc);
+        let t = body.tuple(&[a0, x]);
+        let s = body.op(Op::Add, t);
+        let c = body.op(Op::AddK(1), a1);
+        let o = body.tuple(&[s, c]);
+        body.finish(o)
+    };
+    let fold = |body: &Program| { let mut b = Builder::default(); let i = b.input(); let o = b.op(Op::Fold(body.clone()), i); b.finish(o) };
+    let sum_src = "let (s, xs) = input in (s, xs) fold ((acc, x) -> (acc, x) add)";
+    let sum_count_src = "let (s, xs) = input in (s, xs) fold ((acc, x) -> ((acc.0, x) add, (acc.1, 1) add))";
+    out.push(("fold a sum, even rows", sum_src, fold(&sum_body), 3));
+    out.push(("fold a sum and a count, even rows", sum_count_src, fold(&sum_count_body), 4));
+    out.push(("fold a sum, one long row", sum_src, fold(&sum_body), 5));
+    out.push(("fold a sum and a count, one long row", sum_count_src, fold(&sum_count_body), 6));
     out
 }
 
-fn data(rows: usize) -> [Data; 3] {
+/// One row of `long` elements among `rows - 1` rows of 0 to 3 elements, in the middle.
+fn skewed_list(rng: &mut Rng, rows: usize, long: usize) -> (Vec<i64>, Vec<i64>) {
+    let (mut ends, mut xs) = (Vec::with_capacity(rows), Vec::new());
+    for r in 0..rows {
+        let len = if r == rows / 2 { long } else { (rng.next() % 4) as usize };
+        for _ in 0..len { xs.push((rng.next() % 1000) as i64); }
+        ends.push(xs.len() as i64);
+    }
+    (ends, xs)
+}
+
+fn data(rows: usize) -> Vec<Data> {
     let mut rng = Rng(0x9e3779b97f4a7c15);
-    [
+    let mut seeds = |n: usize| -> Vec<i64> { (0..n).map(|_| (rng.next() % 1000) as i64).collect() };
+    let (s0, s1, s2, s3, s4, s5) = (seeds(rows), seeds(rows), seeds(rows), seeds(rows), seeds(100_000), seeds(100_000));
+    let mut rng = Rng(0x2545f4914f6cdd1d);
+    vec![
         Data::List(list_data(&mut rng, rows)),
-        Data::Pair((0..rows).map(|_| (rng.next() % 1000) as i64).collect(), (0..rows).map(|_| (rng.next() % 1000) as i64).collect()),
+        Data::Pair(s0, s1),
         Data::Texts([list_data(&mut rng, rows), list_data(&mut rng, rows), list_data(&mut rng, rows)]),
+        Data::SeedList(s2, list_data(&mut rng, rows)),
+        Data::PairSeedList(s3, vec![0; rows], list_data(&mut rng, rows)),
+        // 100,000 rows, one of them 100,000 long: 100,000 rounds, nearly all over one row.
+        Data::SeedList(s4, skewed_list(&mut rng, 100_000, 100_000)),
+        Data::PairSeedList(s5, vec![0; 100_000], skewed_list(&mut rng, 100_000, 100_000)),
     ]
 }
 
@@ -147,6 +211,7 @@ fn small(rows: usize) {
     let mut h = Heap::new();
     let mut ev = Eval::default();
     for (name, src, prog, d) in programs() {
+        if d > 2 { continue; } // the folds are measured at full size only
         let compiled = corgi::Program::compile_ml(src).unwrap();
         let (mut tc, mut tf, mut ac, mut af) = (0.0f64, 0.0f64, 0u64, 0u64);
         for _ in 0..reps {
@@ -185,8 +250,8 @@ fn main() {
     let only: Option<usize> = (args.get(1).map(String::as_str) == Some("only")).then(|| args[2].parse().unwrap());
     let side = args.get(3).cloned().unwrap_or_default();
     let reps = if only.is_some() { 40 } else { 5 };
-    println!("| program | corgi ns/row | flat ns/row | corgi allocs | flat allocs |");
-    println!("|---|---:|---:|---:|---:|");
+    println!("| program | corgi ns/row | flat ns/row | corgi ms | flat ms | corgi allocs | flat allocs |");
+    println!("|---|---:|---:|---:|---:|---:|---:|");
     let mut h = Heap::new();
     let mut ev = Eval::default();
     for (k, (name, src, prog, d)) in programs().into_iter().enumerate() {
@@ -220,6 +285,7 @@ fn main() {
           }
         }
         if side.is_empty() { assert_eq!(answers.0, answers.1, "{name}: corgi and flat disagree"); }
-        println!("| {name}: `{src}` | {:.2} | {:.2} | {allocs_c} | {allocs_f} |", best_c * 1e9 / ROWS as f64, best_f * 1e9 / ROWS as f64);
+        let rows = if d >= 5 { 100_000 } else { ROWS } as f64;
+        println!("| {name}: `{src}` | {:.2} | {:.2} | {:.1} | {:.1} | {allocs_c} | {allocs_f} |", best_c * 1e9 / rows, best_f * 1e9 / rows, best_c * 1e3, best_f * 1e3);
     }
 }

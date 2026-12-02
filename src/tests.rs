@@ -287,4 +287,91 @@ mod eval_tests {
         let out = eval(&mut h, &prog, v);
         assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![3, 0, 12]), Plain::Ints(vec![2, 0, 3])]));
     }
+
+    /// `let (s, xs) = input in (s, xs) fold ((acc, x) -> (acc, x) add)`
+    fn fold_sum() -> Program {
+        let mut body = Builder::default();
+        let p = body.input();
+        let o = body.op(Op::Add, p);
+        let body = body.finish(o);
+        let mut b = Builder::default();
+        let i = b.input();
+        let o = b.op(Op::Fold(body), i);
+        b.finish(o)
+    }
+
+    /// `(s, xs) fold ((acc, x) -> ((acc.0, x) add, (acc.1, 1) add))`: a sum and a count.
+    fn fold_sum_count() -> Program {
+        let mut body = Builder::default();
+        let p = body.input();
+        let acc = body.op(Op::Field(0), p);
+        let x = body.op(Op::Field(1), p);
+        let a0 = body.op(Op::Field(0), acc);
+        let a1 = body.op(Op::Field(1), acc);
+        let t = body.tuple(&[a0, x]);
+        let s = body.op(Op::Add, t);
+        let c = body.op(Op::AddK(1), a1);
+        let o = body.tuple(&[s, c]);
+        let body = body.finish(o);
+        let mut b = Builder::default();
+        let i = b.input();
+        let o = b.op(Op::Fold(body), i);
+        b.finish(o)
+    }
+
+    #[test]
+    fn fold_rows_of_different_lengths() {
+        let mut h = Heap::new();
+        let seed = h.leaf(ColData::i64(vec![10, 20, 30, 40]));
+        let xs = list(&mut h, &[&[1, 2], &[], &[3, 4, 5], &[7]]);
+        let v = h.prod([seed, xs]);
+        let out = eval(&mut h, &fold_sum(), v);
+        assert_eq!(h.plain(&out), Plain::Ints(vec![13, 20, 42, 47]));
+    }
+
+    #[test]
+    fn fold_with_a_pair_state() {
+        let mut h = Heap::new();
+        let s0 = h.leaf(ColData::i64(vec![0, 0, 0]));
+        let s1 = h.leaf(ColData::i64(vec![100, 200, 300]));
+        let seed = h.prod([s0, s1]);
+        let xs = list(&mut h, &[&[5], &[1, 2, 3, 4], &[]]);
+        let v = h.prod([seed, xs]);
+        let out = eval(&mut h, &fold_sum_count(), v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![5, 10, 0]), Plain::Ints(vec![101, 204, 300])]));
+    }
+
+    #[test]
+    fn fold_rows_all_one_length() {
+        let mut h = Heap::new();
+        let seed = h.leaf(ColData::i64(vec![1, 2]));
+        let xs = list(&mut h, &[&[1, 1], &[2, 2]]);
+        let v = h.prod([seed, xs]);
+        let out = eval(&mut h, &fold_sum(), v);
+        assert_eq!(h.plain(&out), Plain::Ints(vec![3, 6]));
+    }
+
+    #[test]
+    fn a_map_body_inside_a_longer_program() {
+        // (input map (x -> (x, x) mul), input len): the body reads its input twice, and runs
+        // while the outer program still has steps left to count.
+        let mut body = Builder::default();
+        let x = body.input();
+        let p = body.tuple(&[x, x]);
+        let m = body.op(Op::Mul, p);
+        let body = body.finish(m);
+        let mut b = Builder::default();
+        let i = b.input();
+        let sq = b.op(Op::Map(body), i);
+        let l = b.op(Op::Len, i);
+        let o = b.tuple(&[sq, l]);
+        let prog = b.finish(o);
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[3]]);
+        let out = eval(&mut h, &prog, v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![
+            Plain::List(vec![2, 3], Box::new(Plain::Ints(vec![1, 4, 9]))),
+            Plain::Ints(vec![2, 1]),
+        ]));
+    }
 }

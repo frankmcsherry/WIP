@@ -92,6 +92,10 @@ impl<'s> ColRef<'s> {
     pub fn is_empty(self) -> bool { self.len() == 0 }
 }
 
+fn col_prefix(d: &ColData, n: usize) -> ColData {
+    match d.kind() { Kind::I64 => ColData::i64(d.i64s()[..n].to_vec()), Kind::U8 => ColData::u8(d.u8s()[..n].to_vec()) }
+}
+
 fn col_ref(d: &ColData) -> ColRef<'_> {
     match d.kind() { Kind::I64 => ColRef::I64(d.i64s()), Kind::U8 => ColRef::U8(d.u8s()) }
 }
@@ -479,16 +483,154 @@ impl<'a> Heap<'a> {
         w
     }
 
+    /// The first `n` rows of `v`, consuming it. In place where `v` is held alone, down to its
+    /// leaves (a vector shortened, a header's row count lowered); a shared part, or a sum, is
+    /// gathered instead.
+    pub fn prefix(&mut self, v: V, n: usize) -> V {
+        let id = v.0;
+        if self.hdrs[id].rows == n { return v; }
+        if self.hdrs[id].refs != 1 || matches!(self.hdrs[id].kind, NodeKind::Sum { .. }) {
+            let zeros = vec![0; n];
+            let rows: Vec<usize> = (0..n).collect();
+            let out = self.gather(&[&v], &zeros, &rows);
+            self.release(v);
+            return out;
+        }
+        match self.hdrs[id].kind {
+            NodeKind::Leaf { col, .. } => if col != NONE { self.truncate_col(col, n) },
+            NodeKind::Prod { start, n: k } => {
+                for i in start..start + k {
+                    // The product's slot hands its count to the child's handle and takes the result's.
+                    let c = self.prefix(V(self.kids[i]), n);
+                    self.kids[i] = c.0;
+                }
+            }
+            NodeKind::List { bounds, elems } => {
+                let total = match bounds {
+                    Bounds::Stride { k } => n * k,
+                    Bounds::Ends { col } => {
+                        self.truncate_col(col, n);
+                        if n == 0 { 0 } else { self.col(col).i64s()[n - 1] as usize }
+                    }
+                };
+                let e = self.prefix(V(elems), total);
+                self.hdrs[id].kind = NodeKind::List { bounds, elems: e.0 };
+            }
+            NodeKind::Sum { .. } => unreachable!("gathered above"),
+        }
+        self.hdrs[id].rows = n;
+        v
+    }
+
+    /// Keep a column's first `n` elements: in place, unless it is an `Arc` held elsewhere too, in
+    /// which case the slot takes a copy of the prefix.
+    fn truncate_col(&mut self, col: usize, n: usize) {
+        match &mut self.cols[col] {
+            Slot::Local(d) => d.truncate(n),
+            Slot::Shared(a) => match Arc::get_mut(a) {
+                Some(d) => d.truncate(n),
+                None => { let d = col_prefix(a, n); self.cols[col] = Slot::Local(d); }
+            },
+            Slot::Borrowed(l) => l.truncate(n),
+            Slot::Dead => unreachable!("a live column"),
+        }
+    }
+
+    /// A left fold of each list row, vectorized across rows as corgi's `Fold` is: round `t` runs
+    /// `body` once on `(state, element t)` for every row that has an element `t`. Rows run longest
+    /// first, so the running rows are always a prefix; the rows that finish after a round are cut
+    /// from its end. `seed` gives each row's starting state; a row with no elements keeps it.
+    pub fn fold_rows(&mut self, seed: V, list: V, mut body: impl FnMut(&mut Self, V) -> V) -> V {
+        let NodeKind::List { bounds, elems } = self.hdrs[list.0].kind else { panic!("fold of a non-list") };
+        let rows = self.hdrs[list.0].rows;
+        let (mut starts, mut lens) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+        match bounds {
+            Bounds::Stride { k } => for r in 0..rows { starts.push(r * k); lens.push(k); },
+            Bounds::Ends { col } => {
+                let mut lo = 0;
+                for &e in self.col(col).i64s() { starts.push(lo); lens.push(e as usize - lo); lo = e as usize; }
+            }
+        }
+        // Rank: longest first, ties in row order.
+        let in_order = lens.windows(2).all(|w| w[0] >= w[1]);
+        let order: Vec<usize> = if in_order { (0..rows).collect() } else {
+            let mut o: Vec<usize> = (0..rows).collect();
+            o.sort_by_key(|&r| std::cmp::Reverse(lens[r]));
+            o
+        };
+        let lens: Vec<usize> = order.iter().map(|&r| lens[r]).collect();
+        let mut running = lens.partition_point(|&l| l > 0);
+        let mut next: Vec<usize> = order[..running].iter().map(|&r| starts[r]).collect();
+        let zeros = vec![0usize; running];
+        let elems = { self.hdrs[elems].refs += 1; V(elems) };
+        // The running rows' states, by rank. The seed is kept if some row never runs.
+        let all_run = in_order && running == rows;
+        let (mut state, seed) = if all_run { (Some(seed), None) } else {
+            let s = self.gather(&[&seed], &zeros, &order[..running]);
+            (Some(s), Some(seed))
+        };
+        let mut done: Vec<(usize, V)> = Vec::new();
+        let mut t = 0;
+        while running > 0 {
+            let x = self.gather(&[&elems], &zeros[..running], &next);
+            let pair = self.prod([state.take().expect("a running state"), x]);
+            let after = body(self, pair);
+            let alive = lens[..running].partition_point(|&l| l > t + 1);
+            if alive == running {
+                state = Some(after);
+            } else {
+                let tail = if alive == 0 { after } else {
+                    let ranks: Vec<usize> = (alive..running).collect();
+                    let tail = self.gather(&[&after], &zeros[..ranks.len()], &ranks);
+                    state = Some(self.prefix(after, alive));
+                    tail
+                };
+                done.push((alive, tail));
+                running = alive;
+                next.truncate(alive);
+            }
+            for p in &mut next { *p += 1; }
+            t += 1;
+        }
+        debug_assert!(state.is_none(), "every running row finished");
+        self.release(elems);
+        self.release(list);
+        // Each row's final state, in row order: source 0 is the seed, source 1 + i is piece i.
+        if all_run && done.len() == 1 {
+            return done.pop().unwrap().1;
+        }
+        let (mut tags, mut offs): (Vec<usize>, Vec<usize>) = (vec![0; rows], (0..rows).collect());
+        for (i, (first, piece)) in done.iter().enumerate() {
+            for k in 0..self.hdrs[piece.0].rows {
+                let r = order[first + k];
+                tags[r] = 1 + i;
+                offs[r] = k;
+            }
+        }
+        // With no seed kept, no row reads source 0; the first piece holds its place.
+        let mut srcs: Vec<&V> = vec![seed.as_ref().unwrap_or(&done[0].1)];
+        srcs.extend(done.iter().map(|(_, p)| p));
+        let out = self.gather(&srcs, &tags, &offs);
+        if let Some(seed) = seed { self.release(seed); }
+        for (_, p) in done { self.release(p); }
+        out
+    }
+
     // ---- gather -----------------------------------------------------------------------------
 
     /// Row `i` of the result is row `offs[i]` of source `srcs[tags[i]]`. All sources have one
     /// shape. Sources are borrowed; the result is new headers over new columns.
     pub fn gather(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
         assert_eq!(tags.len(), offs.len());
-        let mut ids = Vec::new();
-        ids.extend(srcs.iter().map(|v| v.0));
-        let out = self.gather_nodes(&ids, tags, offs);
-        V(out)
+        // The sources' header indices: on the stack for up to 16 sources.
+        if srcs.len() <= 16 {
+            let mut ids = [0usize; 16];
+            for (i, v) in srcs.iter().enumerate() { ids[i] = v.0; }
+            V(self.gather_nodes(&ids[..srcs.len()], tags, offs))
+        } else {
+            let ids: Vec<usize> = srcs.iter().map(|v| v.0).collect();
+            V(self.gather_nodes(&ids, tags, offs))
+        }
     }
 
     fn gather_nodes(&mut self, ids: &[usize], tags: &[usize], offs: &[usize]) -> usize {
@@ -500,14 +642,18 @@ impl<'a> Heap<'a> {
                     Kind::I64 => {
                         let mut out = Vec::with_capacity(rows);
                         self.with_leaves(ids, |c| c.i64s(), |srcs| {
-                            out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o]));
+                            // One source: read the positions alone, not the tags.
+                            if let [src] = srcs { out.extend(offs.iter().map(|&o| src[o])) }
+                            else { out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o])) }
                         });
                         ColData::i64(out)
                     }
                     Kind::U8 => {
                         let mut out = Vec::with_capacity(rows);
                         self.with_leaves(ids, |c| c.u8s(), |srcs| {
-                            out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o]));
+                            // One source: read the positions alone, not the tags.
+                            if let [src] = srcs { out.extend(offs.iter().map(|&o| src[o])) }
+                            else { out.extend(tags.iter().zip(offs).map(|(&t, &o)| srcs[t][o])) }
                         });
                         ColData::u8(out)
                     }
