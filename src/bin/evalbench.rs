@@ -180,15 +180,24 @@ fn main() {
         return;
     }
     let data = data(ROWS);
+    // `evalbench only K [corgi|flat]`: program K alone, 40 runs, for a profiler.
+    let args: Vec<String> = std::env::args().collect();
+    let only: Option<usize> = (args.get(1).map(String::as_str) == Some("only")).then(|| args[2].parse().unwrap());
+    let side = args.get(3).cloned().unwrap_or_default();
+    let reps = if only.is_some() { 40 } else { 5 };
     println!("| program | corgi ns/row | flat ns/row | corgi allocs | flat allocs |");
     println!("|---|---:|---:|---:|---:|");
     let mut h = Heap::new();
     let mut ev = Eval::default();
-    for (name, src, prog, d) in programs() {
+    for (k, (name, src, prog, d)) in programs().into_iter().enumerate() {
+        if only.is_some_and(|o| o != k) { continue; }
         let compiled = corgi::Program::compile_ml(src).unwrap_or_else(|e| panic!("{src}: {e}"));
         let (mut best_c, mut best_f, mut allocs_c, mut allocs_f) = (f64::MAX, f64::MAX, 0, 0);
         let mut answers = (None, None);
-        for _ in 0..5 {
+        // One side's runs, then the other's: interleaving them let one side's freed memory decide
+        // whether the other's new output columns start on pages already touched.
+        for _ in 0..reps {
+          if side != "flat" {
             let input = corgi_input(&data[d]);
             let n0 = N.load(Relaxed);
             let t = Instant::now();
@@ -196,7 +205,10 @@ fn main() {
             best_c = best_c.min(t.elapsed().as_secs_f64());
             allocs_c = N.load(Relaxed) - n0;
             answers.0 = Some(corgi_plain(&out));
-
+          }
+        }
+        for _ in 0..reps {
+          if side != "corgi" {
             h.reset();
             let input = flat_input(&mut h, &data[d]);
             let n0 = N.load(Relaxed);
@@ -205,8 +217,9 @@ fn main() {
             best_f = best_f.min(t.elapsed().as_secs_f64());
             allocs_f = N.load(Relaxed) - n0;
             answers.1 = Some(h.plain(&out));
+          }
         }
-        assert_eq!(answers.0, answers.1, "{name}: corgi and flat disagree");
+        if side.is_empty() { assert_eq!(answers.0, answers.1, "{name}: corgi and flat disagree"); }
         println!("| {name}: `{src}` | {:.2} | {:.2} | {allocs_c} | {allocs_f} |", best_c * 1e9 / ROWS as f64, best_f * 1e9 / ROWS as f64);
     }
 }
