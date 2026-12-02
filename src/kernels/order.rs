@@ -81,21 +81,50 @@ impl<'a> Heap<'a> {
         Some(())
     }
 
-    /// A stable order of the elements by `(labels[i], key i)`: the permutation, and where each
-    /// run of equal `(label, key)` starts (as a mask over sorted positions).
-    fn sort_by_key(&mut self, labels: &[usize], k: usize) -> Option<(Vec<usize>, Vec<bool>)> {
-        let n = labels.len();
-        let mut cols = vec![KeyCol::Lane(labels.iter().map(|&l| l as u64).collect())];
+    /// A stable order of each row's elements by key, rows kept in place: the permutation, and
+    /// where each run of equal keys starts (a mask over sorted positions; every row starts one).
+    ///
+    /// Rows are contiguous, so each row's span of the permutation is sorted on its own: short
+    /// rows by insertion sort, long ones by the radix sort, and keys with slices by a stable
+    /// comparison sort. No row label enters the key.
+    fn sort_by_key(&mut self, ends: &[usize], k: usize) -> Option<(Vec<usize>, Vec<bool>)> {
+        let n = *ends.last().unwrap_or(&0);
+        let mut cols = Vec::new();
         self.key_cols(k, &mut cols)?;
-        let perm = if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
+        let mut perm: Vec<usize> = (0..n).collect();
+        if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
             let lanes: Vec<&[u64]> = cols.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
-            radix_perm(&pack(&lanes, n), n)
+            let words = pack(&lanes, n);
+            let lt = |i: usize, j: usize| words.iter().map(|w| w[i].cmp(&w[j])).find(|o| o.is_ne()) == Some(Ordering::Less);
+            let mut a = 0;
+            for &z in ends {
+                let seg = &mut perm[a..z];
+                if seg.len() > 1 && !words.is_empty() {
+                    if seg.len() <= 32 {
+                        // Insertion sort: stable, and cheapest for short rows.
+                        for i in 1..seg.len() {
+                            let x = seg[i];
+                            let mut j = i;
+                            while j > 0 && lt(x, seg[j - 1]) { seg[j] = seg[j - 1]; j -= 1; }
+                            seg[j] = x;
+                        }
+                    } else {
+                        let sub: Vec<Vec<u64>> = words.iter().map(|w| w[a..z].to_vec()).collect();
+                        let p = radix_perm(&sub, z - a);
+                        for (s, q) in seg.iter_mut().zip(p) { *s = a + q; }
+                    }
+                }
+                a = z;
+            }
         } else {
-            let mut perm: Vec<usize> = (0..n).collect();
-            perm.sort_by(|&i, &j| cols.iter().map(|c| c.cmp(i, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
-            perm
-        };
-        let starts = (0..n).map(|q| q == 0 || cols.iter().any(|c| c.cmp(perm[q - 1], perm[q]).is_ne())).collect();
+            let mut a = 0;
+            for &z in ends {
+                perm[a..z].sort_by(|&i, &j| cols.iter().map(|c| c.cmp(i, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
+                a = z;
+            }
+        }
+        let mut starts: Vec<bool> = (0..n).map(|q| q == 0 || cols.iter().any(|c| c.cmp(perm[q - 1], perm[q]).is_ne())).collect();
+        for &z in ends { if z < n { starts[z] = true; } }
         Some((perm, starts))
     }
 
@@ -106,8 +135,7 @@ impl<'a> Heap<'a> {
         let e = self.elems_of(x.0);
         let pair = { self.hdrs[e].refs += 1; V(e) };
         let (k, v) = self.unpair(pair);
-        let labels = row_labels(&ends);
-        let (perm, starts) = self.sort_by_key(&labels, k.0)?;
+        let (perm, starts) = self.sort_by_key(&ends, k.0)?;
         let mut run = -1i64;
         let runs: Vec<i64> = starts.iter().map(|&s| { if s { run += 1; } run }).collect();
         let zeros = vec![0; perm.len()];
@@ -125,8 +153,7 @@ impl<'a> Heap<'a> {
     pub fn sort_limit(&mut self, x: V, k: usize) -> Option<V> {
         let ends = self.ends_of(x.0);
         let e = self.elems_of(x.0);
-        let labels = row_labels(&ends);
-        let (perm, _) = self.sort_by_key(&labels, e)?;
+        let (perm, _) = self.sort_by_key(&ends, e)?;
         // The sort keeps each row's elements in the row's place, so a row's first k sorted
         // elements are the first k of its span of the permutation.
         let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
@@ -271,14 +298,6 @@ fn mix64(mut z: u64) -> u64 {
 }
 
 fn combine(acc: u64, x: u64) -> u64 { (acc ^ mix64(x)).wrapping_mul(K) }
-
-/// Each element's row, from the row ends.
-fn row_labels(ends: &[usize]) -> Vec<usize> {
-    let mut out = Vec::with_capacity(*ends.last().unwrap_or(&0));
-    let mut a = 0;
-    for (r, &z) in ends.iter().enumerate() { out.extend(std::iter::repeat_n(r, z - a)); a = z; }
-    out
-}
 
 /// Pack lanes into as few `u64` words per row as their value ranges allow, most significant
 /// lane first: each lane takes the bits of `max - min`. Returns the words, row-major.

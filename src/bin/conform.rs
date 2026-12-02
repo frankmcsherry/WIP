@@ -377,7 +377,8 @@ fn check(name: &str, src: &str, shape: &Shape, time: bool) -> Result<String, Str
     let input = random(&mut rng, shape, rows);
     let (mut tc, mut tf) = (f64::MAX, f64::MAX);
     let mut ev = Eval::default();
-    for _ in 0..5 {
+    let reps: usize = std::env::var("CONFORM_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+    for _ in 0..reps {
         let i = input.clone();
         let t = Instant::now();
         let out = corgi::eval_graph(&g, i);
