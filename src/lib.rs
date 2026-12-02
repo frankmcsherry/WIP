@@ -7,6 +7,8 @@
 //! - [`kernels`]: the ops, one file per family.
 //! - [`eval`]: programs of ops, and the evaluator that runs them.
 //! - [`inspect`]: values as plain vectors and text, for tests and the harness.
+//! - [`bridge`]: corgi graphs and values into the flat engine, for the harnesses (the one module
+//!   that depends on corgi).
 
 pub mod col;
 pub mod heap;
@@ -14,6 +16,7 @@ pub mod term;
 pub mod kernels;
 pub mod eval;
 pub mod inspect;
+pub mod bridge;
 
 #[cfg(test)]
 mod tests;

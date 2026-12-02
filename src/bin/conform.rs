@@ -6,10 +6,7 @@
 //! `conform` runs every case; `conform NAME` runs the cases whose name contains NAME;
 //! `conform --time` also times both at 65,536 rows.
 
-#[path = "bridge/mod.rs"]
-mod bridge;
-
-use bridge::{plain, to_flat, translate};
+use corgi_flat::bridge::{plain, to_flat, translate};
 use corgi::{Shape, Value};
 use corgi_flat::eval::Eval;
 use corgi_flat::heap::Heap;

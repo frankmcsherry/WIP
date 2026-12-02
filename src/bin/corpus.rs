@@ -8,9 +8,6 @@
 //! `--rows N` sets the rows; `--check` skips the timing; `--profile` prints each engine's time per
 //! op for one run (corgi's needs `--features cprofile`).
 
-#[path = "bridge/mod.rs"]
-mod bridge;
-
 /// The benchmark's shared helpers, as written (its own `run_case` is unused here).
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/common.rs"]
@@ -22,7 +19,7 @@ mod common_data;
 /// What the case files import as `crate::common`: the benchmark's helpers, and this `run_case`.
 mod common {
     pub use crate::bench_common::{bytes_col, int_lists, Cfg, Rng};
-    use crate::bridge::{plain, to_flat, translate};
+    use corgi_flat::bridge::{plain, to_flat, translate};
     use corgi::{Program, Value};
     use corgi_flat::eval::Eval;
     use corgi_flat::heap::Heap;
@@ -180,12 +177,12 @@ fn programs() {
         }
         let g = corgi::optimize(&corgi::parse_ml(&src).unwrap_or_else(|e| panic!("{name}: {e}")));
         let input = corgi::Value::i64(vec![n]);
-        let expect = bridge::plain(&corgi::eval_graph(&g, input.clone()));
-        let result = match bridge::translate(&g) {
+        let expect = corgi_flat::bridge::plain(&corgi::eval_graph(&g, input.clone()));
+        let result = match corgi_flat::bridge::translate(&g) {
             Err(op) => format!("unsupported: {op}"),
             Ok(prog) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut h = corgi_flat::heap::Heap::new();
-                let v = bridge::to_flat(&mut h, &input);
+                let v = corgi_flat::bridge::to_flat(&mut h, &input);
                 let out = corgi_flat::eval::Eval::default().run(&mut h, &prog, v);
                 h.flat(&out);
                 h.plain(&out)

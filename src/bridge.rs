@@ -1,14 +1,15 @@
-//! The bridge from corgi to the flat evaluator, shared by the `conform` and `corpus` binaries:
+//! The bridge from corgi to the flat evaluator, for the `conform` and `corpus` binaries and the
+//! shadow ([`crate::shadow`]):
 //! a corgi graph translated op by op into a flat program, corgi values built into an arena, and
 //! corgi values as plain vectors for comparison.
 
 use corgi::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
-use corgi_flat::col::{ColData, Kind};
-use corgi_flat::eval::{Builder, Op, Program};
-use corgi_flat::heap::{BoundsIn, Const, Heap, Shape as FShape, TagsIn, V};
-use corgi_flat::inspect::Plain;
-use corgi_flat::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
-use corgi_flat::kernels::wise::{Bin, Num, Pred as P, Shift};
+use crate::col::{ColData, Kind};
+use crate::eval::{Builder, Op, Program};
+use crate::heap::{BoundsIn, Const, Heap, Shape as FShape, TagsIn, V};
+use crate::inspect::Plain;
+use crate::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
+use crate::kernels::wise::{Bin, Num, Pred as P, Shift};
 
 // ---- translation ---------------------------------------------------------------------------
 
