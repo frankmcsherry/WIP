@@ -100,10 +100,12 @@ impl<'a> Heap<'a> {
 
     /// The key columns of node `n`, each a lane of order words or a slice per row.
     ///
-    /// With `lanes`, a list whose rows are short enough becomes one lane per element position
-    /// (see [`list_lanes`]), so that it sorts by radix rather than by comparison. The lanes depend
-    /// on the value (its least element, its longest row), so two values' columns compare only
-    /// without it.
+    /// With `lanes`, a list that would extend the key's leading run of lanes, and whose rows are
+    /// short and even enough, becomes lanes of its element positions packed into words (see
+    /// [`list_lanes`]), so that it sorts by radix rather than by comparison. A list after a slice
+    /// stays a slice: the sort reaches it only to break ties (see [`order`]). The lanes depend on
+    /// the value (its least element, its longest row), so two values' columns compare only
+    /// without them.
     fn key_cols(&mut self, n: usize, out: &mut Vec<KeyCol>, lanes: bool) {
         self.flat_node(n);
         match self.hdrs[n].kind {
@@ -113,7 +115,8 @@ impl<'a> Heap<'a> {
                 self.flat_node(elems);
                 let words = if matches!(self.hdrs[elems].kind, NodeKind::Leaf { .. }) { self.order_words(elems) } else { self.ranks(elems) };
                 let ends = self.ends(n).to_vec();
-                match lanes.then(|| list_lanes(&ends, &words)).flatten() {
+                let leading = out.iter().all(|c| matches!(c, KeyCol::Lane(_)));
+                match (lanes && leading).then(|| list_lanes(&ends, &words)).flatten() {
                     Some(ls) => out.extend(ls.into_iter().map(KeyCol::Lane)),
                     None => out.push(KeyCol::Slices { ends, words }),
                 }
@@ -414,13 +417,18 @@ fn combine(acc: u64, x: u64) -> u64 { (acc ^ mix64(x)).wrapping_mul(K) }
 /// starts one).
 ///
 /// Rows are contiguous, so each row's span of the permutation is sorted on its own (see
-/// [`sort_segment`]), and keys with slices by a stable comparison sort. No row label enters the key.
+/// [`sort_segment`]) by the key's leading lanes; columns after them (slices, and lanes after a
+/// slice) break the ties, by a stable comparison sort of each tied run. No row label enters the
+/// key.
 fn order(cols: &[KeyCol], ends: Ends) -> (Vec<usize>, Vec<bool>) {
     let n = ends.total();
     let mut perm: Vec<usize> = (0..n).collect();
     let mut starts = vec![false; n];
-    if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
-        let lanes: Vec<&[u64]> = cols.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
+    // The leading lanes sort by radix; the columns after them only break its ties.
+    let lead_cols = cols.iter().take_while(|c| matches!(c, KeyCol::Lane(_))).count();
+    let (head, tail) = cols.split_at(lead_cols);
+    if !head.is_empty() {
+        let lanes: Vec<&[u64]> = head.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
         let words = pack(&lanes, n);
         // The leading word in sorted order, as the sorts leave it.
         let mut lead = vec![0u64; if words.is_empty() { 0 } else { n }];
@@ -436,16 +444,22 @@ fn order(cols: &[KeyCol], ends: Ends) -> (Vec<usize>, Vec<bool>) {
             [_] => for q in 1..n { starts[q] = lead[q] != lead[q - 1]; },
             _ => for q in 1..n { starts[q] = words.iter().any(|w| w[perm[q - 1]] != w[perm[q]]); },
         }
-    } else {
-        let mut a = 0;
-        for z in ends.iter() {
-            perm[a..z].sort_by(|&i, &j| cols.iter().map(|c| c.cmp(i, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
-            a = z;
-        }
-        for q in 1..n { starts[q] = cols.iter().any(|c| c.cmp(perm[q - 1], perm[q]).is_ne()); }
     }
     if n > 0 { starts[0] = true; }
     for z in ends.iter() { if z < n { starts[z] = true; } }
+    if !tail.is_empty() {
+        // Each run the leading lanes left equal is sorted by the rest, by comparison.
+        let cmp = |i: usize, j: usize| tail.iter().map(|c| c.cmp(i, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
+        let mut a = 0;
+        while a < n {
+            let z = (a + 1..n).find(|&q| starts[q]).unwrap_or(n);
+            if z - a > 1 {
+                perm[a..z].sort_by(|&i, &j| cmp(i, j));
+                for q in a + 1..z { starts[q] = cmp(perm[q - 1], perm[q]).is_ne(); }
+            }
+            a = z;
+        }
+    }
     (perm, starts)
 }
 
@@ -482,21 +496,26 @@ fn sort_segment(words: &[Vec<u64>], seg: &mut [usize], lead: &mut [u64]) {
     }
 }
 
-/// A list key as one lane per element position, when its rows are short and even enough: lane
-/// `p` holds each row's element `p` less the least element plus one, or zero past the row's
-/// end. Comparing the lanes in order is comparing the rows as slices (a row that is a prefix of
-/// another comes first), and the packed radix sort then sorts them. `None` when padding every
-/// row to the longest would more than quadruple the elements, or the longest exceeds 64.
+/// A list key as lanes of its element positions, when its rows are short and even enough: each
+/// element becomes itself less the least element plus one, zero past the row's end, and as many
+/// positions as fit go into each word, the earliest highest. Comparing the words in order is
+/// comparing the rows as slices (a row that is a prefix of another comes first). `None` when
+/// padding every row to the longest would more than quadruple the elements, or the longest
+/// exceeds 256.
 fn list_lanes(ends: &[usize], words: &[u64]) -> Option<Vec<Vec<u64>>> {
     let rows = ends.len();
     let span = |r: usize| (if r == 0 { 0 } else { ends[r - 1] }, ends[r]);
     let longest = (0..rows).map(|r| { let (a, z) = span(r); z - a }).max().unwrap_or(0);
-    if longest > 64 || rows * longest > 4 * words.len() + rows { return None; }
-    let lo = words.iter().copied().min().unwrap_or(0);
-    let mut lanes = vec![vec![0u64; rows]; longest];
+    if longest > 256 || rows * longest > 4 * words.len() + rows { return None; }
+    let (lo, hi) = words.iter().fold((u64::MAX, 0), |(a, b), &w| (a.min(w), b.max(w)));
+    let bits = if words.is_empty() { 1 } else { 64 - (hi - lo + 1).leading_zeros() as usize };
+    let per = 64 / bits;
+    let mut lanes = vec![vec![0u64; rows]; longest.div_ceil(per)];
     for r in 0..rows {
         let (a, z) = span(r);
-        for (p, &w) in words[a..z].iter().enumerate() { lanes[p][r] = w - lo + 1; }
+        for (p, &w) in words[a..z].iter().enumerate() {
+            lanes[p / per][r] |= (w - lo + 1) << (bits * (per - 1 - p % per));
+        }
     }
     Some(lanes)
 }
