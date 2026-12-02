@@ -8,7 +8,7 @@
 //! - [`eval`]: programs of ops, and the evaluator that runs them.
 //! - [`inspect`]: values as plain vectors and text, for tests and the harness.
 //! - [`bridge`]: corgi graphs and values into the flat engine, for the harnesses (the one module
-//!   that depends on corgi).
+//!   that depends on corgi), and [`shadow`], which runs the flat engine beside corgi inside a host.
 
 pub mod col;
 pub mod heap;
@@ -17,6 +17,7 @@ pub mod kernels;
 pub mod eval;
 pub mod inspect;
 pub mod bridge;
+pub mod shadow;
 
 #[cfg(test)]
 mod tests;

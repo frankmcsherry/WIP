@@ -134,6 +134,15 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// The rows of `v` in structural order within each segment of `ends` (stable): the
+    /// permutation, and where each run of equal rows starts. A host's arrangement sort (corgi's
+    /// `sort_blocks`).
+    pub fn sort_rows(&mut self, v: &V, ends: Ends) -> (Vec<usize>, Vec<bool>) {
+        let mut cols = Vec::new();
+        self.key_cols(v.0, &mut cols);
+        order(&cols, ends)
+    }
+
     /// A stable order of each row's elements by key, rows kept in place (see [`order`]).
     fn sort_by_key(&mut self, list: usize, k: usize) -> (Vec<usize>, Vec<bool>) {
         let mut cols = Vec::new();
@@ -334,35 +343,28 @@ fn combine(acc: u64, x: u64) -> u64 { (acc ^ mix64(x)).wrapping_mul(K) }
 /// permutation, and where each run of equal keys starts (a mask over sorted positions; every row
 /// starts one).
 ///
-/// Rows are contiguous, so each row's span of the permutation is sorted on its own: short rows by
-/// insertion sort, long ones by the radix sort, and keys with slices by a stable comparison sort.
-/// No row label enters the key.
+/// Rows are contiguous, so each row's span of the permutation is sorted on its own (see
+/// [`sort_segment`]), and keys with slices by a stable comparison sort. No row label enters the key.
 fn order(cols: &[KeyCol], ends: Ends) -> (Vec<usize>, Vec<bool>) {
     let n = ends.total();
     let mut perm: Vec<usize> = (0..n).collect();
+    let mut starts = vec![false; n];
     if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
         let lanes: Vec<&[u64]> = cols.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
         let words = pack(&lanes, n);
-        let lt = |i: usize, j: usize| words.iter().map(|w| w[i].cmp(&w[j])).find(|o| o.is_ne()) == Some(Ordering::Less);
+        // The leading word in sorted order, as the sorts leave it.
+        let mut lead = vec![0u64; if words.is_empty() { 0 } else { n }];
         let mut a = 0;
         for z in ends.iter() {
-            let seg = &mut perm[a..z];
-            if seg.len() > 1 && !words.is_empty() {
-                if seg.len() <= 32 {
-                    // Insertion sort: stable, and cheapest for short rows.
-                    for i in 1..seg.len() {
-                        let x = seg[i];
-                        let mut j = i;
-                        while j > 0 && lt(x, seg[j - 1]) { seg[j] = seg[j - 1]; j -= 1; }
-                        seg[j] = x;
-                    }
-                } else {
-                    let sub: Vec<Vec<u64>> = words.iter().map(|w| w[a..z].to_vec()).collect();
-                    let p = radix_perm(&sub, z - a);
-                    for (s, q) in seg.iter_mut().zip(p) { *s = a + q; }
-                }
-            }
+            sort_segment(&words, &mut perm[a..z], &mut lead[if words.is_empty() { 0..0 } else { a..z }]);
             a = z;
+        }
+        // Packing loses nothing, so equal words are equal keys. One word is read in sorted order;
+        // more are read through the permutation.
+        match &words[..] {
+            [] => {}
+            [_] => for q in 1..n { starts[q] = lead[q] != lead[q - 1]; },
+            _ => for q in 1..n { starts[q] = words.iter().any(|w| w[perm[q - 1]] != w[perm[q]]); },
         }
     } else {
         let mut a = 0;
@@ -370,10 +372,44 @@ fn order(cols: &[KeyCol], ends: Ends) -> (Vec<usize>, Vec<bool>) {
             perm[a..z].sort_by(|&i, &j| cols.iter().map(|c| c.cmp(i, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
             a = z;
         }
+        for q in 1..n { starts[q] = cols.iter().any(|c| c.cmp(perm[q - 1], perm[q]).is_ne()); }
     }
-    let mut starts: Vec<bool> = (0..n).map(|q| q == 0 || cols.iter().any(|c| c.cmp(perm[q - 1], perm[q]).is_ne())).collect();
+    if n > 0 { starts[0] = true; }
     for z in ends.iter() { if z < n { starts[z] = true; } }
     (perm, starts)
+}
+
+/// Sort one segment of row indices by their packed words, stably: insertion sort for a few rows,
+/// a comparison sort of (key, index) pairs up to 256 (measured: radix passes cost more below), and
+/// the radix sort beyond, where its per-pass counting pays for itself.
+fn sort_segment(words: &[Vec<u64>], seg: &mut [usize], lead: &mut [u64]) {
+    if words.is_empty() { return; }
+    if seg.len() <= 32 {
+        let lt = |i: usize, j: usize| words.iter().map(|w| w[i].cmp(&w[j])).find(|o| o.is_ne()) == Some(Ordering::Less);
+        for i in 1..seg.len() {
+            let x = seg[i];
+            let mut j = i;
+            while j > 0 && lt(x, seg[j - 1]) { seg[j] = seg[j - 1]; j -= 1; }
+            seg[j] = x;
+        }
+        for (l, &i) in lead.iter_mut().zip(seg.iter()) { *l = words[0][i]; }
+    } else if seg.len() <= 256 {
+        if let [w] = words {
+            // The index breaks ties, so an unstable sort is stable.
+            let mut pairs: Vec<(u64, usize)> = seg.iter().map(|&i| (w[i], i)).collect();
+            pairs.sort_unstable();
+            for ((s, l), (k, i)) in seg.iter_mut().zip(lead.iter_mut()).zip(pairs) { *s = i; *l = k; }
+        } else {
+            seg.sort_unstable_by(|&i, &j| words.iter().map(|w| w[i].cmp(&w[j])).find(|o| o.is_ne()).unwrap_or(Ordering::Equal).then(i.cmp(&j)));
+            for (l, &i) in lead.iter_mut().zip(seg.iter()) { *l = words[0][i]; }
+        }
+    } else {
+        let a = seg[0];
+        let sub: Vec<Vec<u64>> = words.iter().map(|w| w[a..a + seg.len()].to_vec()).collect();
+        let (p, keys) = radix_perm(&sub, seg.len());
+        for (s, q) in seg.iter_mut().zip(p) { *s = a + q; }
+        lead.copy_from_slice(&keys);
+    }
 }
 
 /// Pack lanes into as few `u64` words per row as their value ranges allow, most significant
@@ -400,25 +436,31 @@ fn pack(lanes: &[&[u64]], n: usize) -> Vec<Vec<u64>> {
 }
 
 /// A stable order of rows by their packed words (most significant word first): a least
-/// significant digit radix sort over the bytes that vary.
-fn radix_perm(words: &[Vec<u64>], n: usize) -> Vec<usize> {
+/// significant digit radix sort over the bytes that vary. Also the leading word, in sorted order.
+fn radix_perm(words: &[Vec<u64>], n: usize) -> (Vec<usize>, Vec<u64>) {
     let mut perm: Vec<usize> = (0..n).collect();
-    let mut next = vec![0usize; n];
+    let mut lead = Vec::new();
     for w in words.iter().rev() {
-        let (or, and) = w.iter().fold((0u64, u64::MAX), |(o, a), &x| (o | x, a & x));
-        let varies = or ^ and;
-        for byte in 0..8 {
-            if (varies >> (8 * byte)) & 0xff == 0 { continue; }
-            let mut counts = [0usize; 257];
-            for &i in &perm { counts[((w[i] >> (8 * byte)) & 0xff) as usize + 1] += 1; }
-            for b in 0..256 { counts[b + 1] += counts[b]; }
-            for &i in &perm {
-                let b = ((w[i] >> (8 * byte)) & 0xff) as usize;
-                next[counts[b]] = i;
-                counts[b] += 1;
+        // The keys travel with their indices, so each pass reads in order and only the writes
+        // scatter; reading keys through the permutation would miss cache on every row.
+        let mut pairs: Vec<(u64, usize)> = perm.iter().map(|&i| (w[i], i)).collect();
+        let mut next = vec![(0u64, 0usize); n];
+        // Every byte's counts in one pass.
+        let mut counts = vec![[0usize; 256]; 8];
+        for &(k, _) in &pairs { for (b, c) in counts.iter_mut().enumerate() { c[((k >> (8 * b)) & 0xff) as usize] += 1; } }
+        for (b, c) in counts.iter_mut().enumerate() {
+            if c.iter().any(|&x| x == n) { continue; } // one value in this byte: nothing to move
+            let mut at = 0;
+            for x in c.iter_mut() { let k = *x; *x = at; at += k; }
+            for &(k, i) in &pairs {
+                let d = ((k >> (8 * b)) & 0xff) as usize;
+                next[c[d]] = (k, i);
+                c[d] += 1;
             }
-            std::mem::swap(&mut perm, &mut next);
+            std::mem::swap(&mut pairs, &mut next);
         }
+        lead.clear();
+        for (p, (k, i)) in perm.iter_mut().zip(pairs) { *p = i; lead.push(k); }
     }
-    perm
+    (perm, lead)
 }
