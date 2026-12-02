@@ -9,6 +9,7 @@
 use corgi::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
 use corgi_flat::col::ColData;
 use corgi_flat::eval::{Builder, Const, Eval, Op, Program};
+use corgi_flat::kernels::rows::Red as R;
 use corgi_flat::kernels::wise::{Bin, Num, Pred as P, Shift};
 use corgi_flat::col::Kind;
 use corgi_flat::heap::{BoundsIn, Heap, Plain, Shape as FShape, TagsIn, V};
@@ -43,6 +44,10 @@ fn bin(b: &BinOp) -> Bin {
 fn bits(b: &corgi::BitOp) -> Bin {
     use corgi::BitOp as B;
     match b { B::AddB64 => Bin::Add, B::SubB64 => Bin::Sub, B::MulB64 => Bin::Mul, B::And => Bin::And, B::Or => Bin::Or, B::Xor => Bin::Xor }
+}
+
+fn red(r: &Red) -> R {
+    match r { Red::Add => R::Add, Red::Mul => R::Mul, Red::Min => R::Min, Red::Max => R::Max, Red::All => R::All, Red::Any => R::Any }
 }
 
 fn pred(p: &Pred) -> P {
@@ -103,6 +108,8 @@ fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Len => Op::Len,
             COp::MapList(g) => Op::Map(translate(g)?),
             COp::Fold(g) => Op::Fold(translate(g)?),
+            COp::FoldScan(g) => Op::FoldScan(translate(g)?),
+            COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| translate(g).map(|p| (*k, p))).collect::<Result<_, _>>()?),
             other => return Err(format!("{other:?}")),
         },
         NumOp::Arith(a) => match a {
@@ -118,8 +125,8 @@ fn op_of(op: &NumOp) -> Result<Op, String> {
             }, *n),
             ArithOp::Neg => Op::Neg,
             ArithOp::ToFloat => Op::ToFloat,
-            ArithOp::Reduce(Red::Add) => Op::FoldAdd,
-            other => return Err(format!("{other:?}")),
+            ArithOp::Reduce(r) => Op::Reduce(red(r)),
+            ArithOp::Scan(r) => Op::Scan(red(r)),
         },
         NumOp::Cmp(c) => match c {
             CmpOp::Rel(p) => Op::Cmp(pred(p)),
@@ -130,7 +137,10 @@ fn op_of(op: &NumOp) -> Result<Op, String> {
             CmpOp::MaxImm(k) => Op::BinK(Bin::Max, num(k), false),
             other => return Err(format!("{other:?}")),
         },
-        NumOp::Text(t) => return Err(format!("{t:?}")),
+        NumOp::Text(t) => match t {
+            TextOp::Split(d) => Op::Split(*d),
+            TextOp::ParseInt => return Err("ParseInt".into()),
+        },
         NumOp::Host(_) => return Err("Host".into()),
     })
 }

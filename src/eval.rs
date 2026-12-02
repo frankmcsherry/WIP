@@ -5,6 +5,7 @@
 //! that receives the only handle to a column may write it in place.
 
 use crate::heap::{Heap, Shape, V};
+use crate::kernels::rows::Red;
 use crate::kernels::wise::{Bin, Num, Pred, Shift};
 
 /// One operation on one input value.
@@ -49,6 +50,10 @@ pub enum Op {
     Inject(usize, Vec<Shape>),
     Branch(usize),
     Unwrap,
+    /// Per list row: folds, scans, and splitting bytes at a delimiter.
+    Reduce(Red),
+    Scan(Red),
+    Split(u8),
     /// `x + y`, `x - y`, `x * y` on a pair of integer columns.
     Add,
     Sub,
@@ -65,6 +70,11 @@ pub enum Op {
     /// On a pair `(seed, list)`: each row's left fold of its list from its seed. The body maps
     /// `(state, element)` to the next state, and runs once per round over every row still running.
     Fold(Program),
+    /// On a pair `(seed, list)`: the fold whose body gives `(state, output)`; the result is
+    /// `(state, list of outputs)`.
+    FoldScan(Program),
+    /// On a sum: a body for each listed lane; the other lanes are kept.
+    MapSum(Vec<(usize, Program)>),
 }
 
 /// A constant value: one row of it.
@@ -204,6 +214,9 @@ impl Eval {
             Op::Inject(t, lanes) => h.inject(x, *t, lanes),
             Op::Branch(n) => h.branch(x, *n),
             Op::Unwrap => h.unwrap(x),
+            Op::Reduce(r) => h.reduce(x, *r),
+            Op::Scan(r) => h.scan(x, *r),
+            Op::Split(d) => h.split(x, *d),
             Op::Select => {
                 let m = h.field_of(&x, 0);
                 let t = h.field_of(&x, 1);
@@ -224,6 +237,14 @@ impl Eval {
             Op::Len => h.len(x),
             Op::FoldAdd => h.fold_add(x),
             Op::Map(body) => h.map_elems(x, |h, e| self.run(h, body, e)),
+            Op::FoldScan(body) => {
+                let (seed, list) = h.unpair(x);
+                h.fold_scan_rows(seed, list, |h, pair| self.run(h, body, pair))
+            }
+            Op::MapSum(arms) => {
+                let lanes: Vec<usize> = arms.iter().map(|(k, _)| *k).collect();
+                h.map_lanes(x, &lanes, |h, i, v| self.run(h, &arms[i].1, v))
+            }
             Op::Fold(body) => {
                 let (seed, list) = h.unpair(x);
                 h.fold_rows(seed, list, |h, pair| self.run(h, body, pair))

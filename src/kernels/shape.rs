@@ -309,4 +309,34 @@ impl<'a> Heap<'a> {
         self.release(x);
         V(out)
     }
+
+    /// A sum with `f` applied to the lanes in `arms` (lane `arms[i]` gets `f(i, lane)`); the
+    /// tags and the other lanes are kept. A sum held alone is rewritten in place.
+    pub fn map_lanes(&mut self, x: V, arms: &[usize], mut f: impl FnMut(&mut Self, usize, V) -> V) -> V {
+        self.flat(&x);
+        let NodeKind::Sum { tags, start, n } = self.hdrs[x.0].kind else { panic!("match on a non-sum") };
+        let rows = self.hdrs[x.0].rows;
+        if self.hdrs[x.0].refs == 1 {
+            for (i, &k) in arms.iter().enumerate() {
+                // The sum's slot hands its count to the lane's handle, and takes the result's.
+                let out = f(self, i, V(self.kids[start + k]));
+                self.kids[start + k] = out.0;
+            }
+            return x;
+        }
+        let tags_in = match tags {
+            crate::heap::Tags::Const { tag } => TagsIn::Const { tag, rows },
+            crate::heap::Tags::Column { tags, offs } => TagsIn::Column {
+                tags: self.col(tags).get::<u8>().to_vec(),
+                offs: self.col(offs).i64s().to_vec(),
+            },
+        };
+        let mut lanes = Vec::with_capacity(n);
+        for l in 0..n {
+            let h = self.handle(self.kids[start + l]);
+            lanes.push(match arms.iter().position(|&k| k == l) { Some(i) => f(self, i, h), None => h });
+        }
+        self.release(x);
+        self.sum(tags_in, lanes)
+    }
 }
