@@ -54,6 +54,12 @@ pub enum Op {
     Reduce(Red),
     Scan(Red),
     Split(u8),
+    /// Order: sort with runs, top-k, run starts, equal ranges, content hash.
+    SortBy,
+    SortLimit(usize),
+    Adjacent,
+    Find,
+    Hash,
     /// `x + y`, `x - y`, `x * y` on a pair of integer columns.
     Add,
     Sub,
@@ -217,6 +223,11 @@ impl Eval {
             Op::Reduce(r) => h.reduce(x, *r),
             Op::Scan(r) => h.scan(x, *r),
             Op::Split(d) => h.split(x, *d),
+            Op::SortBy => h.sort_by(x).expect("sort_by: a key shape not handled yet"),
+            Op::SortLimit(k) => h.sort_limit(x, *k).expect("sort_limit: a key shape not handled yet"),
+            Op::Adjacent => h.adjacent(x),
+            Op::Find => h.find(x).expect("find: a key shape not handled yet"),
+            Op::Hash => h.hash_rows(x),
             Op::Select => {
                 let m = h.field_of(&x, 0);
                 let t = h.field_of(&x, 1);

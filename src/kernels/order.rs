@@ -1,0 +1,327 @@
+//! Family 5: order. Sorting, top-k, runs of equal elements, search, and the content hash.
+//!
+//! Keys are first turned into columns that compare without looking at structure:
+//! - a leaf becomes a lane of `u64` order words (integers with the sign bit flipped, floats by
+//!   their order keys), and a product the lanes of its fields in order;
+//! - a list of leaves stays a slice per row, compared as a slice.
+//! A key of lanes alone is packed into as few `u64` words as the lanes' value ranges allow, and
+//! sorted by a least-significant-digit radix sort over the bytes that vary. A key with slices is
+//! sorted by a stable comparison sort over the key columns. Keys with sums, or lists of
+//! non-leaves, are not handled yet.
+
+use crate::col::{ColData, ColRef};
+use crate::heap::{Heap, NodeKind, NONE, V};
+use crate::kernels::foldhash;
+use crate::kernels::wise::key;
+use std::cmp::Ordering;
+
+/// One column of a sort key, read off a value.
+enum KeyCol {
+    /// One order word per row.
+    Lane(Vec<u64>),
+    /// Per row a slice of elements, as order words: row `i` is `words[ends[i-1]..ends[i]]`.
+    Slices { ends: Vec<usize>, words: Vec<u64> },
+}
+
+impl KeyCol {
+    fn cmp(&self, i: usize, j: usize) -> Ordering {
+        match self {
+            KeyCol::Lane(w) => w[i].cmp(&w[j]),
+            KeyCol::Slices { ends, words } => {
+                let s = |r: usize| &words[if r == 0 { 0 } else { ends[r - 1] }..ends[r]];
+                s(i).cmp(s(j))
+            }
+        }
+    }
+    /// Compare row `i` of `self` with row `j` of `other`, of the same kind.
+    fn cmp_with(&self, i: usize, other: &KeyCol, j: usize) -> Ordering {
+        match (self, other) {
+            (KeyCol::Lane(a), KeyCol::Lane(b)) => a[i].cmp(&b[j]),
+            (KeyCol::Slices { ends: ea, words: wa }, KeyCol::Slices { ends: eb, words: wb }) => {
+                let sa = &wa[if i == 0 { 0 } else { ea[i - 1] }..ea[i]];
+                let sb = &wb[if j == 0 { 0 } else { eb[j - 1] }..eb[j]];
+                sa.cmp(sb)
+            }
+            _ => panic!("keys of different shapes"),
+        }
+    }
+}
+
+const SIGN: u64 = 1 << 63;
+
+impl<'a> Heap<'a> {
+    /// A leaf's elements as order words.
+    fn order_words(&self, n: usize) -> Vec<u64> {
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { col, .. } if col == NONE => Vec::new(),
+            NodeKind::Leaf { col, .. } => match self.col(col) {
+                ColRef::I64(s) => s.iter().map(|&x| x as u64 ^ SIGN).collect(),
+                ColRef::U8(s) => s.iter().map(|&x| x as u64 ^ SIGN).collect(),
+                ColRef::F64(s) => s.iter().map(|&x| key(x)).collect(),
+            },
+            k => panic!("a leaf expected, found {k:?}"),
+        }
+    }
+
+    /// The key columns of node `n`, or `None` for a shape not handled yet.
+    fn key_cols(&mut self, n: usize, out: &mut Vec<KeyCol>) -> Option<()> {
+        self.flat_node(n);
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { .. } => out.push(KeyCol::Lane(self.order_words(n))),
+            NodeKind::Prod { start, n: k } => for i in 0..k { self.key_cols(self.kids[start + i], out)? },
+            NodeKind::List { elems, .. } => {
+                self.flat_node(elems);
+                if !matches!(self.hdrs[elems].kind, NodeKind::Leaf { .. }) { return None; }
+                let ends = self.ends_of(n);
+                let words = self.order_words(elems);
+                out.push(KeyCol::Slices { ends, words });
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A stable order of the elements by `(labels[i], key i)`: the permutation, and where each
+    /// run of equal `(label, key)` starts (as a mask over sorted positions).
+    fn sort_by_key(&mut self, labels: &[usize], k: usize) -> Option<(Vec<usize>, Vec<bool>)> {
+        let n = labels.len();
+        let mut cols = vec![KeyCol::Lane(labels.iter().map(|&l| l as u64).collect())];
+        self.key_cols(k, &mut cols)?;
+        let perm = if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
+            let lanes: Vec<&[u64]> = cols.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
+            radix_perm(&pack(&lanes, n), n)
+        } else {
+            let mut perm: Vec<usize> = (0..n).collect();
+            perm.sort_by(|&i, &j| cols.iter().map(|c| c.cmp(i, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
+            perm
+        };
+        let starts = (0..n).map(|q| q == 0 || cols.iter().any(|c| c.cmp(perm[q - 1], perm[q]).is_ne())).collect();
+        Some((perm, starts))
+    }
+
+    /// `List<(K, V)>` → `List<(K, V, Int)>`: each row sorted by `K` (stable), `V` carried, and
+    /// each element's run of equal keys, numbered densely over the whole column.
+    pub fn sort_by(&mut self, x: V) -> Option<V> {
+        let ends = self.ends_of(x.0);
+        let e = self.elems_of(x.0);
+        let pair = { self.hdrs[e].refs += 1; V(e) };
+        let (k, v) = self.unpair(pair);
+        let labels = row_labels(&ends);
+        let (perm, starts) = self.sort_by_key(&labels, k.0)?;
+        let mut run = -1i64;
+        let runs: Vec<i64> = starts.iter().map(|&s| { if s { run += 1; } run }).collect();
+        let zeros = vec![0; perm.len()];
+        let sk = self.gather_copy(&[&k], &zeros, &perm);
+        let sv = self.gather(&[&v], &zeros, &perm);
+        self.release(k);
+        self.release(v);
+        self.release(x);
+        let r = self.leaf(ColData::i64(runs));
+        let p = self.prod([sk, sv, r]);
+        Some(self.list_with(ends, p))
+    }
+
+    /// Each row's first `k` elements in sorted order.
+    pub fn sort_limit(&mut self, x: V, k: usize) -> Option<V> {
+        let ends = self.ends_of(x.0);
+        let e = self.elems_of(x.0);
+        let labels = row_labels(&ends);
+        let (perm, _) = self.sort_by_key(&labels, e)?;
+        // The sort keeps each row's elements in the row's place, so a row's first k sorted
+        // elements are the first k of its span of the permutation.
+        let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
+        let mut a = 0;
+        for &z in &ends {
+            keep.extend_from_slice(&perm[a..(a + k).min(z)]);
+            out.push(keep.len());
+            a = z;
+        }
+        let eh = { self.hdrs[e].refs += 1; V(e) };
+        let g = self.gather(&[&eh], &vec![0; keep.len()], &keep);
+        self.release(eh);
+        self.release(x);
+        Some(self.list_with(out, g))
+    }
+
+    /// `List<X>` → a mask: 1 at each row's first element and wherever an element differs from
+    /// the one before it.
+    pub fn adjacent(&mut self, x: V) -> V {
+        let ends = self.ends_of(x.0);
+        let e = self.elems_of(x.0);
+        let n = *ends.last().unwrap_or(&0);
+        let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|i| (i - 1, i)).unzip();
+        let s = self.signs(e, e, &prev, &cur);
+        let mut mask = vec![1u8; n];
+        for (i, s) in s.into_iter().enumerate() { mask[i + 1] = (s != 0) as u8; }
+        for &z in &ends { if z < n { mask[z] = 1; } }
+        self.release(x);
+        let col = self.leaf(ColData::u8(mask));
+        self.list_with(ends, col)
+    }
+
+    /// `(needles, haystack)`, both lists: each needle's equal range `(lo, hi)` in its row of the
+    /// sorted haystack, as positions in that row.
+    pub fn find(&mut self, x: V) -> Option<V> {
+        let (nd, hs) = self.unpair(x);
+        let (ne, he) = (self.ends_of(nd.0), self.ends_of(hs.0));
+        let (nel, hel) = (self.elems_of(nd.0), self.elems_of(hs.0));
+        let (mut nc, mut hc) = (Vec::new(), Vec::new());
+        self.key_cols(nel, &mut nc)?;
+        self.key_cols(hel, &mut hc)?;
+        let cmp = |i: usize, j: usize| nc.iter().zip(&hc).map(|(a, b)| a.cmp_with(i, b, j)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
+        let (mut lo, mut hi) = (Vec::new(), Vec::new());
+        let mut a = 0;
+        for (r, &z) in ne.iter().enumerate() {
+            let (h0, h1) = (if r == 0 { 0 } else { he[r - 1] }, he[r]);
+            let row: Vec<usize> = (h0..h1).collect();
+            for i in a..z {
+                lo.push(row.partition_point(|&j| cmp(i, j).is_gt()) as i64);
+                hi.push(row.partition_point(|&j| cmp(i, j).is_ge()) as i64);
+            }
+            a = z;
+        }
+        self.release(nd);
+        self.release(hs);
+        let (l, h) = (self.leaf(ColData::i64(lo)), self.leaf(ColData::i64(hi)));
+        let p = self.prod([l, h]);
+        Some(self.list_with(ne, p))
+    }
+
+    /// The content hash of each row, identical to corgi's: leaves by their words, products field
+    /// by field, sums tag then payload, lists by length and elements (lists of leaves as bytes
+    /// or words, through foldhash).
+    pub fn hash_rows(&mut self, x: V) -> V {
+        let h = self.hash_node(x.0);
+        self.release(x);
+        self.leaf(ColData::i64(h.into_iter().map(|w| w as i64).collect()))
+    }
+
+    fn hash_node(&mut self, n: usize) -> Vec<u64> {
+        self.flat_node(n);
+        let rows = self.hdrs[n].rows;
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { .. } => self.leaf_words(n).into_iter().map(mix64).collect(),
+            NodeKind::Prod { n: 0, .. } => vec![UNIT; rows],
+            NodeKind::Prod { start, n: k } => {
+                let mut acc = vec![PROD; rows];
+                for i in 0..k {
+                    let c = self.kids[start + i];
+                    let hs = if matches!(self.hdrs[c].kind, NodeKind::Prod { n: 0, .. }) { vec![UNIT; rows] } else { self.hash_node(c) };
+                    for (a, x) in acc.iter_mut().zip(hs) { *a = combine(*a, x); }
+                }
+                acc
+            }
+            NodeKind::Sum { start, n: k, .. } => {
+                let lanes: Vec<Vec<u64>> = (0..k).map(|l| self.hash_node(self.kids[start + l])).collect();
+                (0..rows).map(|r| { let (t, o) = self.lane_at(n, r); combine(combine(SUM, t as u64), lanes[t][o]) }).collect()
+            }
+            NodeKind::List { elems, .. } => {
+                let ends = self.ends_of(n);
+                self.flat_node(elems);
+                if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
+                    let bytes_storage = col != NONE && matches!(self.col(col), ColRef::U8(_));
+                    let words = self.leaf_words(elems);
+                    let mut buf = Vec::new();
+                    let mut a = 0;
+                    ends.iter().map(|&z| {
+                        let row = &words[a..z];
+                        a = z;
+                        let is_bytes = bytes_storage || row.iter().all(|&x| x <= 255);
+                        buf.clear();
+                        if is_bytes { buf.extend(row.iter().map(|&x| x as u8)); } else { buf.extend(row.iter().flat_map(|&x| x.to_le_bytes())); }
+                        foldhash::hash(&buf, if is_bytes { LIST } else { WORDS })
+                    }).collect()
+                } else {
+                    let ch = self.hash_node(elems);
+                    let mut a = 0;
+                    ends.iter().map(|&z| { let h = ch[a..z].iter().fold(combine(LIST, (z - a) as u64), |p, &x| combine(p, x)); a = z; h }).collect()
+                }
+            }
+            NodeKind::Select { .. } => unreachable!("resolved above"),
+        }
+    }
+
+    /// A leaf's elements as the words corgi hashes: integers as their bits, floats by their keys.
+    fn leaf_words(&self, n: usize) -> Vec<u64> {
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { col, .. } if col == NONE => Vec::new(),
+            NodeKind::Leaf { col, .. } => match self.col(col) {
+                ColRef::I64(s) => s.iter().map(|&x| x as u64).collect(),
+                ColRef::U8(s) => s.iter().map(|&x| x as u64).collect(),
+                ColRef::F64(s) => s.iter().map(|&x| key(x)).collect(),
+            },
+            k => panic!("a leaf expected, found {k:?}"),
+        }
+    }
+}
+
+// corgi's hash constants (`src/hash.rs`): they pin the content ids.
+const PROD: u64 = 0x243f_6a88_85a3_08d3;
+const SUM: u64 = 0x1319_8a2e_0370_7344;
+const LIST: u64 = 0xa409_3822_299f_31d0;
+const UNIT: u64 = 0x082e_fa98_ec4e_6c89;
+const WORDS: u64 = 0x4528_21e6_38d0_1377;
+const K: u64 = 0x9e37_79b9_7f4a_7c15;
+
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn combine(acc: u64, x: u64) -> u64 { (acc ^ mix64(x)).wrapping_mul(K) }
+
+/// Each element's row, from the row ends.
+fn row_labels(ends: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(*ends.last().unwrap_or(&0));
+    let mut a = 0;
+    for (r, &z) in ends.iter().enumerate() { out.extend(std::iter::repeat_n(r, z - a)); a = z; }
+    out
+}
+
+/// Pack lanes into as few `u64` words per row as their value ranges allow, most significant
+/// lane first: each lane takes the bits of `max - min`. Returns the words, row-major.
+fn pack(lanes: &[&[u64]], n: usize) -> Vec<Vec<u64>> {
+    // (lane, min, bits) for each lane that varies.
+    let mut fields = Vec::new();
+    for l in lanes {
+        let (lo, hi) = l.iter().fold((u64::MAX, 0), |(a, b), &x| (a.min(x), b.max(x)));
+        if n == 0 || lo == hi { continue; }
+        fields.push((l, lo, 64 - (hi - lo).leading_zeros()));
+    }
+    // Words, filled from the most significant end; a lane wider than what is left starts a word.
+    let mut words: Vec<Vec<u64>> = Vec::new();
+    let mut used = 64;
+    for (l, lo, bits) in fields {
+        if used + bits > 64 { words.push(vec![0; n]); used = 0; }
+        let w = words.last_mut().unwrap();
+        let shift = 64 - used - bits;
+        for (o, &x) in w.iter_mut().zip(l.iter()) { *o |= (x - lo) << shift; }
+        used += bits;
+    }
+    words
+}
+
+/// A stable order of rows by their packed words (most significant word first): a least
+/// significant digit radix sort over the bytes that vary.
+fn radix_perm(words: &[Vec<u64>], n: usize) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut next = vec![0usize; n];
+    for w in words.iter().rev() {
+        let (or, and) = w.iter().fold((0u64, u64::MAX), |(o, a), &x| (o | x, a & x));
+        let varies = or ^ and;
+        for byte in 0..8 {
+            if (varies >> (8 * byte)) & 0xff == 0 { continue; }
+            let mut counts = [0usize; 257];
+            for &i in &perm { counts[((w[i] >> (8 * byte)) & 0xff) as usize + 1] += 1; }
+            for b in 0..256 { counts[b + 1] += counts[b]; }
+            for &i in &perm {
+                let b = ((w[i] >> (8 * byte)) & 0xff) as usize;
+                next[counts[b]] = i;
+                counts[b] += 1;
+            }
+            std::mem::swap(&mut perm, &mut next);
+        }
+    }
+    perm
+}

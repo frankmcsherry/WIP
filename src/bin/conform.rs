@@ -102,6 +102,7 @@ fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Inject(t, shapes) => Op::Inject(*t, shapes.iter().map(|s| s.as_ref().map(flat_shape).unwrap_or(FShape::Prod(vec![]))).collect()),
             COp::Branch(n) => Op::Branch(*n),
             COp::Unwrap => Op::Unwrap,
+            COp::Hash => Op::Hash,
             COp::Pattern(_) => Op::Id,
             COp::Ref => Op::Ref,
             COp::Clone => Op::Clone,
@@ -135,6 +136,10 @@ fn op_of(op: &NumOp) -> Result<Op, String> {
             CmpOp::Max => Op::Bin(Bin::Max),
             CmpOp::MinImm(k) => Op::BinK(Bin::Min, num(k), false),
             CmpOp::MaxImm(k) => Op::BinK(Bin::Max, num(k), false),
+            CmpOp::SortBy => Op::SortBy,
+            CmpOp::SortLimit(k) => Op::SortLimit(*k),
+            CmpOp::Adjacent => Op::Adjacent,
+            CmpOp::Find => Op::Find,
             other => return Err(format!("{other:?}")),
         },
         NumOp::Text(t) => match t {
@@ -345,7 +350,7 @@ fn cases() -> Vec<(&'static str, &'static str, Shape)> {
         ("dedup", "input dedup", list(ints())),
         ("group", "input group", list(ii())),
         ("adjacent", "input adjacent", list(ints())),
-        ("find", "input find", pair(list(ints()), list(ints()))),
+        ("find", "let (n, h) = input in (n, h sort) find", pair(list(ints()), list(ints()))),
         ("hash", "input hash", ii()),
         ("hash-group", "input map (w -> (w, ())) hash_group map ((k, rows) -> (k clone, rows len)) sort", list(ints())),
     ]
