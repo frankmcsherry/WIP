@@ -1,0 +1,258 @@
+//! Family 2: kernels that move rows. Each works out positions from a mask, row ends, or tags,
+//! and hands them to the arena's gather ([`Heap::gather`]).
+
+use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, V};
+
+/// The family's ops, as programs name them.
+#[derive(Clone, Debug)]
+pub enum MoveOp {
+    Filter,
+    Append,
+    CapList,
+    CapSum,
+    /// Positions read in each row's list.
+    Gather,
+    /// `range` then `gather`, without writing the positions.
+    GatherRange,
+    Branch(usize),
+    Unwrap,
+}
+
+impl<'a> Heap<'a> {
+    /// Apply one of the family's ops.
+    pub fn apply_move(&mut self, op: &MoveOp, x: V) -> V {
+        match op {
+            MoveOp::Filter => self.filter(x),
+            MoveOp::Append => self.append(x),
+            MoveOp::CapList => self.cap_list(x),
+            MoveOp::CapSum => self.cap_sum(x),
+            MoveOp::Gather => self.gather_in(x),
+            MoveOp::GatherRange => self.gather_range(x),
+            MoveOp::Branch(n) => self.branch(x, *n),
+            MoveOp::Unwrap => self.unwrap(x),
+        }
+    }
+
+    /// `List<(mask, X)>` → `List<X>`: the elements whose mask is set.
+    pub fn filter(&mut self, x: V) -> V {
+        let e = self.elems_of(x.0);
+        let pair = self.handle(e);
+        let (mask, vals) = self.unpair(pair);
+        let m = self.mask(&mask);
+        self.release(mask);
+        // Branch-free compress: every position is written, and the count advances only when
+        // its mask is set, so a random mask costs no mispredictions.
+        let mut keep = vec![0usize; m.len()];
+        let mut n = 0;
+        for (i, &b) in m.iter().enumerate() { keep[n] = i; n += b as usize; }
+        keep.truncate(n);
+        // Each row's end in `keep`: the running count of set bits at the row's end.
+        let ends = self.ends(x.0);
+        let mut out = Vec::with_capacity(ends.rows());
+        let (mut a, mut c) = (0, 0);
+        for z in ends.iter() { c += m[a..z].iter().filter(|&&b| b).count(); out.push(c); a = z; }
+        let g = self.gather(&[&vals], &vec![0; keep.len()], &keep);
+        self.release(vals);
+        self.release(x);
+        self.list_with(out, g)
+    }
+
+    /// `(List<X>, List<X>, ..)` → `List<X>`: each row the concatenation of the lists' rows.
+    pub fn append(&mut self, x: V) -> V {
+        self.flat(&x);
+        let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("append of a non-product") };
+        let lists: Vec<usize> = self.kids[start..start + n].to_vec();
+        let elems: Vec<usize> = lists.iter().map(|&l| self.elems_of(l)).collect();
+        let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
+        let rows = self.hdrs[x.0].rows;
+        let spans = rows * n;
+        let (mut tags, mut sa, mut sz, mut out) = (Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(rows));
+        let mut acc = 0;
+        for r in 0..rows {
+            for (f, e) in ends.iter().enumerate() {
+                let (a, z) = (e.start(r), e.end(r));
+                tags.push(f);
+                sa.push(a);
+                sz.push(z);
+                acc += z - a;
+            }
+            out.push(acc);
+        }
+        let g = self.gather_spans(&elems, &tags, &sa, &sz);
+        self.release(x);
+        self.list_with(out, V(g))
+    }
+
+    /// `(X, List<Y>)` → `List<(X, Y)>`: each element paired with its row's `X`, which is routed
+    /// rather than copied when it is not a leaf.
+    pub fn cap_list(&mut self, x: V) -> V {
+        let (ctx, list) = self.unpair(x);
+        let e = self.elems_of(list.0);
+        let owner = owners(self.ends(list.0));
+        let c = self.gather(&[&ctx], &vec![0; owner.len()], &owner);
+        self.release(ctx);
+        let e = self.handle(e);
+        let p = self.prod([c, e]);
+        let out = self.list_like(list.0, p);
+        self.release(list);
+        out
+    }
+
+    /// `(X, {A | B | ..})` → `{(X, A) | (X, B) | ..}`: each lane paired with its rows' `X`, which
+    /// is routed rather than copied when it is not a leaf. The tags are shared, unchanged.
+    pub fn cap_sum(&mut self, x: V) -> V {
+        let (ctx, sum) = self.unpair(x);
+        self.flat(&sum);
+        let NodeKind::Sum { start, n, .. } = self.hdrs[sum.0].kind else { panic!("cap_sum of a non-sum") };
+        let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
+        // Lane `l`'s row `o` is the row tagged `l` at offset `o`; a lane row no row reaches is a miss.
+        let (tags, offs) = self.tag_columns(sum.0);
+        let mut at: Vec<Vec<usize>> = lanes.iter().map(|&l| vec![MISS; self.hdrs[l].rows]).collect();
+        for (i, (&t, &o)) in tags.iter().zip(&offs).enumerate() { at[t][o] = i; }
+        let mut out = Vec::with_capacity(n);
+        for (&l, at) in lanes.iter().zip(&at) {
+            let c = self.gather(&[&ctx], &vec![0; at.len()], at);
+            let lane = self.handle(l);
+            out.push(self.prod([c, lane]));
+        }
+        self.release(ctx);
+        let s = self.sum_like(sum.0, out);
+        self.release(sum);
+        s
+    }
+
+    /// Each row's positions `p` (any shape whose leaves are integers) read in that row's list:
+    /// the result has `p`'s shape with each position replaced by its element. A position outside
+    /// its row is a miss.
+    pub fn gather_in(&mut self, x: V) -> V {
+        let (p, list) = self.unpair(x);
+        let (e, spans) = self.row_spans(list.0);
+        let rows: Vec<usize> = (0..spans.len()).collect();
+        let out = self.gather_at(p.0, &rows, &spans, e);
+        self.release(p);
+        self.release(list);
+        V(out)
+    }
+
+    /// `((lo, hi), List<X>)` → `List<X>`: each row's elements at positions `lo .. hi` of its row
+    /// (empty when `hi <= lo`); a position outside the row is a miss. Without misses the rows are
+    /// copied as spans; with them, position by position.
+    pub fn gather_range(&mut self, x: V) -> V {
+        let (range, list) = self.unpair(x);
+        let (lo, hi) = self.unpair(range);
+        // Rows read through a route over the list, so a list captured by `ref` is not copied.
+        let (e, rows) = self.row_spans(list.0);
+        let (spans, out) = {
+            let (l, h) = (self.ints(&lo), self.ints(&hi));
+            let mut spans: Vec<(i64, i64, usize)> = Vec::with_capacity(l.len());
+            let (mut out, mut total) = (Vec::with_capacity(l.len()), 0);
+            for (r, (&a, &z)) in l.iter().zip(h.iter()).enumerate() {
+                let z = z.max(a);
+                spans.push((a, z, r));
+                total += (z - a) as usize;
+                out.push(total);
+            }
+            let inside = spans.iter().all(|&(a, z, r)| a >= 0 && z as usize <= rows[r].1 - rows[r].0);
+            let spans = spans.into_iter().map(|(a, z, r)| (rows[r].0 as i64 + a, rows[r].0 as i64 + z, r, rows[r].0, rows[r].1));
+            (if inside { Ok(spans.map(|(a, z, ..)| (a as usize, z as usize)).collect::<Vec<_>>()) } else { Err(spans.collect::<Vec<_>>()) }, out)
+        };
+        self.release(lo);
+        self.release(hi);
+        let g = match spans {
+            Ok(spans) => {
+                let (sa, sz): (Vec<usize>, Vec<usize>) = spans.into_iter().unzip();
+                V(self.gather_spans(&[e], &vec![0; sa.len()], &sa, &sz))
+            }
+            Err(spans) => {
+                let mut at = Vec::with_capacity(*out.last().unwrap_or(&0));
+                for (a, z, _, s, t) in spans { at.extend((a..z).map(|p| if p >= s as i64 && p < t as i64 { p as usize } else { MISS })); }
+                let eh = self.handle(e);
+                let g = self.gather(&[&eh], &vec![0; at.len()], &at);
+                self.release(eh);
+                g
+            }
+        };
+        self.release(list);
+        self.list_with(out, g)
+    }
+
+    /// Positions node `p`, whose row `i` belongs to row `owner[i]` of the haystack: elements `e`,
+    /// row `r` at `spans[r]`.
+    fn gather_at(&mut self, p: usize, owner: &[usize], spans: &[(usize, usize)], e: usize) -> usize {
+        self.flat_node(p);
+        match self.hdrs[p].kind {
+            NodeKind::Leaf { .. } => {
+                let pos = self.ints(&V(p));
+                let abs: Vec<usize> = pos.iter().zip(owner).map(|(&q, &r)| {
+                    let (a, z) = spans[r];
+                    if q >= 0 && (q as usize) < z - a { a + q as usize } else { MISS }
+                }).collect();
+                let g = self.gather(&[&V(e)], &vec![0; abs.len()], &abs);
+                g.0
+            }
+            NodeKind::Prod { start, n } => {
+                let mut fs = Vec::with_capacity(n);
+                for i in 0..n { let k = self.kids[start + i]; fs.push(V(self.gather_at(k, owner, spans, e))); }
+                if fs.is_empty() { self.unit(owner.len()).0 } else { self.prod(fs).0 }
+            }
+            NodeKind::List { elems, .. } => {
+                let inner: Vec<usize> = owners(self.ends(p)).into_iter().map(|i| owner[i]).collect();
+                let g = self.gather_at(elems, &inner, spans, e);
+                self.list_like(p, V(g)).0
+            }
+            NodeKind::Sum { start, n, .. } => {
+                // Each lane's rows keep their owners: lane row `o` of lane `t` is the row tagged
+                // `t` at offset `o`. A lane row no row reaches is read against row 0's haystack,
+                // and nothing reads it.
+                let (tags, offs) = self.tag_columns(p);
+                let mut owners: Vec<Vec<usize>> = (0..n).map(|l| vec![0; self.hdrs[self.kids[start + l]].rows]).collect();
+                for (i, (&t, &o)) in tags.iter().zip(&offs).enumerate() { owners[t][o] = owner[i]; }
+                let mut lanes = Vec::with_capacity(n);
+                for (l, owners) in owners.iter().enumerate() { lanes.push(V(self.gather_at(self.kids[start + l], owners, spans, e))); }
+                self.sum_like(p, lanes).0
+            }
+            k => panic!("gather: positions of {k:?}"),
+        }
+    }
+
+    /// `(X, tags)` → a sum of `n` lanes of `X`: row `i` goes to lane `tags[i]`; a tag past the
+    /// last lane, or negative, goes to the last.
+    pub fn branch(&mut self, x: V, n: usize) -> V {
+        let (data, tags) = self.unpair(x);
+        let last = n.saturating_sub(1) as u64;
+        let t: Vec<usize> = self.ints(&tags).iter().map(|&t| (t as u64).min(last) as usize).collect();
+        self.release(tags);
+        // One pass: each row's offset in its lane, and each lane's rows.
+        let mut rows_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let offs: Vec<i64> = t.iter().enumerate().map(|(i, &l)| { rows_of[l].push(i); (rows_of[l].len() - 1) as i64 }).collect();
+        let mut lanes = Vec::with_capacity(n);
+        for rows in &rows_of { lanes.push(self.gather(&[&data], &vec![0; rows.len()], rows)); }
+        self.release(data);
+        self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs }, lanes)
+    }
+
+    /// A sum whose lanes all have one shape → that shape, each row read from its lane.
+    pub fn unwrap(&mut self, x: V) -> V {
+        self.flat(&x);
+        let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("unwrap of a non-sum") };
+        let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
+        // Every row in one lane: the lane is the answer.
+        if let Some(tag) = self.const_tag(x.0) {
+            let l = self.handle(lanes[tag]);
+            self.release(x);
+            return l;
+        }
+        let (tags, offs) = self.tag_columns(x.0);
+        let out = self.gather_nodes(&lanes, &tags, &offs);
+        self.release(x);
+        V(out)
+    }
+}
+
+/// Each element's row.
+pub(crate) fn owners(ends: Ends) -> Vec<usize> {
+    let mut out = Vec::with_capacity(ends.total());
+    let mut a = 0;
+    for (r, z) in ends.iter().enumerate() { out.extend(std::iter::repeat_n(r, z - a)); a = z; }
+    out
+}

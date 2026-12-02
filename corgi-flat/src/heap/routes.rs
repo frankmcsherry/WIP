@@ -1,0 +1,102 @@
+//! Routes: a node that names rows of another node instead of holding them
+//! ([`NodeKind::Select`]). A gather from one non-leaf source makes one; ops that do not look
+//! through routes resolve them in place with [`Heap::flat`], which is a gather.
+
+use crate::col::{ColData, ColRef, Kind};
+use crate::heap::{Header, Heap, NodeKind, Slot, NONE, V};
+
+impl<'a> Heap<'a> {
+    /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
+    /// For ops that can work through a route rather than have it resolved.
+    pub fn peek(&self, v: &V) -> Option<(usize, usize)> {
+        match self.hdrs[v.0].kind { NodeKind::Select { base, positions } => Some((base, positions)), _ => None }
+    }
+
+    /// Make `v` a plain node, resolving a route into a copy of the rows it names. The copy
+    /// replaces the route's header in place, so every holder of `v` sees it and later reads
+    /// do not resolve again. Ops that do not look through routes call this first.
+    pub fn flat(&mut self, v: &V) { self.flat_node(v.0) }
+
+    pub(crate) fn flat_node(&mut self, n: usize) {
+        let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
+        let offs = self.positions_of(positions);
+        let m = self.gather_nodes(&[base], &vec![0; offs.len()], &offs);
+        // The copy's header moves into the route's slot; its own slot is left unreachable.
+        self.hdrs[n].kind = self.hdrs[m].kind;
+        self.hdrs[m] = Header { rows: 0, refs: 0, kind: NodeKind::Prod { start: 0, n: 0 } };
+        self.release_node(base);
+        self.release_node(positions);
+    }
+
+    /// Rows `positions` of node `base`, as a new node (count 1): a route, or for a leaf a copy.
+    /// A route of a route composes, so routes never chain. `positions` is an `i64` leaf; the
+    /// new route takes its own reference to it, and to `base`.
+    pub(crate) fn route(&mut self, base: usize, positions: usize) -> usize {
+        let rows = self.hdrs[positions].rows;
+        match self.hdrs[base].kind {
+            NodeKind::Leaf { .. } => {
+                let offs = self.positions_of(positions);
+                self.gather_nodes(&[base], &vec![0; rows], &offs)
+            }
+            NodeKind::Select { base: b, positions: inner } => {
+                // The composed positions: the inner route's positions, read at these. A miss in
+                // either stays a miss.
+                let (outer, inner_at) = (self.positions_of(positions), self.positions_of(inner));
+                let at: Vec<i64> = outer.iter().map(|&p| inner_at.get(p).map_or(-1, |&q| q as i64)).collect();
+                let composed = self.push_leaf_i64(at);
+                self.hdrs[b].refs += 1;
+                self.push(rows, NodeKind::Select { base: b, positions: composed })
+            }
+            _ => {
+                self.hdrs[base].refs += 1;
+                self.hdrs[positions].refs += 1;
+                self.push(rows, NodeKind::Select { base, positions })
+            }
+        }
+    }
+
+    /// Rows `positions` (an integer leaf, a miss -1) of `base`: a route, or for a leaf a copy.
+    pub fn route_to(&mut self, base: &V, positions: &V) -> V {
+        if !self.routes {
+            let offs = self.positions_of(positions.0);
+            return self.gather_copy(&[base], &vec![0; offs.len()], &offs);
+        }
+        V(self.route(base.0, positions.0))
+    }
+
+    pub(crate) fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {
+        let rows = xs.len();
+        let col = self.push_col(Slot::Local(ColData::i64(xs)));
+        self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 })
+    }
+
+    pub(crate) fn positions_of(&self, positions: usize) -> Vec<usize> {
+        let NodeKind::Leaf { col, .. } = self.hdrs[positions].kind else { unreachable!("positions are a leaf") };
+        if col == NONE { return Vec::new(); }
+        self.col(col).map_ints(|p| p as usize)
+    }
+
+    /// Route `positions`, as stored (affine for a constant row): a miss is -1, which reads back
+    /// as `MISS` through `as usize`.
+    pub(crate) fn positions(&self, positions: usize) -> ColRef<'_> {
+        match self.hdrs[positions].kind {
+            NodeKind::Leaf { col, .. } if col != NONE => self.col(col),
+            _ => ColRef::I64(&[]),
+        }
+    }
+
+    /// A list's rows as spans of an elements node, read through a route rather than resolving
+    /// it: the elements, and each row's `(start, end)` in them. A routed list's rows are its
+    /// base's rows at the route's positions (a miss is an empty row), so no element moves.
+    pub(crate) fn row_spans(&mut self, list: usize) -> (usize, Vec<(usize, usize)>) {
+        if let NodeKind::Select { base, positions } = self.hdrs[list].kind {
+            let NodeKind::List { elems, .. } = self.hdrs[base].kind else { panic!("a list expected") };
+            let (b, at) = (self.ends(base), self.positions(positions));
+            let spans = (0..at.len()).map(|i| { let p = at.int(i) as usize; if p < b.rows() { (b.start(p), b.end(p)) } else { (0, 0) } }).collect();
+            return (elems, spans);
+        }
+        let e = self.elems_of(list);
+        let ends = self.ends(list);
+        (e, (0..ends.rows()).map(|r| (ends.start(r), ends.end(r))).collect())
+    }
+}
