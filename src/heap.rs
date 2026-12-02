@@ -291,24 +291,24 @@ impl<'a> Heap<'a> {
     }
 
     /// Give up a handle. Headers whose count reaches zero release their children and columns.
-    pub fn release(&mut self, v: V) {
-        let mut stack = Vec::new();
-        stack.push(v.0);
-        while let Some(n) = stack.pop() {
-            let r = &mut self.hdrs[n].refs;
-            *r -= 1;
-            if *r > 0 { continue; }
-            match self.hdrs[n].kind {
-                NodeKind::Leaf { col, .. } => self.release_col(col),
-                NodeKind::Prod { start, n, .. } => stack.extend_from_slice(&self.kids[start..(start + n)]),
-                NodeKind::List { bounds, elems, .. } => {
-                    if let Bounds::Ends { col } = bounds { self.release_col(col); }
-                    stack.push(elems);
-                }
-                NodeKind::Sum { tags, start, n, .. } => {
-                    if let Tags::Column { tags, offs } = tags { self.release_col(tags); self.release_col(offs); }
-                    stack.extend_from_slice(&self.kids[start..(start + n)]);
-                }
+    pub fn release(&mut self, v: V) { self.release_node(v.0) }
+
+    /// One decrement; at zero, release the node's columns and children. Recursion is as deep as
+    /// the value's type, so it needs no stack of its own.
+    fn release_node(&mut self, n: usize) {
+        let r = &mut self.hdrs[n].refs;
+        *r -= 1;
+        if *r > 0 { return; }
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { col, .. } => self.release_col(col),
+            NodeKind::Prod { start, n } => for i in start..start + n { self.release_node(self.kids[i]) },
+            NodeKind::List { bounds, elems } => {
+                if let Bounds::Ends { col } = bounds { self.release_col(col); }
+                self.release_node(elems);
+            }
+            NodeKind::Sum { tags, start, n } => {
+                if let Tags::Column { tags, offs } = tags { self.release_col(tags); self.release_col(offs); }
+                for i in start..start + n { self.release_node(self.kids[i]) }
             }
         }
     }
@@ -362,6 +362,121 @@ impl<'a> Heap<'a> {
         out.extend(self.leaf_i64s(&v).iter().map(|x| x + k));
         self.release(v);
         (self.leaf(ColData::i64(out)), false)
+    }
+
+    // ---- kernels for the evaluator -----------------------------------------------------------
+
+    /// A pair's two fields, consuming the pair's handle. Each field keeps the pair's uniqueness.
+    pub fn unpair(&mut self, v: V) -> (V, V) {
+        let NodeKind::Prod { start, n: 2 } = self.hdrs[v.0].kind else { panic!("unpair of a non-pair") };
+        let (a, b) = (self.kids[start], self.kids[start + 1]);
+        self.hdrs[a].refs += 1;
+        self.hdrs[b].refs += 1;
+        self.release(v);
+        (V(a), V(b))
+    }
+
+    /// `f(x)` for each element of an `i64` leaf: in place when the leaf is unique, else into a
+    /// new column.
+    pub fn map_i64(&mut self, v: V, f: impl Fn(i64) -> i64) -> V {
+        if let Some(xs) = self.leaf_i64s_mut(&v) {
+            for x in xs.iter_mut() { *x = f(*x); }
+            return v;
+        }
+        let out: Vec<i64> = self.leaf_i64s(&v).iter().map(|&x| f(x)).collect();
+        self.release(v);
+        self.leaf(ColData::i64(out))
+    }
+
+    /// `f(x, y)` element by element over two `i64` leaves of one length: into `x` in place when
+    /// it is unique and not the same column as `y`, else into a new column.
+    pub fn zip_i64(&mut self, x: V, y: V, f: impl Fn(i64, i64) -> i64) -> V {
+        let (cx, cy) = (self.leaf_col(&x), self.leaf_col(&y));
+        if cx != NONE && cx != cy && self.leaf_i64s_mut(&x).is_some() {
+            // Lift x's slot out of the vector, so y's column can be read while x's is written.
+            let mut slot = std::mem::replace(&mut self.cols[cx], Slot::Dead);
+            {
+                let ys = self.leaf_i64s(&y);
+                let xs: &mut [i64] = match &mut slot {
+                    Slot::Local(d) => d.i64s_mut(),
+                    Slot::Shared(a) => Arc::get_mut(a).expect("checked unique").i64s_mut(),
+                    Slot::Borrowed(Lane::I64(s)) => s,
+                    _ => unreachable!("checked writable"),
+                };
+                for (a, &b) in xs.iter_mut().zip(ys) { *a = f(*a, b); }
+            }
+            self.cols[cx] = slot;
+            self.release(y);
+            return x;
+        }
+        let out: Vec<i64> = self.leaf_i64s(&x).iter().zip(self.leaf_i64s(&y)).map(|(&a, &b)| f(a, b)).collect();
+        self.release(x);
+        self.release(y);
+        self.leaf(ColData::i64(out))
+    }
+
+    fn leaf_col(&self, v: &V) -> usize {
+        match self.hdrs[v.0].kind { NodeKind::Leaf { col, .. } => col, k => panic!("not a leaf: {k:?}") }
+    }
+
+    /// Each list row's length, as an `i64` leaf, consuming the list.
+    pub fn len(&mut self, v: V) -> V {
+        let NodeKind::List { bounds, .. } = self.hdrs[v.0].kind else { panic!("len of a non-list") };
+        let rows = self.hdrs[v.0].rows;
+        let out: Vec<i64> = match bounds {
+            Bounds::Stride { k } => vec![k as i64; rows],
+            Bounds::Ends { col } => {
+                let e = self.col(col).i64s();
+                let mut prev = 0;
+                e.iter().map(|&x| { let d = x - prev; prev = x; d }).collect()
+            }
+        };
+        self.release(v);
+        self.leaf(ColData::i64(out))
+    }
+
+    /// Each list row's sum, for a list of `i64`, as an `i64` leaf, consuming the list.
+    pub fn fold_add(&mut self, v: V) -> V {
+        let NodeKind::List { bounds, elems } = self.hdrs[v.0].kind else { panic!("fold_add of a non-list") };
+        let rows = self.hdrs[v.0].rows;
+        let xs = match self.hdrs[elems].kind {
+            NodeKind::Leaf { col, kind: Kind::I64 } => if col == NONE { &[][..] } else { self.col(col).i64s() },
+            k => panic!("fold_add of a list of {k:?}"),
+        };
+        let out: Vec<i64> = match bounds {
+            Bounds::Stride { k } if k > 0 => xs.chunks_exact(k).map(|c| c.iter().sum()).collect(),
+            Bounds::Stride { .. } => vec![0; rows],
+            Bounds::Ends { col } => {
+                let e = self.col(col).i64s();
+                let mut lo = 0;
+                e.iter().map(|&hi| { let s = xs[lo..hi as usize].iter().sum(); lo = hi as usize; s }).collect()
+            }
+        };
+        self.release(v);
+        self.leaf(ColData::i64(out))
+    }
+
+    /// A list with `f` applied to its elements, consuming the list. `f` runs once, on the whole
+    /// element column. A unique list is rewritten in place (its bounds stay where they are); a
+    /// shared one gets a new header, with its row ends copied.
+    pub fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> V) -> V {
+        let NodeKind::List { bounds, elems } = self.hdrs[v.0].kind else { panic!("map_elems of a non-list") };
+        let rows = self.hdrs[v.0].rows;
+        if self.hdrs[v.0].refs == 1 {
+            // The list's slot hands its count to the elements' handle, and takes the result's.
+            let out = f(self, V(elems));
+            self.hdrs[v.0].kind = NodeKind::List { bounds, elems: out.0 };
+            return v;
+        }
+        let bounds = match bounds {
+            Bounds::Stride { k } => BoundsIn::Stride { k, rows },
+            Bounds::Ends { col } => BoundsIn::Ends(ColData::i64(self.col(col).i64s().to_vec()).into()),
+        };
+        self.hdrs[elems].refs += 1;
+        let out = f(self, V(elems));
+        let w = self.list(bounds, out);
+        self.release(v);
+        w
     }
 
     // ---- gather -----------------------------------------------------------------------------
@@ -766,6 +881,25 @@ impl<'a> Heap<'a> {
 
     // ---- inspection, for tests -----------------------------------------------------------------
 
+    /// The whole value as plain vectors, for comparing results.
+    pub fn plain(&self, v: &V) -> Plain { self.plain_of(v.0) }
+    fn plain_of(&self, n: usize) -> Plain {
+        let h = self.hdrs[n];
+        match h.kind {
+            NodeKind::Leaf { col, kind: Kind::I64 } => Plain::Ints(if col == NONE { Vec::new() } else { self.col(col).i64s().to_vec() }),
+            NodeKind::Leaf { col, kind: Kind::U8 } => Plain::Ints(if col == NONE { Vec::new() } else { self.col(col).u8s().iter().map(|&b| b as i64).collect() }),
+            NodeKind::Prod { start, n } => Plain::Tuple(self.kids[start..start + n].iter().map(|&k| self.plain_of(k)).collect()),
+            NodeKind::List { bounds, elems } => {
+                let ends = match bounds {
+                    Bounds::Stride { k } => (1..=h.rows).map(|i| i * k).collect(),
+                    Bounds::Ends { col } => self.col(col).i64s().iter().map(|&e| e as usize).collect(),
+                };
+                Plain::List(ends, Box::new(self.plain_of(elems)))
+            }
+            NodeKind::Sum { .. } => panic!("plain: sums are not compared"),
+        }
+    }
+
     /// Row `i` of `v`, as text.
     pub fn show_row(&self, v: &V, i: usize) -> String {
         let mut s = String::new();
@@ -797,6 +931,14 @@ impl<'a> Heap<'a> {
             }
         }
     }
+}
+
+/// A value as plain vectors: integer columns, lists as row ends and elements, and tuples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plain {
+    Ints(Vec<i64>),
+    List(Vec<usize>, Box<Plain>),
+    Tuple(Vec<Plain>),
 }
 
 /// The shapes the spike needs.

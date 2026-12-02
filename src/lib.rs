@@ -5,6 +5,7 @@
 //! - [`heap`]: the arena of headers, with build, share/release, take-apart, gather, extract and import.
 
 pub mod col;
+pub mod eval;
 pub mod heap;
 
 #[cfg(test)]

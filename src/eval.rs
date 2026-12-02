@@ -1,0 +1,153 @@
+//! A small evaluator over the arena, in the shape of corgi's `try_eval_graph`.
+//!
+//! A program is a list of steps in dependency order. Each step reads earlier steps by index. A
+//! step's value is moved to its last reader and shared (one increment) with the others, so an op
+//! that receives the only handle to a column may write it in place.
+
+use crate::heap::{Heap, V};
+
+/// One operation on one input value.
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// Field `i` of a product.
+    Field(usize),
+    /// `x + y`, `x - y`, `x * y` on a pair of integer columns.
+    Add,
+    Sub,
+    Mul,
+    /// `x + k`, `x * k` on an integer column (corgi's immediates).
+    AddK(i64),
+    MulK(i64),
+    /// Each list row's length.
+    Len,
+    /// Each list row's sum, for a list of integers.
+    FoldAdd,
+    /// The body, run once over a list's whole element column.
+    Map(Program),
+}
+
+/// One step of a program.
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// The program's argument.
+    Input,
+    /// A product of earlier steps (no steps: the unit column).
+    Tuple(Vec<usize>),
+    /// An op applied to an earlier step.
+    Op(Op, usize),
+}
+
+/// Steps in dependency order, and which one is the result.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub steps: Vec<Step>,
+    pub output: usize,
+    /// How many times each step is read, the output counting once: fixed by the program.
+    uses: Vec<usize>,
+}
+
+impl Program {
+    /// How many times each step is read, counting the output as one read.
+    fn uses(steps: &[Step], output: usize) -> Vec<usize> {
+        let mut uses = vec![0; steps.len()];
+        for step in steps {
+            match step {
+                Step::Input => {}
+                Step::Tuple(xs) => for &x in xs { uses[x] += 1 },
+                Step::Op(_, x) => uses[*x] += 1,
+            }
+        }
+        uses[output] += 1;
+        uses
+    }
+}
+
+/// The evaluator's scratch, kept from run to run: step values and remaining reads, as stacks
+/// that a map's body pushes onto and pops, and the fields of a tuple being built.
+#[derive(Default)]
+pub struct Eval {
+    vals: Vec<Option<V>>,
+    uses: Vec<usize>,
+    fields: Vec<V>,
+}
+
+/// Run `p` on `arg` in `h`, consuming `arg`, with fresh scratch.
+pub fn eval(h: &mut Heap<'_>, p: &Program, arg: V) -> V {
+    Eval::default().run(h, p, arg)
+}
+
+impl Eval {
+    /// Run `p` on `arg` in `h`, consuming `arg`. Once the scratch has grown, a run allocates only
+    /// the columns its ops write.
+    pub fn run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> V {
+        let base = self.vals.len();
+        self.uses.extend_from_slice(&p.uses);
+        let rows = h.rows(&arg);
+        let mut arg = Some(arg);
+        for step in &p.steps {
+            let v = match step {
+                Step::Input => arg.take().expect("one Input step"),
+                Step::Tuple(xs) if xs.is_empty() => h.unit(rows),
+                Step::Tuple(xs) => {
+                    for &x in xs { let f = self.take(h, base, x); self.fields.push(f); }
+                    h.prod(self.fields.drain(..))
+                }
+                Step::Op(op, x) => {
+                    let x = self.take(h, base, *x);
+                    self.apply(h, op, x)
+                }
+            };
+            self.vals.push(Some(v));
+        }
+        // Steps nothing read are released now; an unused Input never became a step's value.
+        let out = self.vals[base + p.output].take().expect("the output");
+        for v in self.vals.drain(base..).flatten() { h.release(v); }
+        self.uses.truncate(base);
+        if let Some(a) = arg { h.release(a); }
+        out
+    }
+
+    /// Step `i`'s value: moved out on its last read, shared before that.
+    fn take(&mut self, h: &mut Heap<'_>, base: usize, i: usize) -> V {
+        let u = &mut self.uses[base + i];
+        *u -= 1;
+        let slot = &mut self.vals[base + i];
+        if *u == 0 { slot.take().expect("read after last use") } else { h.share(slot.as_ref().expect("read after last use")) }
+    }
+
+    fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> V {
+        match op {
+            Op::Field(i) => h.field(x, *i),
+            Op::Add | Op::Sub | Op::Mul => {
+                let (a, b) = h.unpair(x);
+                match op {
+                    Op::Add => h.zip_i64(a, b, |p, q| p.wrapping_add(q)),
+                    Op::Sub => h.zip_i64(a, b, |p, q| p.wrapping_sub(q)),
+                    _ => h.zip_i64(a, b, |p, q| p.wrapping_mul(q)),
+                }
+            }
+            Op::AddK(k) => { let k = *k; h.map_i64(x, |p| p.wrapping_add(k)) }
+            Op::MulK(k) => { let k = *k; h.map_i64(x, |p| p.wrapping_mul(k)) }
+            Op::Len => h.len(x),
+            Op::FoldAdd => h.fold_add(x),
+            Op::Map(body) => h.map_elems(x, |h, e| self.run(h, body, e)),
+        }
+    }
+}
+
+/// Build a program step by step: each call returns the new step's index.
+#[derive(Default)]
+pub struct Builder {
+    steps: Vec<Step>,
+}
+
+impl Builder {
+    pub fn input(&mut self) -> usize { self.push(Step::Input) }
+    pub fn tuple(&mut self, xs: &[usize]) -> usize { self.push(Step::Tuple(xs.to_vec())) }
+    pub fn op(&mut self, op: Op, x: usize) -> usize { self.push(Step::Op(op, x)) }
+    pub fn finish(self, output: usize) -> Program {
+        let uses = Program::uses(&self.steps, output);
+        Program { steps: self.steps, output, uses }
+    }
+    fn push(&mut self, s: Step) -> usize { self.steps.push(s); self.steps.len() - 1 }
+}

@@ -205,3 +205,86 @@ fn lanes_must_not_overlap() {
     let mut words = vec![0i64; 4];
     let _ = parcel(&mut words, &[(Kind::I64, 0..3, 3), (Kind::I64, 2..4, 2)]);
 }
+
+mod eval_tests {
+    use crate::col::ColData;
+    use crate::eval::{eval, Builder, Op, Program};
+    use crate::heap::{BoundsIn, Heap, Plain, V};
+
+    fn list(h: &mut Heap, rows: &[&[i64]]) -> V {
+        let (mut ends, mut xs) = (Vec::new(), Vec::new());
+        for r in rows { xs.extend_from_slice(r); ends.push(xs.len() as i64); }
+        let e = h.leaf(ColData::i64(xs));
+        h.list(BoundsIn::Ends(ColData::i64(ends).into()), e)
+    }
+
+    /// `input map (x -> ((x, 3) mul, 1) add)`
+    fn map_affine() -> Program {
+        let mut body = Builder::default();
+        let x = body.input();
+        let m = body.op(Op::MulK(3), x);
+        let a = body.op(Op::AddK(1), m);
+        let body = body.finish(a);
+        let mut b = Builder::default();
+        let i = b.input();
+        let o = b.op(Op::Map(body), i);
+        b.finish(o)
+    }
+
+    #[test]
+    fn map_writes_a_unique_list_in_place() {
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[], &[3]]);
+        let before = { let s = h.share(&v); let e = h.elems(s); let p = h.leaf_i64s(&e).as_ptr(); h.release(e); p };
+        let out = eval(&mut h, &map_affine(), v);
+        assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
+        let e = h.elems(out);
+        assert_eq!(h.leaf_i64s(&e).as_ptr(), before, "the elements were written where they were");
+    }
+
+    #[test]
+    fn map_leaves_a_shared_list_alone() {
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[], &[3]]);
+        let keep = h.share(&v);
+        let out = eval(&mut h, &map_affine(), v);
+        assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
+        assert_eq!(h.plain(&keep), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![1, 2, 3]))));
+    }
+
+    #[test]
+    fn a_pair_read_twice() {
+        // let (a, b) = input in ((a, b) add, (a, b) mul)
+        let mut b = Builder::default();
+        let i = b.input();
+        let x = b.op(Op::Field(0), i);
+        let y = b.op(Op::Field(1), i);
+        let p = b.tuple(&[x, y]);
+        let s = b.op(Op::Add, p);
+        let q = b.tuple(&[x, y]);
+        let m = b.op(Op::Mul, q);
+        let o = b.tuple(&[s, m]);
+        let prog = b.finish(o);
+        let mut h = Heap::new();
+        let a = h.leaf(ColData::i64(vec![1, 2, 3]));
+        let c = h.leaf(ColData::i64(vec![10, 20, 30]));
+        let v = h.prod([a, c]);
+        let out = eval(&mut h, &prog, v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![11, 22, 33]), Plain::Ints(vec![10, 40, 90])]));
+    }
+
+    #[test]
+    fn fold_add_and_len() {
+        // (input fold_add, input len)
+        let mut b = Builder::default();
+        let i = b.input();
+        let f = b.op(Op::FoldAdd, i);
+        let l = b.op(Op::Len, i);
+        let o = b.tuple(&[f, l]);
+        let prog = b.finish(o);
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[], &[3, 4, 5]]);
+        let out = eval(&mut h, &prog, v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![3, 0, 12]), Plain::Ints(vec![2, 0, 3])]));
+    }
+}
