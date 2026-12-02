@@ -135,7 +135,6 @@ pub struct Heap<'a> {
     refs: Vec<usize>,
     kids: Vec<usize>,
     cols: Vec<Slot<'a>>,
-    // Pools: buffers returned by released columns and finished scratch, reused by later work.
 }
 
 /// A value outside any arena: its reachable headers, renumbered from zero, and its columns.
