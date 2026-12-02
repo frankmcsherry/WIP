@@ -571,3 +571,19 @@ mod eval_tests {
         ]));
     }
 }
+
+/// Densifying a leaf for a gather leaves a column it shares affine: a sum's constant tags, read
+/// as a leaf (as `unweave` does), keep the sum's one-lane fast path.
+#[test]
+fn densify_leaves_shared_affine_columns_alone() {
+    let mut h = Heap::new();
+    let lane = h.leaf(crate::col::ColData::i64(vec![7, 8, 9]));
+    let s = h.sum(TagsIn::Const { tag: 0, rows: 3 }, [lane]);
+    let crate::heap::NodeKind::Sum { tags, .. } = h.header(&s).kind else { panic!() };
+    let t = h.leaf_on(tags);
+    let other = h.leaf(crate::col::ColData::i64(vec![5]));
+    // Two sources, so the constant fast path does not apply and the tag leaf is made dense.
+    let g = h.gather(&[&t, &other], &[0, 1, 0], &[2, 0, 1]);
+    assert_eq!(&*h.ints(&g), &[0, 5, 0]);
+    assert_eq!(h.const_tag(s.id()), Some(0), "the sum's tags stay affine");
+}
