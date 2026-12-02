@@ -203,6 +203,26 @@ fn a_shared_column_leaves_once_and_comes_back_shared() {
 }
 
 #[test]
+fn gather_range_reads_through_a_route_without_resolving_it() {
+    let mut h = Heap::new();
+    // Rows [10, 11, 12] and [20, 21]; a route picks row 1, row 0, row 1.
+    let e = ints(&mut h, &[10, 11, 12, 20, 21]);
+    let l = h.list(BoundsIn::Ends(ColData::i64(vec![3, 5]).into()), e);
+    let r = h.gather(&[&l], &[0, 0, 0], &[1, 0, 1]);
+    assert!(h.peek(&r).is_some(), "a gather of a list from one source is a route");
+    let keep = h.share(&r);
+    let lo = ints(&mut h, &[1, 0, -1]);
+    let hi = ints(&mut h, &[2, 2, 1]);
+    let range = h.prod([lo, hi]);
+    let x = h.prod([range, r]);
+    let g = h.apply_move(&crate::kernels::moves::MoveOp::GatherRange, x);
+    assert!(h.peek(&keep).is_some(), "the route was read through, not resolved");
+    assert_eq!(h.show_row(&g, 0), "[21]");
+    assert_eq!(h.show_row(&g, 1), "[10, 11]");
+    assert_eq!(h.show_row(&g, 2), "[0, 20]", "position -1 is a miss and reads as zero");
+}
+
+#[test]
 fn in_place_only_when_unique() {
     let mut h = Heap::new();
     let a = ints(&mut h, &[1, 2, 3]);

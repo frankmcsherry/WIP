@@ -5,7 +5,7 @@
 
 use crate::by_kind;
 use crate::col::{ColData, ColRef, Kind};
-use crate::heap::{Bounds, Heap, NodeKind, Slot, Tags, NONE, V};
+use crate::heap::{Bounds, Heap, NodeKind, Slot, Tags, MISS, NONE, V};
 use std::sync::Arc;
 
 impl<'a> Heap<'a> {
@@ -42,7 +42,12 @@ impl<'a> Heap<'a> {
     }
 
     pub(crate) fn gather_nodes(&mut self, ids: &[usize], tags: &[usize], offs: &[usize]) -> usize {
-        for &id in ids { self.flat_node(id); }
+        // A routed source is read through its route, not resolved first: its base is read in its
+        // place, at positions composed with `offs`.
+        if ids.iter().any(|&id| self.is_route(id)) {
+            let (bases, offs) = self.through_routes(ids, tags, offs);
+            return self.gather_nodes(&bases, tags, &offs);
+        }
         let rows = tags.len();
         match self.hdrs[ids[0]].kind {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
@@ -180,7 +185,12 @@ impl<'a> Heap<'a> {
     /// `i` in order. Leaves copy each span as one range; lists turn a span of rows into one span of
     /// elements; sums, which route rows one at a time, expand their spans into rows.
     pub(crate) fn gather_spans(&mut self, ids: &[usize], tags: &[usize], sa: &[usize], sz: &[usize]) -> usize {
-        for &id in ids { self.flat_node(id); }
+        // A route names its rows one at a time: spans over routed sources become rows, read
+        // through the routes.
+        if ids.iter().any(|&id| self.is_route(id)) {
+            let (rt, ro) = spans_as_rows(tags, sa, sz);
+            return self.gather_nodes(ids, &rt, &ro);
+        }
         let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
         match self.hdrs[ids[0]].kind {
             NodeKind::Select { .. } => unreachable!("sources were resolved"),
@@ -286,12 +296,7 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { .. } => {
                 // A sum routes rows one at a time: expand the spans into rows.
-                let (mut rt, mut ro) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
-                for i in 0..tags.len() {
-                    rt.extend(std::iter::repeat_n(tags[i], sz[i] - sa[i]));
-                    ro.extend(sa[i]..sz[i]);
-                }
-                
+                let (rt, ro) = spans_as_rows(tags, sa, sz);
                 self.gather_nodes(ids, &rt, &ro)
             }
         }
@@ -393,4 +398,30 @@ impl<'a> Heap<'a> {
         assert!(ids.iter().filter_map(|&s| kind_of(s)).all(|k| k != Kind::F64), "gather: floats and integers in one column");
         None
     }
+
+    fn is_route(&self, n: usize) -> bool { matches!(self.hdrs[n].kind, NodeKind::Select { .. }) }
+
+    /// Sources `ids` with each route replaced by its base, and `offs` read through the routes'
+    /// positions. A miss, in `offs` or in a route, stays a miss.
+    fn through_routes(&self, ids: &[usize], tags: &[usize], offs: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let bases: Vec<usize> = ids.iter().map(|&id| match self.hdrs[id].kind { NodeKind::Select { base, .. } => base, _ => id }).collect();
+        let at: Vec<Option<&[i64]>> = ids.iter().map(|&id| match self.hdrs[id].kind {
+            NodeKind::Select { positions, .. } => Some(self.positions(positions)),
+            _ => None,
+        }).collect();
+        // A stored miss is -1, which reads back as `MISS`.
+        let offs = tags.iter().zip(offs).map(|(&t, &o)| match at[t] { Some(p) => p.get(o).map_or(MISS, |&q| q as usize), None => o }).collect();
+        (bases, offs)
+    }
+}
+
+/// Spans `sa[i] .. sz[i]` of source `tags[i]`, as one (source, row) pair per row.
+fn spans_as_rows(tags: &[usize], sa: &[usize], sz: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
+    let (mut rt, mut ro) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+    for i in 0..tags.len() {
+        rt.extend(std::iter::repeat_n(tags[i], sz[i] - sa[i]));
+        ro.extend(sa[i]..sz[i]);
+    }
+    (rt, ro)
 }

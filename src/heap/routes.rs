@@ -65,4 +65,27 @@ impl<'a> Heap<'a> {
         let NodeKind::Leaf { col, .. } = self.hdrs[positions].kind else { unreachable!("positions are a leaf") };
         if col == NONE { Vec::new() } else { self.col(col).i64s().iter().map(|&p| p as usize).collect() }
     }
+
+    /// Route `positions`, as stored: a miss is -1, which reads back as `MISS` through `as usize`.
+    pub(crate) fn positions(&self, positions: usize) -> &[i64] {
+        match self.hdrs[positions].kind {
+            NodeKind::Leaf { col, .. } if col != NONE => self.col(col).i64s(),
+            _ => &[],
+        }
+    }
+
+    /// A list's rows as spans of an elements node, read through a route rather than resolving
+    /// it: the elements, and each row's `(start, end)` in them. A routed list's rows are its
+    /// base's rows at the route's positions (a miss is an empty row), so no element moves.
+    pub(crate) fn row_spans(&mut self, list: usize) -> (usize, Vec<(usize, usize)>) {
+        if let NodeKind::Select { base, positions } = self.hdrs[list].kind {
+            let NodeKind::List { elems, .. } = self.hdrs[base].kind else { panic!("a list expected") };
+            let (b, at) = (self.ends(base), self.positions(positions));
+            let spans = at.iter().map(|&p| { let p = p as usize; if p < b.rows() { (b.start(p), b.end(p)) } else { (0, 0) } }).collect();
+            return (elems, spans);
+        }
+        let e = self.elems_of(list);
+        let ends = self.ends(list);
+        (e, (0..ends.rows()).map(|r| (ends.start(r), ends.end(r))).collect())
+    }
 }

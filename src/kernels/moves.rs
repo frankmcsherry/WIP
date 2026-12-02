@@ -101,9 +101,9 @@ impl<'a> Heap<'a> {
     /// its row is a miss.
     pub fn gather_in(&mut self, x: V) -> V {
         let (p, list) = self.unpair(x);
-        let e = self.elems_of(list.0);
-        let rows: Vec<usize> = (0..self.ends(list.0).rows()).collect();
-        let out = self.gather_at(p.0, &rows, list.0, e);
+        let (e, spans) = self.row_spans(list.0);
+        let rows: Vec<usize> = (0..spans.len()).collect();
+        let out = self.gather_at(p.0, &rows, &spans, e);
         self.release(p);
         self.release(list);
         V(out)
@@ -115,9 +115,10 @@ impl<'a> Heap<'a> {
     pub fn gather_range(&mut self, x: V) -> V {
         let (range, list) = self.unpair(x);
         let (lo, hi) = self.unpair(range);
-        let e = self.elems_of(list.0);
+        // Rows read through a route over the list, so a list captured by `ref` is not copied.
+        let (e, rows) = self.row_spans(list.0);
         let (spans, out) = {
-            let (l, h, ends) = (self.ints(&lo), self.ints(&hi), self.ends(list.0));
+            let (l, h) = (self.ints(&lo), self.ints(&hi));
             let mut spans: Vec<(i64, i64, usize)> = Vec::with_capacity(l.len());
             let (mut out, mut total) = (Vec::with_capacity(l.len()), 0);
             for (r, (&a, &z)) in l.iter().zip(h.iter()).enumerate() {
@@ -126,8 +127,8 @@ impl<'a> Heap<'a> {
                 total += (z - a) as usize;
                 out.push(total);
             }
-            let inside = spans.iter().all(|&(a, z, r)| a >= 0 && z as usize <= ends.end(r) - ends.start(r));
-            let spans = spans.into_iter().map(|(a, z, r)| (ends.start(r) as i64 + a, ends.start(r) as i64 + z, r, ends.start(r), ends.end(r)));
+            let inside = spans.iter().all(|&(a, z, r)| a >= 0 && z as usize <= rows[r].1 - rows[r].0);
+            let spans = spans.into_iter().map(|(a, z, r)| (rows[r].0 as i64 + a, rows[r].0 as i64 + z, r, rows[r].0, rows[r].1));
             (if inside { Ok(spans.map(|(a, z, ..)| (a as usize, z as usize)).collect::<Vec<_>>()) } else { Err(spans.collect::<Vec<_>>()) }, out)
         };
         self.release(lo);
@@ -150,15 +151,15 @@ impl<'a> Heap<'a> {
         self.list_with(out, g)
     }
 
-    /// Positions node `p`, whose row `i` belongs to row `owner[i]` of the haystack, list node
-    /// `list` with elements `e`.
-    fn gather_at(&mut self, p: usize, owner: &[usize], list: usize, e: usize) -> usize {
+    /// Positions node `p`, whose row `i` belongs to row `owner[i]` of the haystack: elements `e`,
+    /// row `r` at `spans[r]`.
+    fn gather_at(&mut self, p: usize, owner: &[usize], spans: &[(usize, usize)], e: usize) -> usize {
         self.flat_node(p);
         match self.hdrs[p].kind {
             NodeKind::Leaf { .. } => {
-                let (pos, ends) = (self.ints(&V(p)), self.ends(list));
+                let pos = self.ints(&V(p));
                 let abs: Vec<usize> = pos.iter().zip(owner).map(|(&q, &r)| {
-                    let (a, z) = (ends.start(r), ends.end(r));
+                    let (a, z) = spans[r];
                     if q >= 0 && (q as usize) < z - a { a + q as usize } else { MISS }
                 }).collect();
                 let g = self.gather(&[&V(e)], &vec![0; abs.len()], &abs);
@@ -166,12 +167,12 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Prod { start, n } => {
                 let mut fs = Vec::with_capacity(n);
-                for i in 0..n { let k = self.kids[start + i]; fs.push(V(self.gather_at(k, owner, list, e))); }
+                for i in 0..n { let k = self.kids[start + i]; fs.push(V(self.gather_at(k, owner, spans, e))); }
                 if fs.is_empty() { self.unit(owner.len()).0 } else { self.prod(fs).0 }
             }
             NodeKind::List { elems, .. } => {
                 let inner: Vec<usize> = owners(self.ends(p)).into_iter().map(|i| owner[i]).collect();
-                let g = self.gather_at(elems, &inner, list, e);
+                let g = self.gather_at(elems, &inner, spans, e);
                 self.list_like(p, V(g)).0
             }
             k => panic!("gather: positions of {k:?}"),
