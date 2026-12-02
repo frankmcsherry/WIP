@@ -99,16 +99,24 @@ impl<'a> Heap<'a> {
     }
 
     /// The key columns of node `n`, each a lane of order words or a slice per row.
-    fn key_cols(&mut self, n: usize, out: &mut Vec<KeyCol>) {
+    ///
+    /// With `lanes`, a list whose rows are short enough becomes one lane per element position
+    /// (see [`list_lanes`]), so that it sorts by radix rather than by comparison. The lanes depend
+    /// on the value (its least element, its longest row), so two values' columns compare only
+    /// without it.
+    fn key_cols(&mut self, n: usize, out: &mut Vec<KeyCol>, lanes: bool) {
         self.flat_node(n);
         match self.hdrs[n].kind {
             NodeKind::Leaf { .. } => out.push(KeyCol::Lane(self.order_words(n))),
-            NodeKind::Prod { start, n: k } => for i in 0..k { self.key_cols(self.kids[start + i], out) },
+            NodeKind::Prod { start, n: k } => for i in 0..k { self.key_cols(self.kids[start + i], out, lanes) },
             NodeKind::List { elems, .. } => {
                 self.flat_node(elems);
                 let words = if matches!(self.hdrs[elems].kind, NodeKind::Leaf { .. }) { self.order_words(elems) } else { self.ranks(elems) };
                 let ends = self.ends(n).to_vec();
-                out.push(KeyCol::Slices { ends, words });
+                match lanes.then(|| list_lanes(&ends, &words)).flatten() {
+                    Some(ls) => out.extend(ls.into_iter().map(KeyCol::Lane)),
+                    None => out.push(KeyCol::Slices { ends, words }),
+                }
             }
             NodeKind::Sum { start, n: k, .. } => {
                 let lanes: Vec<Vec<u64>> = (0..k).map(|l| self.ranks(self.kids[start + l])).collect();
@@ -123,7 +131,7 @@ impl<'a> Heap<'a> {
     /// Each row's dense rank among the rows of node `n`, in key order: equal rows share a rank.
     fn ranks(&mut self, n: usize) -> Vec<u64> {
         let mut cols = Vec::new();
-        self.key_cols(n, &mut cols);
+        self.key_cols(n, &mut cols, true);
         let rows = self.hdrs[n].rows;
         let (perm, starts) = order(&cols, Ends::Stride { k: rows, rows: 1 });
         let (mut ranks, mut run) = (vec![0; rows], 0);
@@ -150,7 +158,7 @@ impl<'a> Heap<'a> {
     /// `sort_blocks`).
     pub fn sort_rows(&mut self, v: &V, ends: Ends) -> (Vec<usize>, Vec<bool>) {
         let mut cols = Vec::new();
-        self.key_cols(v.0, &mut cols);
+        self.key_cols(v.0, &mut cols, true);
         order(&cols, ends)
     }
 
@@ -176,9 +184,9 @@ impl<'a> Heap<'a> {
         let tags: Vec<usize> = std::iter::repeat_n(0, na).chain(std::iter::repeat_n(1, nb)).collect();
         let offs: Vec<usize> = (0..na).chain(0..nb).collect();
         let both = self.gather_copy(&[a, b], &tags, &offs);
-        let words = if self.plain_key(both.0) && !self.has_slices(both.0) {
-            let mut cols = Vec::new();
-            self.key_cols(both.0, &mut cols);
+        let mut cols = Vec::new();
+        self.key_cols(both.0, &mut cols, true);
+        let words = if cols.iter().all(|c| matches!(c, KeyCol::Lane(_))) {
             let lanes: Vec<&[u64]> = cols.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
             pack(&lanes, na + nb)
         } else {
@@ -205,19 +213,10 @@ impl<'a> Heap<'a> {
         out
     }
 
-    /// Whether node `n`'s key holds a list (whose slices do not pack into words).
-    fn has_slices(&mut self, n: usize) -> bool {
-        match self.hdrs[n].kind {
-            NodeKind::Prod { start, n: k } => (0..k).any(|i| self.has_slices(self.kids[start + i])),
-            NodeKind::List { .. } => true,
-            _ => false,
-        }
-    }
-
     /// A stable order of each row's elements by key, rows kept in place (see [`order`]).
     fn sort_by_key(&mut self, list: usize, k: usize) -> (Vec<usize>, Vec<bool>) {
         let mut cols = Vec::new();
-        self.key_cols(k, &mut cols);
+        self.key_cols(k, &mut cols, true);
         order(&cols, self.ends(list))
     }
 
@@ -289,16 +288,16 @@ impl<'a> Heap<'a> {
         let (nel, hel) = (self.elems_of(nd.0), self.elems_of(hs.0));
         let (mut nc, mut hc, mut hoff) = (Vec::new(), None, 0);
         if self.plain_key(nel) && self.plain_key(hel) {
-            self.key_cols(nel, &mut nc);
+            self.key_cols(nel, &mut nc, false);
             let mut c = Vec::new();
-            self.key_cols(hel, &mut c);
+            self.key_cols(hel, &mut c, false);
             hc = Some(c);
         } else {
             let (nn, hn) = (self.hdrs[nel].rows, self.hdrs[hel].rows);
             let tags: Vec<usize> = std::iter::repeat_n(0, nn).chain(std::iter::repeat_n(1, hn)).collect();
             let offs: Vec<usize> = (0..nn).chain(0..hn).collect();
             let both = self.gather_copy(&[&V(nel), &V(hel)], &tags, &offs);
-            self.key_cols(both.0, &mut nc);
+            self.key_cols(both.0, &mut nc, true);
             self.release(both);
             hoff = nn;
         }
@@ -481,6 +480,25 @@ fn sort_segment(words: &[Vec<u64>], seg: &mut [usize], lead: &mut [u64]) {
         for (s, q) in seg.iter_mut().zip(p) { *s = a + q; }
         lead.copy_from_slice(&keys);
     }
+}
+
+/// A list key as one lane per element position, when its rows are short and even enough: lane
+/// `p` holds each row's element `p` less the least element plus one, or zero past the row's
+/// end. Comparing the lanes in order is comparing the rows as slices (a row that is a prefix of
+/// another comes first), and the packed radix sort then sorts them. `None` when padding every
+/// row to the longest would more than quadruple the elements, or the longest exceeds 64.
+fn list_lanes(ends: &[usize], words: &[u64]) -> Option<Vec<Vec<u64>>> {
+    let rows = ends.len();
+    let span = |r: usize| (if r == 0 { 0 } else { ends[r - 1] }, ends[r]);
+    let longest = (0..rows).map(|r| { let (a, z) = span(r); z - a }).max().unwrap_or(0);
+    if longest > 64 || rows * longest > 4 * words.len() + rows { return None; }
+    let lo = words.iter().copied().min().unwrap_or(0);
+    let mut lanes = vec![vec![0u64; rows]; longest];
+    for r in 0..rows {
+        let (a, z) = span(r);
+        for (p, &w) in words[a..z].iter().enumerate() { lanes[p][r] = w - lo + 1; }
+    }
+    Some(lanes)
 }
 
 /// Pack lanes into as few `u64` words per row as their value ranges allow, most significant
