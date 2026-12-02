@@ -10,10 +10,10 @@
 
 /// The benchmark's shared helpers, as written (its own `run_case` is unused here).
 #[allow(dead_code, unexpected_cfgs)]
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/common.rs"]
+#[path = "../../../corgi/benches/algorithms/common.rs"]
 mod bench_common;
 
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/common_data.rs"]
+#[path = "../../../corgi/benches/algorithms/common_data.rs"]
 mod common_data;
 
 /// What the case files import as `crate::common`: the benchmark's helpers, and this `run_case`.
@@ -100,34 +100,34 @@ mod common {
     }
 }
 
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/balanced_brackets.rs"] mod balanced_brackets;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/base64_encode.rs"] mod base64_encode;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/days_from_civil.rs"] mod days_from_civil;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/gcd.rs"] mod gcd;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/group_aggregate.rs"] mod group_aggregate;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/histogram.rs"] mod histogram;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/horner.rs"] mod horner;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/interval_merge.rs"] mod interval_merge;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/ipv4_parse.rs"] mod ipv4_parse;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/jaccard_sets.rs"] mod jaccard_sets;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/jaro_winkler.rs"] mod jaro_winkler;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/kadane.rs"] mod kadane;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/levenshtein.rs"] mod levenshtein;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/linear_regression.rs"] mod linear_regression;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/luhn.rs"] mod luhn;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/median_percentile.rs"] mod median_percentile;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/mode.rs"] mod mode;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/moving_average.rs"] mod moving_average;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/normalize_whitespace.rs"] mod normalize_whitespace;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/query_param.rs"] mod query_param;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/run_length_encode.rs"] mod run_length_encode;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/sessionize.rs"] mod sessionize;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/sort_pairs.rs"] mod sort_pairs;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/soundex.rs"] mod soundex;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/text_misc.rs"] mod text_misc;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/top_k.rs"] mod top_k;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/trigram_similarity.rs"] mod trigram_similarity;
-#[path = "../../vendor/corgi-6131694/corgi/benches/algorithms/two_sum.rs"] mod two_sum;
+#[path = "../../../corgi/benches/algorithms/balanced_brackets.rs"] mod balanced_brackets;
+#[path = "../../../corgi/benches/algorithms/base64_encode.rs"] mod base64_encode;
+#[path = "../../../corgi/benches/algorithms/days_from_civil.rs"] mod days_from_civil;
+#[path = "../../../corgi/benches/algorithms/gcd.rs"] mod gcd;
+#[path = "../../../corgi/benches/algorithms/group_aggregate.rs"] mod group_aggregate;
+#[path = "../../../corgi/benches/algorithms/histogram.rs"] mod histogram;
+#[path = "../../../corgi/benches/algorithms/horner.rs"] mod horner;
+#[path = "../../../corgi/benches/algorithms/interval_merge.rs"] mod interval_merge;
+#[path = "../../../corgi/benches/algorithms/ipv4_parse.rs"] mod ipv4_parse;
+#[path = "../../../corgi/benches/algorithms/jaccard_sets.rs"] mod jaccard_sets;
+#[path = "../../../corgi/benches/algorithms/jaro_winkler.rs"] mod jaro_winkler;
+#[path = "../../../corgi/benches/algorithms/kadane.rs"] mod kadane;
+#[path = "../../../corgi/benches/algorithms/levenshtein.rs"] mod levenshtein;
+#[path = "../../../corgi/benches/algorithms/linear_regression.rs"] mod linear_regression;
+#[path = "../../../corgi/benches/algorithms/luhn.rs"] mod luhn;
+#[path = "../../../corgi/benches/algorithms/median_percentile.rs"] mod median_percentile;
+#[path = "../../../corgi/benches/algorithms/mode.rs"] mod mode;
+#[path = "../../../corgi/benches/algorithms/moving_average.rs"] mod moving_average;
+#[path = "../../../corgi/benches/algorithms/normalize_whitespace.rs"] mod normalize_whitespace;
+#[path = "../../../corgi/benches/algorithms/query_param.rs"] mod query_param;
+#[path = "../../../corgi/benches/algorithms/run_length_encode.rs"] mod run_length_encode;
+#[path = "../../../corgi/benches/algorithms/sessionize.rs"] mod sessionize;
+#[path = "../../../corgi/benches/algorithms/sort_pairs.rs"] mod sort_pairs;
+#[path = "../../../corgi/benches/algorithms/soundex.rs"] mod soundex;
+#[path = "../../../corgi/benches/algorithms/text_misc.rs"] mod text_misc;
+#[path = "../../../corgi/benches/algorithms/top_k.rs"] mod top_k;
+#[path = "../../../corgi/benches/algorithms/trigram_similarity.rs"] mod trigram_similarity;
+#[path = "../../../corgi/benches/algorithms/two_sum.rs"] mod two_sum;
 
 use common::Cfg;
 
@@ -161,7 +161,7 @@ fn main() {
 /// corgi's `programs/*.col`: small programs that generate their own data from a seed `n`. Each is
 /// run by both engines on its seed and the results compared (no timing: the inputs are one row).
 fn programs() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/corgi-6131694/corgi/programs");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../corgi/programs");
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "col")).collect();
     files.sort();
     let (mut ok, mut bad) = (0, 0);
