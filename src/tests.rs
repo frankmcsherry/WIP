@@ -50,9 +50,68 @@ fn gather_of_one_lane_keeps_constant_tags_and_strides() {
     let e = ints(&mut h, &[1, 2, 3, 4, 5, 6]);
     let l = h.list(BoundsIn::Stride { k: 2, rows: 3 }, e);
     let g = h.gather(&[&l], &[0, 0], &[2, 0]);
+    h.flat(&g);
     assert!(matches!(h.header(&g).kind, crate::heap::NodeKind::List { bounds: crate::heap::Bounds::Stride { k: 2 }, .. }));
     assert_eq!(h.show_row(&g, 0), "[5, 6]");
     assert_eq!(h.show_row(&g, 1), "[1, 2]");
+}
+
+#[test]
+fn a_gather_from_one_source_is_a_route_with_the_same_rows() {
+    let rows = [4usize, 0, 3, 3];
+    let mut h = Heap::new();
+    let s = sample(&mut h, 2);
+    let g = h.gather(&[&s], &[0; 4], &rows);
+    assert!(h.peek(&g).is_some(), "a route, not a copy");
+    for (i, &r) in rows.iter().enumerate() { assert_eq!(h.show_row(&g, i), h.show_row(&s, r)); }
+
+    // The same rows as a copy.
+    let mut c = Heap::without_routes();
+    let s2 = sample(&mut c, 2);
+    let g2 = c.gather(&[&s2], &[0; 4], &rows);
+    assert!(c.peek(&g2).is_none());
+    for i in 0..4 { assert_eq!(h.show_row(&g, i), c.show_row(&g2, i)); }
+}
+
+#[test]
+fn fields_of_a_route_share_its_positions_and_leaves_are_copied() {
+    let mut h = Heap::new();
+    let a = ints(&mut h, &[10, 20, 30]);
+    let t = text(&mut h, &["x", "yy", "zzz"]);
+    let u = text(&mut h, &["p", "", "q"]);
+    let inner = h.prod([t, u]);
+    let p = h.prod([a, inner]);
+    let g = h.gather(&[&p], &[0; 2], &[2, 0]);
+    let (_, positions) = h.peek(&g).unwrap();
+    let g1 = h.share(&g);
+    let f0 = h.field(g, 0);
+    assert!(h.peek(&f0).is_none(), "a leaf field is copied");
+    assert_eq!(h.leaf_i64s(&f0), &[30, 10]);
+    let f1 = h.field(g1, 1);
+    let (_, pos1) = h.peek(&f1).expect("a product field stays a route");
+    assert_eq!(pos1, positions, "the field's route shares the positions");
+    assert_eq!(h.show_row(&f1, 0), "([b122, b122, b122], [b113])");
+}
+
+#[test]
+fn a_route_of_a_route_composes_and_resolving_rewrites_in_place() {
+    let mut h = Heap::new();
+    let s = sample(&mut h, 3);
+    let (base, _) = { let g = h.gather(&[&s], &[0; 3], &[4, 2, 0]); let b = h.peek(&g).unwrap(); h.release(g); b };
+    let g = h.gather(&[&s], &[0; 3], &[4, 2, 0]);
+    let gg = h.gather(&[&g], &[0; 2], &[2, 0]);
+    assert_eq!(h.peek(&gg).unwrap().0, base, "no route over a route");
+    assert_eq!(h.show_row(&gg, 0), h.show_row(&s, 0));
+    assert_eq!(h.show_row(&gg, 1), h.show_row(&s, 4));
+    let keep = h.share(&gg);
+    let before = h.show_row(&gg, 1);
+    h.flat(&gg);
+    assert!(h.peek(&keep).is_none(), "every holder sees the resolved node");
+    assert_eq!(h.show_row(&keep, 1), before);
+    let term = h.extract(gg);
+    let mut j = Heap::new();
+    let v = j.import(&term);
+    assert_eq!(j.show_row(&v, 1), before);
 }
 
 #[test]

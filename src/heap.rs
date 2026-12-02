@@ -64,6 +64,12 @@ pub enum NodeKind {
     List { bounds: Bounds, elems: usize },
     /// Lanes `kids[start .. start + n]`, indices into `hdrs`.
     Sum { tags: Tags, start: usize, n: usize },
+    /// A route: row `i` is row `positions[i]` of `base`. Both are indices into `hdrs`: `base` is
+    /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
+    /// leaf, which routes into different fields of one product share. The route holds a
+    /// reference to each. Most ops see it resolved into a plain node ([`Heap::flat`]); a few,
+    /// such as [`Heap::field`], look through it with [`Heap::peek`].
+    Select { base: usize, positions: usize },
 }
 
 /// A column slot.
@@ -148,6 +154,9 @@ pub enum TagsIn {
 /// The arena. `'a` is how long the input buffers it borrows from live.
 #[derive(Default)]
 pub struct Heap<'a> {
+    /// Whether a gather from one source makes a route rather than a copy (on unless turned off,
+    /// for comparing the two).
+    routes: bool,
     hdrs: Vec<Header>,
     /// Children of products and sums: indices into `hdrs`.
     kids: Vec<usize>,
@@ -171,7 +180,10 @@ impl std::fmt::Debug for ColData {
 }
 
 impl<'a> Heap<'a> {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self { Heap { routes: true, ..Self::default() } }
+
+    /// An arena whose gathers always copy.
+    pub fn without_routes() -> Self { Self::default() }
 
     // ---- reading ----------------------------------------------------------------------------
 
@@ -314,6 +326,61 @@ impl<'a> Heap<'a> {
                 if let Tags::Column { tags, offs } = tags { self.release_col(tags); self.release_col(offs); }
                 for i in start..start + n { self.release_node(self.kids[i]) }
             }
+            NodeKind::Select { base, positions } => { self.release_node(base); self.release_node(positions); }
+        }
+    }
+
+    // ---- routes -----------------------------------------------------------------------------
+
+    /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
+    /// For ops that can work through a route rather than have it resolved.
+    pub fn peek(&self, v: &V) -> Option<(usize, usize)> {
+        match self.hdrs[v.0].kind { NodeKind::Select { base, positions } => Some((base, positions)), _ => None }
+    }
+
+    /// Make `v` a plain node, resolving a route into a copy of the rows it names. The copy
+    /// replaces the route's header in place, so every holder of `v` sees it and later reads
+    /// do not resolve again. Ops that do not look through routes call this first.
+    pub fn flat(&mut self, v: &V) { self.flat_node(v.0) }
+
+    fn flat_node(&mut self, n: usize) {
+        let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
+        let offs = self.positions_of(positions);
+        let m = self.gather_nodes(&[base], &vec![0; offs.len()], &offs);
+        // The copy's header moves into the route's slot; its own slot is left unreachable.
+        self.hdrs[n].kind = self.hdrs[m].kind;
+        self.hdrs[m] = Header { rows: 0, refs: 0, kind: NodeKind::Prod { start: 0, n: 0 } };
+        self.release_node(base);
+        self.release_node(positions);
+    }
+
+    fn positions_of(&self, positions: usize) -> Vec<usize> {
+        let NodeKind::Leaf { col, .. } = self.hdrs[positions].kind else { unreachable!("positions are a leaf") };
+        if col == NONE { Vec::new() } else { self.col(col).i64s().iter().map(|&p| p as usize).collect() }
+    }
+
+    /// Rows `positions` of node `base`, as a new node (count 1): a route, or for a leaf a copy.
+    /// A route of a route composes, so routes never chain. `positions` is an `i64` leaf; the
+    /// new route takes its own reference to it, and to `base`.
+    fn route(&mut self, base: usize, positions: usize) -> usize {
+        let rows = self.hdrs[positions].rows;
+        match self.hdrs[base].kind {
+            NodeKind::Leaf { .. } => {
+                let offs = self.positions_of(positions);
+                self.gather_nodes(&[base], &vec![0; rows], &offs)
+            }
+            NodeKind::Select { base: b, positions: inner } => {
+                // The composed positions: the inner route's positions, read at these.
+                let offs = self.positions_of(positions);
+                let composed = self.gather_nodes(&[inner], &vec![0; rows], &offs);
+                self.hdrs[b].refs += 1;
+                self.push(rows, NodeKind::Select { base: b, positions: composed })
+            }
+            _ => {
+                self.hdrs[base].refs += 1;
+                self.hdrs[positions].refs += 1;
+                self.push(rows, NodeKind::Select { base, positions })
+            }
         }
     }
 
@@ -325,6 +392,14 @@ impl<'a> Heap<'a> {
     /// Field `i` of a product, consuming the product's handle. If the handle was the only
     /// reference, the field's count is unchanged and it stays writable.
     pub fn field(&mut self, v: V, i: usize) -> V {
+        // Through a route: the field, routed by the same positions, which the two routes share.
+        if let Some((base, positions)) = self.peek(&v) {
+            let NodeKind::Prod { start, n } = self.hdrs[base].kind else { panic!("field of a non-product") };
+            assert!(i < n);
+            let out = self.route(self.kids[start + i], positions);
+            self.release(v);
+            return V(out);
+        }
         let NodeKind::Prod { start, n, .. } = self.hdrs[v.0].kind else { panic!("field of a non-product") };
         assert!(i < n);
         let k = self.kids[start + i];
@@ -335,6 +410,7 @@ impl<'a> Heap<'a> {
 
     /// A list's elements, consuming the list's handle.
     pub fn elems(&mut self, v: V) -> V {
+        self.flat(&v);
         let NodeKind::List { elems, .. } = self.hdrs[v.0].kind else { panic!("elems of a non-list") };
         self.hdrs[elems].refs += 1;
         self.release(v);
@@ -372,6 +448,13 @@ impl<'a> Heap<'a> {
 
     /// A pair's two fields, consuming the pair's handle. Each field keeps the pair's uniqueness.
     pub fn unpair(&mut self, v: V) -> (V, V) {
+        if let Some((base, positions)) = self.peek(&v) {
+            let NodeKind::Prod { start, n: 2 } = self.hdrs[base].kind else { panic!("unpair of a non-pair") };
+            let a = self.route(self.kids[start], positions);
+            let b = self.route(self.kids[start + 1], positions);
+            self.release(v);
+            return (V(a), V(b));
+        }
         let NodeKind::Prod { start, n: 2 } = self.hdrs[v.0].kind else { panic!("unpair of a non-pair") };
         let (a, b) = (self.kids[start], self.kids[start + 1]);
         self.hdrs[a].refs += 1;
@@ -425,6 +508,21 @@ impl<'a> Heap<'a> {
 
     /// Each list row's length, as an `i64` leaf, consuming the list.
     pub fn len(&mut self, v: V) -> V {
+        // Through a route: the base's lengths, read at the route's positions. No element moves.
+        if let Some((base, positions)) = self.peek(&v) {
+            let NodeKind::List { bounds, .. } = self.hdrs[base].kind else { panic!("len of a non-list") };
+            let at = self.positions_of(positions);
+            let out: Vec<i64> = match bounds {
+                Bounds::Stride { k } => vec![k as i64; at.len()],
+                Bounds::Ends { col } => {
+                    let e = self.col(col).i64s();
+                    at.iter().map(|&r| e[r] - if r == 0 { 0 } else { e[r - 1] }).collect()
+                }
+            };
+            self.release(v);
+            return self.leaf(ColData::i64(out));
+        }
+        self.flat(&v);
         let NodeKind::List { bounds, .. } = self.hdrs[v.0].kind else { panic!("len of a non-list") };
         let rows = self.hdrs[v.0].rows;
         let out: Vec<i64> = match bounds {
@@ -441,6 +539,7 @@ impl<'a> Heap<'a> {
 
     /// Each list row's sum, for a list of `i64`, as an `i64` leaf, consuming the list.
     pub fn fold_add(&mut self, v: V) -> V {
+        self.flat(&v);
         let NodeKind::List { bounds, elems } = self.hdrs[v.0].kind else { panic!("fold_add of a non-list") };
         let rows = self.hdrs[v.0].rows;
         let xs = match self.hdrs[elems].kind {
@@ -464,6 +563,7 @@ impl<'a> Heap<'a> {
     /// element column. A unique list is rewritten in place (its bounds stay where they are); a
     /// shared one gets a new header, with its row ends copied.
     pub fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> V) -> V {
+        self.flat(&v);
         let NodeKind::List { bounds, elems } = self.hdrs[v.0].kind else { panic!("map_elems of a non-list") };
         let rows = self.hdrs[v.0].rows;
         if self.hdrs[v.0].refs == 1 {
@@ -487,16 +587,18 @@ impl<'a> Heap<'a> {
     /// leaves (a vector shortened, a header's row count lowered); a shared part, or a sum, is
     /// gathered instead.
     pub fn prefix(&mut self, v: V, n: usize) -> V {
+        self.flat(&v);
         let id = v.0;
         if self.hdrs[id].rows == n { return v; }
         if self.hdrs[id].refs != 1 || matches!(self.hdrs[id].kind, NodeKind::Sum { .. }) {
             let zeros = vec![0; n];
             let rows: Vec<usize> = (0..n).collect();
-            let out = self.gather(&[&v], &zeros, &rows);
+            let out = self.gather_copy(&[&v], &zeros, &rows);
             self.release(v);
             return out;
         }
         match self.hdrs[id].kind {
+            NodeKind::Select { .. } => unreachable!("resolved on entry"),
             NodeKind::Leaf { col, .. } => if col != NONE { self.truncate_col(col, n) },
             NodeKind::Prod { start, n: k } => {
                 for i in start..start + k {
@@ -541,6 +643,7 @@ impl<'a> Heap<'a> {
     /// first, so the running rows are always a prefix; the rows that finish after a round are cut
     /// from its end. `seed` gives each row's starting state; a row with no elements keeps it.
     pub fn fold_rows(&mut self, seed: V, list: V, mut body: impl FnMut(&mut Self, V) -> V) -> V {
+        self.flat(&list);
         let NodeKind::List { bounds, elems } = self.hdrs[list.0].kind else { panic!("fold of a non-list") };
         let rows = self.hdrs[list.0].rows;
         let (mut starts, mut lens) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
@@ -566,7 +669,7 @@ impl<'a> Heap<'a> {
         // The running rows' states, by rank. The seed is kept if some row never runs.
         let all_run = in_order && running == rows;
         let (mut state, seed) = if all_run { (Some(seed), None) } else {
-            let s = self.gather(&[&seed], &zeros, &order[..running]);
+            let s = self.gather_copy(&[&seed], &zeros, &order[..running]);
             (Some(s), Some(seed))
         };
         let mut done: Vec<(usize, V)> = Vec::new();
@@ -581,7 +684,7 @@ impl<'a> Heap<'a> {
             } else {
                 let tail = if alive == 0 { after } else {
                     let ranks: Vec<usize> = (alive..running).collect();
-                    let tail = self.gather(&[&after], &zeros[..ranks.len()], &ranks);
+                    let tail = self.gather_copy(&[&after], &zeros[..ranks.len()], &ranks);
                     state = Some(self.prefix(after, alive));
                     tail
                 };
@@ -622,6 +725,22 @@ impl<'a> Heap<'a> {
     /// shape. Sources are borrowed; the result is new headers over new columns.
     pub fn gather(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
         assert_eq!(tags.len(), offs.len());
+        if !self.routes { return self.gather_copy(srcs, tags, offs); }
+        // One source, not a leaf: a route over it, holding the positions, rather than a copy.
+        if let [src] = srcs {
+            if !matches!(self.hdrs[src.0].kind, NodeKind::Leaf { .. }) {
+                let positions = self.leaf(ColData::i64(offs.iter().map(|&o| o as i64).collect()));
+                let out = self.route(src.0, positions.0);
+                self.release(positions);
+                return V(out);
+            }
+        }
+        self.gather_copy(srcs, tags, offs)
+    }
+
+    /// [`Heap::gather`] as a copy, never a route: for a caller that will read every row it
+    /// gathers, such as a fold's state, where a route would only be resolved at once.
+    pub fn gather_copy(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
         // The sources' header indices: on the stack for up to 16 sources.
         if srcs.len() <= 16 {
             let mut ids = [0usize; 16];
@@ -634,8 +753,10 @@ impl<'a> Heap<'a> {
     }
 
     fn gather_nodes(&mut self, ids: &[usize], tags: &[usize], offs: &[usize]) -> usize {
+        for &id in ids { self.flat_node(id); }
         let rows = tags.len();
         match self.hdrs[ids[0]].kind {
+            NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
                 let d = match kind {
@@ -750,8 +871,10 @@ impl<'a> Heap<'a> {
     /// `i` in order. Leaves copy each span as one range; lists turn a span of rows into one span of
     /// elements; sums, which route rows one at a time, expand their spans into rows.
     fn gather_spans(&mut self, ids: &[usize], tags: &[usize], sa: &[usize], sz: &[usize]) -> usize {
+        for &id in ids { self.flat_node(id); }
         let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
         match self.hdrs[ids[0]].kind {
+            NodeKind::Select { .. } => unreachable!("sources were resolved"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
                 let d = match kind {
@@ -940,8 +1063,11 @@ impl<'a> Heap<'a> {
 
     fn extract_node(&mut self, n: usize, term: &mut Term, memo: &mut std::collections::HashMap<usize, usize>) -> usize {
         if let Some(&m) = memo.get(&n) { return m; }
+        // A term holds plain data: a route leaves as the rows it names.
+        self.flat_node(n);
         let rows = self.hdrs[n].rows;
         let kind = match self.hdrs[n].kind {
+            NodeKind::Select { .. } => unreachable!("resolved above"),
             NodeKind::Leaf { col, kind } => NodeKind::Leaf { col: self.extract_col(col, term), kind },
             NodeKind::Prod { start, n: k } => {
                 let mut tmp = Vec::new();
@@ -999,6 +1125,7 @@ impl<'a> Heap<'a> {
         self.kids.extend(t.kids.iter().map(|k| k + nbase));
         for h in &t.hdrs {
             let kind = match h.kind {
+                NodeKind::Select { .. } => unreachable!("a term holds no routes"),
                 NodeKind::Leaf { col, kind } => NodeKind::Leaf { col: cmap(col), kind },
                 NodeKind::Prod { start, n } => NodeKind::Prod { start: start + kbase, n },
                 NodeKind::List { bounds, elems } => NodeKind::List {
@@ -1043,6 +1170,7 @@ impl<'a> Heap<'a> {
                 Plain::List(ends, Box::new(self.plain_of(elems)))
             }
             NodeKind::Sum { .. } => panic!("plain: sums are not compared"),
+            NodeKind::Select { base, positions } => self.plain_of(base).pick(&self.positions_of(positions)),
         }
     }
 
@@ -1055,6 +1183,7 @@ impl<'a> Heap<'a> {
     fn show_node(&self, n: usize, i: usize, s: &mut String) {
         use std::fmt::Write;
         match self.hdrs[n].kind {
+            NodeKind::Select { base, positions } => self.show_node(base, self.positions_of(positions)[i], s),
             NodeKind::Leaf { col, kind } => match kind {
                 Kind::I64 => write!(s, "{}", self.col(col).i64s()[i]).unwrap(),
                 Kind::U8 => write!(s, "b{}", self.col(col).u8s()[i]).unwrap(),
@@ -1085,6 +1214,25 @@ pub enum Plain {
     Ints(Vec<i64>),
     List(Vec<usize>, Box<Plain>),
     Tuple(Vec<Plain>),
+}
+
+impl Plain {
+    /// Rows `at` of this value.
+    fn pick(&self, at: &[usize]) -> Plain {
+        match self {
+            Plain::Ints(xs) => Plain::Ints(at.iter().map(|&i| xs[i]).collect()),
+            Plain::Tuple(fs) => Plain::Tuple(fs.iter().map(|f| f.pick(at)).collect()),
+            Plain::List(ends, inner) => {
+                let (mut out, mut picks) = (Vec::new(), Vec::new());
+                for &i in at {
+                    let (a, z) = (if i == 0 { 0 } else { ends[i - 1] }, ends[i]);
+                    picks.extend(a..z);
+                    out.push(picks.len());
+                }
+                Plain::List(out, Box::new(inner.pick(&picks)))
+            }
+        }
+    }
 }
 
 /// The shapes the spike needs.
