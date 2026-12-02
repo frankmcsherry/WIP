@@ -28,6 +28,17 @@ pub enum OrderOp {
     Hash,
 }
 
+/// A run in a survey of two sorted values (see [`Heap::survey`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Run {
+    /// Rows `lo .. hi` of the first side, all below the second side's next row.
+    A(usize, usize),
+    /// Rows `lo .. hi` of the second side, all below the first side's next row.
+    B(usize, usize),
+    /// Rows of both sides, all equal.
+    Both(usize, usize, usize, usize),
+}
+
 /// One column of a sort key, read off a value.
 enum KeyCol {
     /// One order word per row.
@@ -141,6 +152,66 @@ impl<'a> Heap<'a> {
         let mut cols = Vec::new();
         self.key_cols(v.0, &mut cols);
         order(&cols, ends)
+    }
+
+    /// The ends of the runs of equal rows in `v`, which is sorted: the last is `v`'s row count.
+    /// A host's run boundaries (corgi's `group_bounds`).
+    pub fn group_bounds(&mut self, v: &V) -> Vec<usize> {
+        let n = self.hdrs[v.0].rows;
+        if n == 0 { return Vec::new(); }
+        let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|i| (i - 1, i)).unzip();
+        let s = self.signs(v.0, v.0, &prev, &cur);
+        let mut ends: Vec<usize> = s.iter().enumerate().filter(|(_, &s)| s != 0).map(|(k, _)| k + 1).collect();
+        ends.push(n);
+        ends
+    }
+
+    /// How two sorted values interleave, as maximal runs (corgi's `survey_groups`): rows of one
+    /// side all below the other side's next row, or a class of rows equal on both sides.
+    ///
+    /// Both sides' keys are read as one value (a copy of both), so that packed words or ranks
+    /// compare across them; the merge is then one pass over the words.
+    pub fn survey(&mut self, a: &V, b: &V) -> Vec<Run> {
+        let (na, nb) = (self.hdrs[a.0].rows, self.hdrs[b.0].rows);
+        let tags: Vec<usize> = std::iter::repeat_n(0, na).chain(std::iter::repeat_n(1, nb)).collect();
+        let offs: Vec<usize> = (0..na).chain(0..nb).collect();
+        let both = self.gather_copy(&[a, b], &tags, &offs);
+        let words = if self.plain_key(both.0) && !self.has_slices(both.0) {
+            let mut cols = Vec::new();
+            self.key_cols(both.0, &mut cols);
+            let lanes: Vec<&[u64]> = cols.iter().map(|c| match c { KeyCol::Lane(w) => w.as_slice(), _ => unreachable!() }).collect();
+            pack(&lanes, na + nb)
+        } else {
+            vec![self.ranks(both.0)]
+        };
+        self.release(both);
+        let cmp = |i: usize, j: usize| words.iter().map(|w| w[i].cmp(&w[na + j])).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
+        let same = |i: usize, k: usize| words.iter().all(|w| w[i] == w[k]);
+        let (mut i, mut j, mut out) = (0, 0, Vec::new());
+        while i < na || j < nb {
+            if j == nb { out.push(Run::A(i, na)); break; }
+            if i == na { out.push(Run::B(j, nb)); break; }
+            match cmp(i, j) {
+                Ordering::Less => { let lo = i; while i < na && cmp(i, j).is_lt() { i += 1; } out.push(Run::A(lo, i)); }
+                Ordering::Greater => { let lo = j; while j < nb && cmp(i, j).is_gt() { j += 1; } out.push(Run::B(lo, j)); }
+                Ordering::Equal => {
+                    let (ai, bj) = (i, j);
+                    while i < na && same(i, ai) { i += 1; }
+                    while j < nb && same(na + j, ai) { j += 1; }
+                    out.push(Run::Both(ai, i, bj, j));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether node `n`'s key holds a list (whose slices do not pack into words).
+    fn has_slices(&mut self, n: usize) -> bool {
+        match self.hdrs[n].kind {
+            NodeKind::Prod { start, n: k } => (0..k).any(|i| self.has_slices(self.kids[start + i])),
+            NodeKind::List { .. } => true,
+            _ => false,
+        }
     }
 
     /// A stable order of each row's elements by key, rows kept in place (see [`order`]).

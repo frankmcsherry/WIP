@@ -4,9 +4,8 @@
 //! it grows, most corgi time first.
 //!
 //! A host switches by importing from here instead of from corgi: [`eval_graph`], [`hash`], and
-//! [`arrange`] (corgi's `arrange` module, with the calls the flat engine has shadowed). Calls the
-//! flat engine has no counterpart for are counted, with corgi's time, so the table shows the
-//! whole load. `FLAT_SHADOW_SAMPLE=<n>` (default 300) bounds how many calls of each kind and shape
+//! [`arrange`] (corgi's `arrange` module, with the calls the flat engine has shadowed).
+//! `compare_at`, one row pair per call, is only counted. `FLAT_SHADOW_SAMPLE=<n>` (default 300) bounds how many calls of each kind and shape
 //! the flat engine runs; corgi's time is kept for all calls and for the sampled ones apart.
 
 use crate::bridge::{plain, to_flat, translate};
@@ -181,15 +180,6 @@ pub mod arrange {
     pub use corgi::arrange::*;
     use super::*;
 
-    /// Time a corgi call that has no flat counterpart yet, so the table shows its load.
-    fn corgi_only<T>(op: &str, v: &Value, f: impl FnOnce() -> T) -> T {
-        if path().is_none() { return f(); }
-        let t = Instant::now();
-        let out = f();
-        record(op, shape(v), v.len(), t.elapsed(), None);
-        out
-    }
-
     pub fn gather(v: &Value, idx: &[usize]) -> Value {
         if path().is_none() { return corgi::arrange::gather(v, idx); }
         let key = shape(v);
@@ -260,11 +250,48 @@ pub mod arrange {
     }
 
     pub fn survey_groups(a: &Value, b: &Value) -> Vec<GroupRun> {
-        corgi_only("survey_groups", a, || corgi::arrange::survey_groups(a, b))
+        if path().is_none() { return corgi::arrange::survey_groups(a, b); }
+        let key = shape(a);
+        let go = sampled("survey_groups", &key);
+        let t = Instant::now();
+        let out = corgi::arrange::survey_groups(a, b);
+        let tc = t.elapsed();
+        let flat = go.then(|| flat_run(|| {
+            let mut h = Heap::new();
+            let (x, y) = (to_flat(&mut h, a), to_flat(&mut h, b));
+            let t = Instant::now();
+            let runs = h.survey(&x, &y);
+            let tf = t.elapsed();
+            (tf, runs)
+        }).map(|(tf, runs)| {
+            use crate::kernels::order::Run;
+            let agree = runs.len() == out.len() && runs.iter().zip(&out).all(|(r, g)| match (r, g) {
+                (Run::A(p, q), GroupRun::A(s, t)) | (Run::B(p, q), GroupRun::B(s, t)) => (p, q) == (s, t),
+                (Run::Both(p, q, r, u), GroupRun::Both(s, t, v, w)) => (p, q, r, u) == (s, t, v, w),
+                _ => false,
+            });
+            (tf, agree)
+        }));
+        record("survey_groups", key, a.len() + b.len(), tc, flat);
+        out
     }
 
     pub fn group_bounds(keys: &Value) -> Vec<usize> {
-        corgi_only("group_bounds", keys, || corgi::arrange::group_bounds(keys))
+        if path().is_none() { return corgi::arrange::group_bounds(keys); }
+        let key = shape(keys);
+        let go = sampled("group_bounds", &key);
+        let t = Instant::now();
+        let out = corgi::arrange::group_bounds(keys);
+        let tc = t.elapsed();
+        let flat = go.then(|| flat_run(|| {
+            let mut h = Heap::new();
+            let x = to_flat(&mut h, keys);
+            let t = Instant::now();
+            let b = h.group_bounds(&x);
+            (t.elapsed(), b)
+        }).map(|(tf, b)| (tf, b == out)));
+        record("group_bounds", key, keys.len(), tc, flat);
+        out
     }
 
     /// Equality of row pairs: zero where equal. The flat side is its batched structural compare.

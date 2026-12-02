@@ -199,7 +199,7 @@ impl<'a> Heap<'a> {
                 let Some(kind) = self.common_kind(ids) else {
                     let srcs: Vec<_> = ids.iter().map(|&s| self.ints(&V(s))).collect();
                     let mut out: Vec<i64> = Vec::with_capacity(rows);
-                    for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
+                    copy_spans(&mut out, &srcs, tags, sa, sz);
                     drop(srcs);
                     let col = self.push_col(Slot::Local(ColData::i64(out)));
                     return self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 });
@@ -207,7 +207,7 @@ impl<'a> Heap<'a> {
                 let d = by_kind!(kind, T => {
                     let mut out: Vec<T> = Vec::with_capacity(rows);
                     self.with_leaves(ids, |c| c.get::<T>(), |srcs| {
-                        for i in 0..tags.len() { out.extend_from_slice(&srcs[tags[i]][sa[i]..sz[i]]); }
+                        copy_spans(&mut out, srcs, tags, sa, sz);
                     });
                     ColData::new(out)
                 });
@@ -424,4 +424,14 @@ fn spans_as_rows(tags: &[usize], sa: &[usize], sz: &[usize]) -> (Vec<usize>, Vec
         ro.extend(sa[i]..sz[i]);
     }
     (rt, ro)
+}
+
+/// Spans `sa[i] .. sz[i]` of source `tags[i]`, appended in order. A short span is copied element
+/// by element: a `memcpy` call per span costs more than the copy for the spans of a few elements
+/// that appending enlisted values makes.
+fn copy_spans<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: &[S], tags: &[usize], sa: &[usize], sz: &[usize]) {
+    for i in 0..tags.len() {
+        let src = &srcs[tags[i]][sa[i]..sz[i]];
+        if src.len() <= 8 { for &x in src { out.push(x); } } else { out.extend_from_slice(src); }
+    }
 }
