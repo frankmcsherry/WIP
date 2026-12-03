@@ -7,9 +7,6 @@
 //! the rows a level reads and at the storage each column has, so that nothing is built per row
 //! and nothing is resolved or widened whole.
 
-// Its users land one module at a time.
-#![allow(dead_code)]
-
 use crate::col::ColRef;
 use crate::heap::{Ends, Heap, NodeKind, MISS};
 

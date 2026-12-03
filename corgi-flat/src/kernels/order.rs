@@ -9,7 +9,8 @@
 //! two sorted values and finds rows in sorted rows, and [`hash`] is the content hash. The ops and the host entry points, at the top, compose them.
 
 use crate::col::ColData;
-use crate::heap::{Ends, Heap, V};
+use crate::heap::path::Path;
+use crate::heap::{Ends, Heap, NodeKind, MISS, V};
 
 /// Bind `$w` to the order word of a leaf column's element (integers at either width compare as
 /// integers), and evaluate `$body`: the storage is matched once, outside any loop.
@@ -177,25 +178,31 @@ impl<'a> Heap<'a> {
     /// the haystack, a column at a time (see [`survey`]).
     pub fn find(&mut self, x: V) -> V {
         let (nd, hs) = self.unpair(x);
-        let (nel, hel) = (self.elems_of(nd.0), self.elems_of(hs.0));
+        let nel = self.elems_of(nd.0);
         // The needles sorted within their rows, then each row's needles surveyed against its row
         // of the haystack: a needle's range is the haystack rows equal to it, or the point where
         // it would go.
         let ends: Vec<i64> = self.ends(nd.0).iter().map(|z| z as i64).collect();
         let (perm, _, sorted) = self.sort_within(nel, &Ends::Col(&ends), true);
         let sorted = sorted.unwrap();
-        let (classes, starts) = {
-            let (ne, he) = (self.ends(nd.0), self.ends(hs.0));
+        let mut found = vec![(0, 0); perm.len()];
+        let starts = {
+            // The haystack read in place: a routed haystack through its positions, each row's
+            // elements a range of the base list's (a miss, the empty row).
+            let (hl, hp) = self.through(hs.0, &Path::top());
+            let NodeKind::List { elems: hel, .. } = self.hdrs[hl].kind else { panic!("find: a list expected") };
+            let (ne, he) = (self.ends(nd.0), self.ends(hl));
+            let row = |r: usize| { let b = hp.at(r); if b == MISS { (0, 0) } else { (he.start(b), he.end(b)) } };
             let (mut classes, mut starts, mut a) = (Vec::new(), Vec::with_capacity(ne.total()), 0);
             for (r, z) in ne.iter().enumerate() {
-                classes.push(((a, z), (he.start(r), he.end(r))));
-                starts.extend(std::iter::repeat_n(he.start(r), z - a));
+                let (s, e) = row(r);
+                classes.push(((a, z), (s, e)));
+                starts.extend(std::iter::repeat_n(s, z - a));
                 a = z;
             }
-            (classes, starts)
+            self.ranges_in(sorted.0, hel, &classes, &mut found);
+            starts
         };
-        let mut found = vec![(0, 0); perm.len()];
-        self.ranges_in(sorted.0, hel, &classes, &mut found);
         self.release(sorted);
         // Back to the needles' own order; a needle keeps its row, so its row's start is its own.
         let (mut lo, mut hi) = (vec![0i64; perm.len()], vec![0i64; perm.len()]);
