@@ -1,17 +1,31 @@
 //! Family 5: order. Sorting, top-k, runs of equal elements, search, and the content hash.
 //!
 //! Sorting goes a column at a time (see [`sort`]): each kind of node sorts its own rows within
-//! runs that the columns before it left, and hands its parts the same task. Comparing two values
-//! (survey, find) ranks the rows of a copy of both with that sort.
+//! runs that the columns before it left, and hands its parts the same task. Comparing two sorted
+//! values (survey, find) also goes a column at a time, narrowing ranges of one side in the other,
+//! and reads both where they are.
 //!
-//! The file holds three parts, each a module: [`sort`] orders a node's rows, [`search`] finds
-//! rows in sorted rows, and [`hash`] is the content hash. The ops and the host entry points, at the top, compose them.
+//! The file holds four parts, each a module: [`sort`] orders a node's rows, [`search`] finds
+//! rows in sorted rows, [`survey`] merges two sorted values, and [`hash`] is the content hash. The ops and the host entry points, at the top, compose them.
 
 use crate::col::ColData;
 use crate::heap::{Ends, Heap, V};
-use std::cmp::Ordering;
+
+/// Bind `$w` to the order word of a leaf column's element (integers at either width compare as
+/// integers), and evaluate `$body`: the storage is matched once, outside any loop.
+macro_rules! with_words {
+    ($c:expr, |$w:ident| $body:expr) => {
+        match $c {
+            $crate::col::ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ (1 << 63); $body }
+            $crate::col::ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ (1 << 63); $body }
+            $crate::col::ColRef::F64(s) => { let $w = |i: usize| $crate::col::key(s[i]); $body }
+            $crate::col::ColRef::Affine(f) => { let $w = |i: usize| f.at(i) as u64 ^ (1 << 63); $body }
+        }
+    };
+}
 
 mod foldhash;
+mod survey;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -86,32 +100,10 @@ impl<'a> Heap<'a> {
     /// How two sorted values interleave, as maximal runs (corgi's `survey_groups`): rows of one
     /// side all below the other side's next row, or a class of rows equal on both sides.
     ///
-    /// Both sides are ranked as one value (a copy of both), so that ranks compare across them;
-    /// the merge is then one pass over the ranks.
+    /// A column at a time, in place, with galloping merges: the work follows the runs reported,
+    /// not the rows (see [`survey`]).
     pub fn survey(&mut self, a: &V, b: &V) -> Vec<Run> {
-        let (na, nb) = (self.hdrs[a.0].rows, self.hdrs[b.0].rows);
-        // Two spans, one per side, so leaves copy as two ranges.
-        let both = V(self.gather_spans(&[a.0, b.0], &[0, 1], &[0, 0], &[na, nb]));
-        let rank = self.ranks(both.0);
-        self.release(both);
-        let cmp = |i: usize, j: usize| rank[i].cmp(&rank[na + j]);
-        let same = |i: usize, k: usize| rank[i] == rank[k];
-        let (mut i, mut j, mut out) = (0, 0, Vec::new());
-        while i < na || j < nb {
-            if j == nb { out.push(Run::A(i, na)); break; }
-            if i == na { out.push(Run::B(j, nb)); break; }
-            match cmp(i, j) {
-                Ordering::Less => { let lo = i; while i < na && cmp(i, j).is_lt() { i += 1; } out.push(Run::A(lo, i)); }
-                Ordering::Greater => { let lo = j; while j < nb && cmp(i, j).is_gt() { j += 1; } out.push(Run::B(lo, j)); }
-                Ordering::Equal => {
-                    let (ai, bj) = (i, j);
-                    while i < na && same(i, ai) { i += 1; }
-                    while j < nb && same(na + j, ai) { j += 1; }
-                    out.push(Run::Both(ai, i, bj, j));
-                }
-            }
-        }
-        out
+        self.survey_nodes(a.0, b.0)
     }
 
     /// A stable order of each row's elements by key, rows kept in place, and the sorted keys.
@@ -315,6 +307,7 @@ mod sort {
         }
 
         /// Each row of `n`'s dense rank among its rows, sorted as one run.
+        #[cfg(test)]
         pub(crate) fn ranks(&mut self, n: usize) -> Vec<u64> {
             let m = self.hdrs[n].rows;
             let (mut labels, mut index) = ((0..m as u64).collect::<Vec<_>>(), (0..m).collect::<Vec<_>>());
@@ -645,20 +638,6 @@ mod search {
     use crate::heap::{Heap, NodeKind, NONE};
     use std::cmp::Ordering;
 
-    const SIGN: u64 = 1 << 63;
-
-    /// Bind `$w` to the order word of a leaf column's element (integers at either width compare
-    /// as integers), and evaluate `$body`: the storage is matched once, outside any loop.
-    macro_rules! with_words {
-        ($c:expr, |$w:ident| $body:expr) => {
-            match $c {
-                ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ SIGN; $body }
-                ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ SIGN; $body }
-                ColRef::F64(s) => { let $w = |i: usize| key(s[i]); $body }
-                ColRef::Affine(f) => { let $w = |i: usize| f.at(i) as u64 ^ SIGN; $body }
-            }
-        };
-    }
 
     impl<'a> Heap<'a> {
         /// Narrow `ranges[i]`, haystack positions in node `hay`, to those equal to row `i` of node

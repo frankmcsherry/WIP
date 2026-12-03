@@ -670,6 +670,41 @@ mod sort_random {
         }
     }
 
+    /// The survey against a merge by `signs`, one pair at a time: the same maximal runs, for
+    /// sides of different sizes, some rows shared and some not.
+    #[test]
+    fn survey_agrees_with_structural_comparison() {
+        use crate::kernels::order::Run;
+        let mut r = Rng(0x1234_5678_9abc_def1);
+        for case in 0..400 {
+            let sh = shape(&mut r, 3);
+            let (n, m) = (r.below(40) as usize, r.below(40) as usize);
+            let mut h = Heap::new();
+            let sorted = |h: &mut Heap, v: V, n: usize| { let (perm, _) = h.sort_rows(&v, Ends::Col(&[n as i64])); h.gather(&[&v], &vec![0; n], &perm) };
+            let x = value(&mut h, &mut r, &sh, n);
+            let fresh = value(&mut h, &mut r, &sh, m);
+            // The second side: some rows of the first, some fresh.
+            let y = h.gather(&[&x, &fresh], &(0..m).map(|i| if n > 0 && i % 2 == 0 { 0 } else { 1 }).collect::<Vec<_>>(), &(0..m).map(|i| if n > 0 && i % 2 == 0 { r.below(n as u64) as usize } else { i }).collect::<Vec<_>>());
+            let (a, b) = (sorted(&mut h, x, n), sorted(&mut h, y, m));
+            let cmp = |h: &mut Heap, p: &V, i: usize, q: &V, j: usize| h.signs(p.id(), q.id(), &[i], &[j])[0];
+            let (mut i, mut j, mut expect) = (0, 0, Vec::new());
+            while i < n || j < m {
+                if j == m { expect.push(Run::A(i, n)); break; }
+                if i == n { expect.push(Run::B(j, m)); break; }
+                let s = cmp(&mut h, &a, i, &b, j);
+                let (si, sj) = (i, j);
+                if s < 0 { while i < n && cmp(&mut h, &a, i, &b, j) < 0 { i += 1; } expect.push(Run::A(si, i)); }
+                else if s > 0 { while j < m && cmp(&mut h, &a, i, &b, j) > 0 { j += 1; } expect.push(Run::B(sj, j)); }
+                else {
+                    while i < n && cmp(&mut h, &a, i, &a, si) == 0 { i += 1; }
+                    while j < m && cmp(&mut h, &b, j, &a, si) == 0 { j += 1; }
+                    expect.push(Run::Both(si, i, sj, j));
+                }
+            }
+            assert_eq!(h.survey(&a, &b), expect, "case {case} {sh:?} ({n} against {m})");
+        }
+    }
+
     /// The sort against `signs`, the flat engine's structural comparison: each segment in order,
     /// runs starting exactly where neighbours differ, equal rows in their input order, and the
     /// ranks ordered as the rows.

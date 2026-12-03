@@ -36,7 +36,7 @@ All from this directory, `cargo build --release --bins` first.
 - `target/release/conform`: 81 cases, flat against corgi.
 - `target/release/corpus --check`: corgi's algorithm corpus (`../corgi/benches/algorithms`), flat against corgi and the reference; without `--check` it also times both; `--profile` gives time per op.
 - `target/release/corpus --programs`: corgi's `programs/*.col`, results only.
-- `target/release/arrbench [ROWS]`: the arrangement calls DDIR makes most (gather, group bounds, survey, hash, sort) on `(Int, Text, Text)`.
+- `target/release/arrbench [ROWS]`: the arrangement calls DDIR makes most (gather, group bounds, survey, hash, sort) on `(Int, Text, Text)`, and survey also on `(Int, Int)` and on sides 1000 to 1.
 - `target/release/sortbench [ROWS [SEGMENT]]`: the arrangement sort on several key shapes.
 
 ## Status
@@ -63,7 +63,7 @@ How the kernels are held to their shape:
 
 Known open items:
 
-- Merging (survey) still ranks a copy of both sides, and should go column-wise next.
+- Survey refines one field at a time, where corgi merges up to four leaf fields as one tuple key: 1.5x corgi on `(Int, Int)` with sides 1000 to 1.
 - Sort, find and hash copy a route before reading it, where they could read through its positions.
 - Index columns are `usize`; `u32` would halve their bytes.
 - The sort's run bookkeeping costs about 6% in SortBy on short rows of integer pairs, against 10% faster text.

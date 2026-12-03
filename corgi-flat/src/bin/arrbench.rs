@@ -42,7 +42,7 @@ fn main() {
     let pos: Vec<usize> = (0..n).map(|_| r.next() as usize % n).collect();
     let per = |t: f64| t * 1e9 / n as f64;
     println!("| call | corgi ns/row | flat ns/row | flat / corgi | agree |\n|---|---:|---:|---:|---|");
-    let row = |name: &str, c: f64, f: f64, ok: bool| println!("| {name} | {:.1} | {:.1} | {:.2} | {ok} |", per(c), per(f), f / c);
+    let row = |name: &str, c: f64, f: f64, ok: bool| println!("| {name} | {:.2} | {:.2} | {:.2} | {ok} |", per(c), per(f), f / c);
 
     let mut out = None;
     let c = best(|| { let t = Instant::now(); out = Some(corgi::arrange::gather(&v, &pos)); t.elapsed().as_secs_f64() });
@@ -61,6 +61,26 @@ fn main() {
     let mut got = 0;
     let f = best(|| { let mut h = Heap::new(); let (x, y) = (to_flat(&mut h, &a), to_flat(&mut h, &b)); let t = Instant::now(); got = h.survey(&x, &y).len(); t.elapsed().as_secs_f64() });
     row("survey", c, f, got == out.len());
+
+    // Survey on sides of very different sizes, where the work should follow the smaller side, and
+    // on pairs of integers (DDIR's reachability keys).
+    let pairs = |r: &mut Rng, n: usize| sorted(&Value::Prod(vec![
+        Value::i64((0..n).map(|_| (r.next() % 1000) as i64).collect()),
+        Value::i64((0..n).map(|_| (r.next() % 1000) as i64).collect()),
+    ]));
+    let cases = [
+        ("survey, 1000 to 1", sorted(&rows(&mut r, n, 5000)), sorted(&rows(&mut r, n / 1000, 5000))),
+        ("survey (Int, Int)", pairs(&mut r, n / 2), pairs(&mut r, n / 2)),
+        ("survey (Int, Int), 1000 to 1", pairs(&mut r, n), pairs(&mut r, n / 1000)),
+    ];
+    for (name, a, b) in &cases {
+        let mut out = Vec::new();
+        let c = best(|| { let t = Instant::now(); out = corgi::arrange::survey_groups(a, b); t.elapsed().as_secs_f64() });
+        let mut got = Vec::new();
+        let f = best(|| { let mut h = Heap::new(); let (x, y) = (to_flat(&mut h, a), to_flat(&mut h, b)); let t = Instant::now(); got = h.survey(&x, &y); t.elapsed().as_secs_f64() });
+        let same = got.len() == out.len() && got.iter().zip(&out).all(|(g, o)| format!("{g:?}") == format!("{o:?}"));
+        row(name, c, f, same);
+    }
 
     let mut out = Vec::new();
     let c = best(|| { let t = Instant::now(); out = corgi::hash(&v); t.elapsed().as_secs_f64() });
