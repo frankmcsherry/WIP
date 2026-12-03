@@ -267,16 +267,15 @@ impl<'a> Heap<'a> {
 
     /// A leaf's `i64` elements, writable, if no one else can see them: the handle is the only
     /// reference to its header, and the column is local, borrowed, or uniquely held.
-    pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> {
+    pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> { self.leaf_mut::<i64>(v) }
+
+    /// A leaf's elements, writable in place: when only this handle holds the leaf and only the leaf
+    /// holds its column, and the column is stored as `T` (not affine).
+    pub fn leaf_mut<T: Elem>(&mut self, v: &V) -> Option<&mut [T]> {
         if self.hdrs[v.0].refs != 1 { return None; }
-        let NodeKind::Leaf { col, kind: Kind::I64 } = self.hdrs[v.0].kind else { return None };
-        if col == NONE || self.crefs[col] != 1 || self.col(col).affine().is_some() { return None; }
-        match &mut self.cols[col] {
-            Slot::Local(d) => Some(d.i64s_mut()),
-            Slot::Shared(a) => Arc::get_mut(a).map(|d| d.i64s_mut()),
-            Slot::Borrowed(l) => i64::of_lane_mut(l),
-            Slot::Dead => None,
-        }
+        let NodeKind::Leaf { col, kind } = self.hdrs[v.0].kind else { return None };
+        if kind != T::KIND || col == NONE || self.crefs[col] != 1 || self.col(col).affine().is_some() { return None; }
+        slot_mut::<T>(&mut self.cols[col])
     }
 
     /// Give an affine leaf a buffer of its values, for an op that reads leaves as slices. A column
@@ -650,4 +649,14 @@ pub enum Const {
     Tuple(Vec<Const>),
     /// The elements' shape, which an empty list needs, and the elements.
     List(Shape, Vec<Const>),
+}
+
+/// A column slot's elements as `T`, writable, if it is stored as `T` and writable.
+pub(crate) fn slot_mut<'s, T: Elem>(slot: &'s mut Slot<'_>) -> Option<&'s mut [T]> {
+    match slot {
+        Slot::Local(d) => Some(d.get_mut()),
+        Slot::Shared(a) => Arc::get_mut(a).map(|d| d.get_mut()),
+        Slot::Borrowed(l) => T::of_lane_mut(l),
+        Slot::Dead => None,
+    }
 }

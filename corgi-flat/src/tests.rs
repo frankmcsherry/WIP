@@ -713,3 +713,41 @@ mod sort_random {
         }
     }
 }
+
+/// Select blends into a side held only by the select, and leaves a side held elsewhere as it was.
+#[test]
+fn select_writes_in_place_only_into_an_unshared_side() {
+    let blend = |h: &mut Heap, share_then: bool, share_other: bool| {
+        let mask = h.leaf(ColData::u8(vec![1, 0, 1, 0]));
+        let then = h.leaf(ColData::i64(vec![10, 11, 12, 13]));
+        let other = h.leaf(ColData::i64(vec![20, 21, 22, 23]));
+        let keep_t = share_then.then(|| h.handle(then.id()));
+        let keep_o = share_other.then(|| h.handle(other.id()));
+        let out = h.select(mask, then, other);
+        assert_eq!(&*h.ints(&out), &[10, 21, 12, 23]);
+        if let Some(t) = keep_t { assert_eq!(&*h.ints(&t), &[10, 11, 12, 13], "a shared then is untouched"); }
+        if let Some(o) = keep_o { assert_eq!(&*h.ints(&o), &[20, 21, 22, 23], "a shared other is untouched"); }
+    };
+    let mut h = Heap::new();
+    for (t, o) in [(false, false), (true, false), (false, true), (true, true)] { blend(&mut h, t, o); }
+    // A side that is affine (row numbers) is read, not written.
+    let mask = h.leaf(ColData::u8(vec![1, 0, 1]));
+    let then = h.leaf(ColData::i64(vec![7, 7, 7]));
+    let rows = h.affine_leaf(crate::col::Affine::iota(3));
+    let out = h.select(mask, then, rows);
+    assert_eq!(&*h.ints(&out), &[7, 1, 7]);
+    // Bytes against words, and a constant against words: written into the words.
+    let mask = h.leaf(ColData::u8(vec![1, 0]));
+    let (bytes, words) = (h.leaf(ColData::u8(vec![1, 2])), h.leaf(ColData::i64(vec![300, 400])));
+    let out = h.select(mask, bytes, words);
+    assert_eq!(&*h.ints(&out), &[1, 400]);
+    let mask = h.leaf(ColData::u8(vec![1, 0]));
+    let (k, words) = (h.affine_leaf(crate::col::Affine::constant(5, 2)), h.leaf(ColData::i64(vec![300, 400])));
+    let out = h.select(mask, k, words);
+    assert_eq!(&*h.ints(&out), &[5, 400]);
+    // Bytes blend as bytes.
+    let mask = h.leaf(ColData::u8(vec![0, 1]));
+    let (a, b) = (h.leaf(ColData::u8(vec![1, 2])), h.leaf(ColData::u8(vec![3, 4])));
+    let out = h.select(mask, a, b);
+    assert_eq!(&*h.ints(&out), &[3, 2]);
+}

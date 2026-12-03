@@ -6,7 +6,7 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::col::{key, Affine, ColData, ColRef, Kind, Lane};
+use crate::col::{key, Affine, ColData, ColRef, Elem, Kind, Lane};
 use crate::with_int_slice;
 use crate::heap::{Ends, Heap, NodeKind, Slot, NONE, V};
 use std::sync::Arc;
@@ -308,6 +308,29 @@ impl<'a> Heap<'a> {
     /// Per-row blend: row `i` is `then[i]` where `mask[i]` is set, else `other[i]`. Leaves blend
     /// element by element; other shapes gather from the two sources by the mask.
     pub fn select(&mut self, mask: V, then: V, other: V) -> V {
+        // Two leaves at one storage: a branch-free blend written into whichever side is held
+        // only here, as a conditional move would.
+        if let (NodeKind::Leaf { kind: kt, .. }, NodeKind::Leaf { kind: ko, .. }) = (self.hdrs[then.id()].kind, self.hdrs[other.id()].kind) {
+            {
+                let done = match (kt, ko) {
+                    (Kind::U8, Kind::U8) => self.blend_in_place::<u8>(&mask, &then, &other),
+                    (Kind::F64, Kind::F64) => self.blend_in_place::<f64>(&mask, &then, &other),
+                    // Integers into an i64 side, the other side read at its storage (or as a constant).
+                    (Kind::I64, k) | (k, Kind::I64) if k != Kind::F64 => {
+                        if kt == Kind::I64 && self.blend_into_i64(&mask, &then, &other, true) { Some(true) }
+                        else if ko == Kind::I64 && self.blend_into_i64(&mask, &other, &then, false) { Some(false) }
+                        else { None }
+                    }
+                    _ => None,
+                };
+                if let Some(into_then) = done {
+                    self.release(mask);
+                    let (keep, drop) = if into_then { (then, other) } else { (other, then) };
+                    self.release(drop);
+                    return keep;
+                }
+            }
+        }
         if matches!(self.hdrs[then.id()].kind, NodeKind::Leaf { .. }) {
             let out = {
                 let m = self.mask(&mask);
@@ -343,6 +366,56 @@ impl<'a> Heap<'a> {
         self.release(then);
         self.release(other);
         out
+    }
+
+    /// Blend into `dst`, an `i64` leaf, in place when it can be written: position `i` keeps `dst`'s
+    /// value where the mask says `dst`'s side (`then` when `into_then`), else takes `src`'s, read at
+    /// its storage, or as its one value when it is a constant. Whether it was written.
+    fn blend_into_i64(&mut self, mask: &V, dst: &V, src: &V, into_then: bool) -> bool {
+        let (cm, cd, cs) = (self.leaf_col(mask), self.leaf_col(dst), self.leaf_col(src));
+        if cd == NONE || cs == NONE || cd == cs || cd == cm || self.leaf_mut::<i64>(dst).is_none() { return false; }
+        // Lift the written column out of the arena, so the other side and the mask can be read.
+        let mut slot = std::mem::replace(&mut self.cols[cd], Slot::Dead);
+        {
+            let d: &mut [i64] = crate::heap::slot_mut(&mut slot).expect("checked writable");
+            let m = self.mask(mask);
+            match self.col(cs) {
+                ColRef::Affine(f) if f.b == 0 => {
+                    for (x, &b) in d.iter_mut().zip(m.iter()) { *x = if (b != 0) == into_then { *x } else { f.a }; }
+                }
+                c => with_int_slice!(c, |s| for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) {
+                    *x = if (b != 0) == into_then { *x } else { i64::from(y) };
+                }),
+            }
+        }
+        self.cols[cd] = slot;
+        true
+    }
+
+    /// Blend `then` and `other` (leaves stored as `T`) by `mask` into one of them in place: into
+    /// `then` if it can be written, else into `other`. `Some(true)` if into `then`, `Some(false)` if
+    /// into `other`, `None` if neither can be written (or they share a column with each other or
+    /// the mask).
+    fn blend_in_place<T: Elem + Copy>(&mut self, mask: &V, then: &V, other: &V) -> Option<bool> {
+        let (cm, ct, co) = (self.leaf_col(mask), self.leaf_col(then), self.leaf_col(other));
+        for (dst, into_then) in [(then, true), (other, false)] {
+            let (cd, cs) = if into_then { (ct, co) } else { (co, ct) };
+            // The other side must be stored as `T` too (an affine column is not).
+            if cd == NONE || cs == NONE || cd == cs || cd == cm || T::of_ref(self.col(cs)).is_none() || self.leaf_mut::<T>(dst).is_none() { continue; }
+            // Lift the written column out of the arena, so the other side and the mask can be read.
+            let mut slot = std::mem::replace(&mut self.cols[cd], Slot::Dead);
+            {
+                let d: &mut [T] = crate::heap::slot_mut(&mut slot).expect("checked writable");
+                let s: &[T] = T::of_ref(self.col(cs)).expect("one storage");
+                let m = self.mask(mask);
+                for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) {
+                    *x = if (b != 0) == into_then { *x } else { y };
+                }
+            }
+            self.cols[cd] = slot;
+            return Some(into_then);
+        }
+        None
     }
 
     /// The order of element pairs of leaves `a` and `b`, read at their own storage when both are
