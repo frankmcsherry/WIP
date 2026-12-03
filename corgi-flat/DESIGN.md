@@ -137,10 +137,8 @@ Constant-factor gaps (sorted input, group bounds on products, gather of text, ha
 
 ## Open items
 
-- Sort resolves a route (a gathered value not yet copied) in full when it first reaches it, through `flat_node`.
-  That copies every element under the route, while the bound counts only the elements read to tell rows apart.
-  For example, `n` routed rows of 1,000 elements that differ at their first element have `D` about `n`, but the copy costs `1,000 n`.
-  It happens once per sort, not per position, so it is at most a factor of the row length, not a product of sizes.
-  Survey, find and `signs` read through routes instead; sort could do the same.
+- Sort resolves a route (a gathered value not yet copied) in full when it first reaches it, through `flat_node`, which copies every element under the route.
+  This is not counted against the bound: the sorted rows are moved into place anyway, by sort's own emit or by the caller's gather of the permutation, and that costs the same elements; copying first makes every later read contiguous.
+  Only a caller that wants the permutation and never moves the rows would pay it as extra.
 - One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.
 - A tied pair under a list of non-leaves costs 4 to 5 times `List<Int>` per position, from the small vectors each `sort_runs` call builds.
