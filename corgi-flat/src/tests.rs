@@ -587,3 +587,123 @@ fn densify_leaves_shared_affine_columns_alone() {
     assert_eq!(&*h.ints(&g), &[0, 5, 0]);
     assert_eq!(h.const_tag(s.id()), Some(0), "the sum's tags stay affine");
 }
+
+/// Random values of random shapes for the sort: leaves at each storage, products, sums, lists of
+/// leaves and lists of anything, empty rows and repeats included.
+mod sort_random {
+    use crate::col::ColData;
+    use crate::heap::{Ends, Heap, TagsIn, V};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
+        fn below(&mut self, k: u64) -> u64 { self.next() % k }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Sh { Int, Byte, Float, Const, Prod(Vec<Sh>), Sum(Vec<Sh>), List(Box<Sh>) }
+
+    fn shape(r: &mut Rng, depth: u32) -> Sh {
+        let leaf = |r: &mut Rng| match r.below(4) { 0 => Sh::Int, 1 => Sh::Byte, 2 => Sh::Float, _ => Sh::Const };
+        if depth == 0 { return leaf(r); }
+        match r.below(6) {
+            0 | 1 => leaf(r),
+            2 => Sh::Prod((0..1 + r.below(3)).map(|_| shape(r, depth - 1)).collect()),
+            3 => Sh::Sum((0..2 + r.below(2)).map(|_| shape(r, depth - 1)).collect()),
+            _ => Sh::List(Box::new(shape(r, depth - 1))),
+        }
+    }
+
+    fn value(h: &mut Heap, r: &mut Rng, sh: &Sh, n: usize) -> V {
+        match sh {
+            Sh::Int => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
+            Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
+            Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.5, 0.0, 1.5, f64::INFINITY][r.below(4) as usize]).collect())),
+            Sh::Const => h.leaf(ColData::i64(vec![7; n])),
+            Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
+            Sh::Sum(ls) => {
+                let tags: Vec<u8> = (0..n).map(|_| r.below(ls.len() as u64) as u8).collect();
+                let mut count = vec![0i64; ls.len()];
+                let offs: Vec<i64> = tags.iter().map(|&t| { count[t as usize] += 1; count[t as usize] - 1 }).collect();
+                let lanes: Vec<V> = ls.iter().zip(&count).map(|(l, &c)| value(h, r, l, c as usize)).collect();
+                h.sum(TagsIn::Column { tags, offs }, lanes)
+            }
+            Sh::List(e) => {
+                let mut ends = Vec::with_capacity(n);
+                let mut total = 0;
+                for _ in 0..n { total += if r.below(8) == 0 { r.below(20) } else { r.below(4) } as usize; ends.push(total); }
+                let elems = value(h, r, e, total);
+                h.list_with(ends, elems)
+            }
+        }
+    }
+
+    /// Find against `signs`: each needle's bounds in a sorted haystack are the counts of rows
+    /// below it and at or below it, for leaves (searched directly) and anything else (in lockstep).
+    #[test]
+    fn find_agrees_with_structural_comparison() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..200 {
+            let sh = shape(&mut r, 2);
+            let (n, k) = (1 + r.below(30) as usize, 1 + r.below(10) as usize);
+            let mut h = Heap::new();
+            let hay = value(&mut h, &mut r, &sh, n);
+            let (perm, _) = h.sort_rows(&hay, Ends::Col(&[n as i64]));
+            let sorted = h.gather(&[&hay], &vec![0; n], &perm);
+            let picks: Vec<usize> = (0..k).map(|_| r.below(n as u64) as usize).collect();
+            let fresh = value(&mut h, &mut r, &sh, k);
+            // Needles: some rows of the haystack, some fresh rows.
+            let needles = h.gather(&[&hay, &fresh], &(0..k).map(|i| i % 2).collect::<Vec<_>>(), &(0..k).map(|i| if i % 2 == 0 { picks[i] } else { i }).collect::<Vec<_>>());
+            let expect: Vec<(i64, i64)> = (0..k).map(|i| {
+                let s = h.signs(needles.id(), sorted.id(), &vec![i; n], &(0..n).collect::<Vec<_>>());
+                (s.iter().filter(|&&x| x > 0).count() as i64, s.iter().filter(|&&x| x >= 0).count() as i64)
+            }).collect();
+            let (nl, hl) = (h.list_with(vec![k], needles), h.list_with(vec![n], sorted));
+            let x = h.prod([nl, hl]);
+            let out = h.find(x);
+            let crate::inspect::Plain::List(_, pair) = h.plain(&out) else { panic!() };
+            let crate::inspect::Plain::Tuple(fields) = *pair else { panic!() };
+            let (crate::inspect::Plain::Ints(lo), crate::inspect::Plain::Ints(hi)) = (&fields[0], &fields[1]) else { panic!() };
+            let got: Vec<(i64, i64)> = lo.iter().copied().zip(hi.iter().copied()).collect();
+            assert_eq!(got, expect, "case {case} {sh:?}");
+        }
+    }
+
+    /// The sort against `signs`, the flat engine's structural comparison: each segment in order,
+    /// runs starting exactly where neighbours differ, equal rows in their input order, and the
+    /// ranks ordered as the rows.
+    #[test]
+    fn sort_agrees_with_structural_comparison() {
+        let mut r = Rng(0x2545_f491_4f6c_dd1d);
+        for case in 0..400 {
+            let sh = shape(&mut r, 3);
+            let n = 1 + r.below(60) as usize;
+            let mut h = Heap::new();
+            let v = value(&mut h, &mut r, &sh, n);
+            let mut ends: Vec<i64> = (1..n).filter(|_| r.below(8) == 0).map(|i| i as i64).collect();
+            ends.push(n as i64);
+            let (perm, starts) = h.sort_rows(&v, Ends::Col(&ends));
+            let mut sorted = perm.clone();
+            sorted.sort();
+            assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "case {case} {sh:?}: a permutation");
+            let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|q| (perm[q - 1], perm[q])).unzip();
+            let signs = h.signs(v.id(), v.id(), &prev, &cur);
+            let seg_of = |row: usize| ends.partition_point(|&e| e as usize <= row);
+            for q in 0..n { assert_eq!(seg_of(perm[q]), seg_of(q), "case {case}: rows stay in their segment"); }
+            for q in 1..n {
+                let boundary = seg_of(q) != seg_of(q - 1);
+                if !boundary {
+                    assert!(signs[q - 1] <= 0, "case {case} {sh:?}: positions {} and {q} out of order", q - 1);
+                    if signs[q - 1] == 0 { assert!(perm[q - 1] < perm[q], "case {case} {sh:?}: not stable"); }
+                }
+                assert_eq!(starts[q], boundary || signs[q - 1] != 0, "case {case} {sh:?}: run start at {q}");
+            }
+            let ranks = h.ranks(v.id());
+            let all: Vec<usize> = (0..n).collect();
+            for (i, j) in all.iter().flat_map(|&i| all.iter().map(move |&j| (i, j))) {
+                let s = h.signs(v.id(), v.id(), &[i], &[j])[0];
+                assert_eq!(ranks[i].cmp(&ranks[j]) as i8, s.signum(), "case {case} {sh:?}: ranks of rows {i} and {j}");
+            }
+        }
+    }
+}

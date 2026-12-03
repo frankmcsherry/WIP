@@ -23,6 +23,7 @@ A node owns nothing; every field is an index.
 - `col`, `heap`: columns and the arena, with routes and gather.
 - `term`: values outside the arena (extract and import).
 - `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison.
+  In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
 - `bridge`: corgi graphs and values into the flat engine; the only module besides `shadow` that depends on corgi.
 - `shadow`: drop-in replacements for corgi's `eval_graph`, `hash` and `arrange` calls, which return corgi's answer and, with `FLAT_SHADOW=<file>`, also run the flat engine, compare, and time both. `shadow::census` counts a host's resident columns by role (`FLAT_CENSUS=<file>`).
@@ -59,6 +60,6 @@ Measured time, flat over corgi (lower is better; under 1 is faster than corgi):
 Known open items:
 
 - Kernels read the arena's internals directly; a small read API (match a column's storage once, hand back a slice or a stride) would hide the representation and remove a class of per-row storage matches.
-- `sort_blocks` is the largest remaining gap; on already-sorted input the time goes into building keys before noticing nothing moves.
+- The sort now goes a column at a time (datatoad's and corgi's contract), and find narrows a column at a time; merging (survey) still ranks a copy of both sides, and should go column-wise next. The LDBC figures above predate this change.
 - `BinK`/`CmpK` (ops with a constant) are redundant now that `bin` reads a constant operand.
 - Affine row ends with `a != b` are handled in three places but never built.
