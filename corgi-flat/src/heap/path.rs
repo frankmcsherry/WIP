@@ -9,6 +9,7 @@
 
 use crate::col::ColRef;
 use crate::heap::{Ends, Heap, NodeKind, MISS};
+use crate::with_ints;
 
 /// One row map.
 #[derive(Clone, Copy)]
@@ -59,6 +60,25 @@ impl<'h> Path<'h> {
     #[inline]
     pub(crate) fn at(&self, r: usize) -> usize {
         self.0.iter().fold(r, |r, s| s.apply(r))
+    }
+
+    /// The node's rows for named rows `rows`, each a row or [`MISS`]: [`Path::at`] for a batch,
+    /// with each step's storage matched once rather than once per row.
+    pub(crate) fn map(&self, rows: &[usize]) -> Vec<usize> {
+        let mut out = rows.to_vec();
+        for s in &self.0 {
+            match *s {
+                Step::At(c) => {
+                    let len = c.len();
+                    with_ints!(c, |q| for r in out.iter_mut() {
+                        // `MISS` is past every column, so it stays a miss.
+                        *r = if *r < len { let x = q(*r); if x < 0 { MISS } else { x as usize } } else { MISS };
+                    });
+                }
+                Step::Pos(e, p) => for r in out.iter_mut() { if *r != MISS { *r = e.start(*r) + p; } },
+            }
+        }
+        out
     }
 }
 

@@ -7,8 +7,9 @@
 //! with one slice replaced by the value.
 
 use crate::col::{key, Affine, ColData, ColRef, Elem, Kind, Lane};
-use crate::with_int_slice;
+use crate::{with_int_slice, with_ints};
 use crate::heap::{Ends, Heap, NodeKind, Slot, NONE, V};
+use crate::heap::path::Path;
 use std::sync::Arc;
 
 /// The family's ops, as programs name them.
@@ -114,6 +115,18 @@ macro_rules! with_pred {
             Pred::Le => { let $t = |o: std::cmp::Ordering| o.is_le(); $body }
             Pred::Gt => { let $t = |o: std::cmp::Ordering| o.is_gt(); $body }
             Pred::Ge => { let $t = |o: std::cmp::Ordering| o.is_ge(); $body }
+        }
+    };
+}
+
+/// [`with_ints`] for reads that may miss: `$f(i)` is the `i`th integer, or zero past the column.
+macro_rules! with_ints_or_zero {
+    ($c:expr, |$f:ident| $body:expr) => {
+        match $c {
+            ColRef::I64(s) => { let $f = |i: usize| s.get(i).map_or(0, |&x| x); $body }
+            ColRef::U8(s) => { let $f = |i: usize| s.get(i).map_or(0, |&x| x as i64); $body }
+            ColRef::Affine(a) => { let $f = |i: usize| if i < a.len { a.at(i) } else { 0 }; $body }
+            ColRef::F64(_) => panic!("integers expected, found floats"),
         }
     };
 }
@@ -417,52 +430,66 @@ impl<'a> Heap<'a> {
         None
     }
 
-    /// The order of element pairs of leaves `a` and `b`, read at their own storage when both are
-    /// `u8` or both `i64` (else `None`): one element compare per pair, no widening copy.
-    fn leaf_signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
-        fn go<T: Ord>(x: &[T], y: &[T], ia: &[usize], ib: &[usize]) -> Vec<i8> { ia.iter().zip(ib).map(|(&i, &j)| x[i].cmp(&y[j]) as i8).collect() }
-        let col = |n: usize| match self.hdrs[n].kind { NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)), _ => None };
-        match (col(a)?, col(b)?) {
-            (ColRef::U8(x), ColRef::U8(y)) => Some(go(x, y, ia, ib)),
-            (ColRef::I64(x), ColRef::I64(y)) => Some(go(x, y, ia, ib)),
+    /// A leaf's column at its own storage, or `None` for a node that is not a leaf. A leaf with
+    /// no column has no elements.
+    fn leaf_ref(&self, n: usize) -> Option<ColRef<'_>> {
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { col, kind } if col == NONE => Some(if kind == Kind::F64 { ColRef::F64(&[]) } else { ColRef::I64(&[]) }),
+            NodeKind::Leaf { col, .. } => Some(self.col(col)),
             _ => None,
         }
     }
 
-    /// The order of row pairs of leaves `a` and `b`, whose rows are the element ranges `ra` and
-    /// `rb` give, compared as slices: when both are stored as `u8` or both as `i64`, else `None`.
-    /// The storages and the row ends are matched once, and each pair is one slice comparison.
-    fn row_signs(&self, a: usize, b: usize, ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
-        let col = |n: usize| match self.hdrs[n].kind { NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)), _ => None };
-        match (col(a)?, col(b)?) {
-            (ColRef::U8(x), ColRef::U8(y)) => Some(by_ends(x, y, ra, rb, ia, ib)),
-            (ColRef::I64(x), ColRef::I64(y)) => Some(by_ends(x, y, ra, rb, ia, ib)),
-            _ => None,
+    /// The order of element pairs of leaves `a` and `b`, read at their own storage: each side's
+    /// storage matched once (an affine column read as `a + b * i`, a `u8` column widened per
+    /// element), one element compare per pair, no widening copy. A row past a leaf's column (a
+    /// miss) reads as the default, zero.
+    fn leaf_signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        fn go<K: Ord>(x: impl Fn(usize) -> K, y: impl Fn(usize) -> K, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+            ia.iter().zip(ib).map(|(&i, &j)| x(i).cmp(&y(j)) as i8).collect()
         }
+        let (ca, cb) = (self.leaf_ref(a).expect("compare: shape mismatch"), self.leaf_ref(b).expect("compare: shape mismatch"));
+        // The guard against a miss is the bounds check a read would make anyway.
+        if let (ColRef::F64(x), ColRef::F64(y)) = (ca, cb) {
+            return go(|i| key(x.get(i).copied().unwrap_or_default()), |j| key(y.get(j).copied().unwrap_or_default()), ia, ib);
+        }
+        with_ints_or_zero!(ca, |x| with_ints_or_zero!(cb, |y| go(x, y, ia, ib)))
+    }
+
+    /// The order of row pairs of lists whose elements are leaves `a` and `b`, rows given by row
+    /// ends `ra` and `rb`, compared as slices up to their first difference: `None` when the
+    /// elements are not leaves. The storages and the row ends are matched once, and each pair is
+    /// one slice comparison (floats by their keys; integers at different storages, or affine,
+    /// element by element through their readers). A missed row is empty.
+    fn row_signs(&self, a: usize, b: usize, ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
+        Some(match (self.leaf_ref(a)?, self.leaf_ref(b)?) {
+            (ColRef::U8(x), ColRef::U8(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| x[a0..a1].cmp(&y[b0..b1])),
+            (ColRef::I64(x), ColRef::I64(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| x[a0..a1].cmp(&y[b0..b1])),
+            (ColRef::F64(x), ColRef::F64(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| x[a0..a1].iter().map(|&v| key(v)).cmp(y[b0..b1].iter().map(|&v| key(v)))),
+            (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| (a0..a1).map(&x).cmp((b0..b1).map(&y))))),
+        })
     }
 
     /// The structural order of row pairs: for each `k`, the sign of comparing row `ia[k]` of node
     /// `a` with row `ib[k]` of node `b` (`-1`, `0`, `1`). Leaves compare by value (floats by their
     /// keys); products field by field; lists element by element, then by length; sums by tag,
     /// then by payload. One pass per level of the shape, over all pairs at once.
-    pub fn signs(&mut self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
-        self.flat_node(a);
-        self.flat_node(b);
+    ///
+    /// Each level reads its nodes at the pairs it is handed only (DESIGN.md, "Reading a node at a
+    /// level's rows"): a route is read through its positions at the pairs, never resolved, and a
+    /// leaf at its own storage, never widened whole. A row that does not exist (a miss, from a
+    /// route or past a node's rows) reads as the default of the node's type: zero, the empty
+    /// list, a sum's first lane at its default.
+    pub fn signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        if matches!(self.hdrs[a].kind, NodeKind::Select { .. }) || matches!(self.hdrs[b].kind, NodeKind::Select { .. }) {
+            // The pairs mapped through the routes' positions, a miss to `MISS`; then the bases.
+            let (a, pa) = self.through(a, &Path::top());
+            let (b, pb) = self.through(b, &Path::top());
+            return self.signs(a, b, &pa.map(ia), &pb.map(ib));
+        }
         let n = ia.len();
         match self.hdrs[a].kind {
-            NodeKind::Leaf { kind, .. } => {
-                let (va, vb) = (V(a), V(b));
-                let out = if kind == Kind::F64 {
-                    let (x, y) = (self.floats(&va), self.floats(&vb));
-                    ia.iter().zip(ib).map(|(&i, &j)| key(x[i]).cmp(&key(y[j])) as i8).collect()
-                } else if let Some(out) = self.leaf_signs(a, b, ia, ib) {
-                    out
-                } else {
-                    let (x, y) = (self.ints(&va), self.ints(&vb));
-                    ia.iter().zip(ib).map(|(&i, &j)| x[i].cmp(&y[j]) as i8).collect()
-                };
-                out
-            }
+            NodeKind::Leaf { .. } => self.leaf_signs(a, b, ia, ib),
             NodeKind::Prod { start: sa, n: k } => {
                 let NodeKind::Prod { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
                 let mut out = vec![0i8; n];
@@ -478,28 +505,49 @@ impl<'a> Heap<'a> {
             }
             NodeKind::List { elems: ea, .. } => {
                 let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
-                // Lists of leaves stored alike: each pair of rows compared as two slices.
-                self.flat_node(ea);
-                self.flat_node(eb);
+                // Lists of leaves: each pair of rows compared as two slices.
                 let (ra, rb) = (self.ends(a), self.ends(b));
                 if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
-                let spans: Vec<((usize, usize), (usize, usize))> = self.spans_of(a, ia).into_iter().zip(self.spans_of(b, ib)).collect();
-                // Element pairs up to the shorter row, with the pair each belongs to.
-                let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
-                for (k, &((a0, a1), (b0, b1))) in spans.iter().enumerate() {
-                    let m = (a1 - a0).min(b1 - b0);
-                    owner.extend(std::iter::repeat_n(k, m));
-                    pa.extend(a0..a0 + m);
-                    pb.extend(b0..b0 + m);
-                }
-                let s = if owner.is_empty() { Vec::new() } else { self.signs(ea, eb, &pa, &pb) };
+                // Lists of anything else: position by position over the pairs still tied, so a
+                // pair is read only up to its first difference. Positions go in windows of
+                // doubling width (1, 2, 4, ...), which bounds the calls below by the log of the
+                // longest shared prefix and the elements read by twice those compared.
+                let span = |e: Ends, r: usize| if r < e.rows() { (e.start(r), e.end(r)) } else { (0, 0) };
+                let sa: Vec<(usize, usize)> = ia.iter().map(|&r| span(ra, r)).collect();
+                let sb: Vec<(usize, usize)> = ib.iter().map(|&r| span(rb, r)).collect();
                 let mut out = vec![0i8; n];
-                let mut decided = vec![false; n];
-                for (&k, s) in owner.iter().zip(s) {
-                    if !decided[k] && s != 0 { out[k] = s; decided[k] = true; }
-                }
-                for (k, &((a0, a1), (b0, b1))) in spans.iter().enumerate() {
-                    if !decided[k] { out[k] = (a1 - a0).cmp(&(b1 - b0)) as i8; }
+                let mut live: Vec<usize> = (0..n).collect();
+                let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut p, mut w) = (0, 1);
+                while !live.is_empty() {
+                    // Element pairs at positions `p .. p + w`, up to the shorter row, with the pair
+                    // each belongs to.
+                    owner.clear();
+                    pa.clear();
+                    pb.clear();
+                    for &k in &live {
+                        let ((a0, a1), (b0, b1)) = (sa[k], sb[k]);
+                        let m = (a1 - a0).min(b1 - b0).saturating_sub(p).min(w);
+                        owner.extend(std::iter::repeat_n(k, m));
+                        pa.extend(a0 + p..a0 + p + m);
+                        pb.extend(b0 + p..b0 + p + m);
+                    }
+                    if !owner.is_empty() {
+                        let s = self.signs(ea, eb, &pa, &pb);
+                        // A pair's elements are in position order: its first nonzero sign decides it.
+                        for (&k, s) in owner.iter().zip(s) {
+                            if out[k] == 0 { out[k] = s; }
+                        }
+                    }
+                    // A pair still tied whose shorter row ended in the window is decided by length.
+                    live.retain(|&k| {
+                        if out[k] != 0 { return false; }
+                        let (la, lb) = (sa[k].1 - sa[k].0, sb[k].1 - sb[k].0);
+                        if la.min(lb) <= p + w { out[k] = la.cmp(&lb) as i8; return false; }
+                        true
+                    });
+                    p += w;
+                    w *= 2;
                 }
                 out
             }
@@ -519,23 +567,23 @@ impl<'a> Heap<'a> {
                 }
                 out
             }
-            NodeKind::Select { .. } => unreachable!("resolved above"),
+            NodeKind::Select { .. } => unreachable!("read through above"),
         }
     }
 }
 
-/// Pairs of rows of `x` and `y` compared as slices, rows given by row ends `ra` and `rb`: one
-/// loop for each pairing of row-end storages.
-fn by_ends<T: Ord>(x: &[T], y: &[T], ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Vec<i8> {
-    fn go<T: Ord>(x: &[T], y: &[T], sa: impl Fn(usize) -> (usize, usize), sb: impl Fn(usize) -> (usize, usize), ia: &[usize], ib: &[usize]) -> Vec<i8> {
-        ia.iter().zip(ib).map(|(&i, &j)| { let ((a0, a1), (b0, b1)) = (sa(i), sb(j)); x[a0..a1].cmp(&y[b0..b1]) as i8 }).collect()
+/// Pairs of rows compared by `f` on their element ranges, rows given by row ends `ra` and `rb`
+/// (a row past the ends, a miss, is empty): one loop for each pairing of row-end storages.
+fn by_ends(ra: Ends, rb: Ends, ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> std::cmp::Ordering) -> Vec<i8> {
+    fn go(sa: impl Fn(usize) -> (usize, usize), sb: impl Fn(usize) -> (usize, usize), ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> std::cmp::Ordering) -> Vec<i8> {
+        ia.iter().zip(ib).map(|(&i, &j)| f(sa(i), sb(j)) as i8).collect()
     }
-    fn col(e: &[i64]) -> impl Fn(usize) -> (usize, usize) + '_ { move |r| (if r == 0 { 0 } else { e[r - 1] as usize }, e[r] as usize) }
-    fn aff(f: Affine) -> impl Fn(usize) -> (usize, usize) { move |r| (if r == 0 { 0 } else { f.at(r - 1) as usize }, f.at(r) as usize) }
+    fn col(e: &[i64]) -> impl Fn(usize) -> (usize, usize) + '_ { move |r| if r < e.len() { (if r == 0 { 0 } else { e[r - 1] as usize }, e[r] as usize) } else { (0, 0) } }
+    fn aff(f: Affine) -> impl Fn(usize) -> (usize, usize) { move |r| if r < f.len { (if r == 0 { 0 } else { f.at(r - 1) as usize }, f.at(r) as usize) } else { (0, 0) } }
     match (ra, rb) {
-        (Ends::Col(p), Ends::Col(q)) => go(x, y, col(p), col(q), ia, ib),
-        (Ends::Col(p), Ends::Affine(q)) => go(x, y, col(p), aff(q), ia, ib),
-        (Ends::Affine(p), Ends::Col(q)) => go(x, y, aff(p), col(q), ia, ib),
-        (Ends::Affine(p), Ends::Affine(q)) => go(x, y, aff(p), aff(q), ia, ib),
+        (Ends::Col(p), Ends::Col(q)) => go(col(p), col(q), ia, ib, f),
+        (Ends::Col(p), Ends::Affine(q)) => go(col(p), aff(q), ia, ib, f),
+        (Ends::Affine(p), Ends::Col(q)) => go(aff(p), col(q), ia, ib, f),
+        (Ends::Affine(p), Ends::Affine(q)) => go(aff(p), aff(q), ia, ib, f),
     }
 }

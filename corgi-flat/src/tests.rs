@@ -572,17 +572,17 @@ mod eval_tests {
     }
 }
 
-/// Densifying a leaf for a gather leaves a column it shares affine: a sum's constant tags, read
-/// as a leaf (as `unweave` does), keep the sum's one-lane fast path.
+/// A gather reads an affine leaf at its storage, so a column it shares stays affine: a sum's
+/// constant tags, read as a leaf (as `unweave` does), keep the sum's one-lane fast path.
 #[test]
-fn densify_leaves_shared_affine_columns_alone() {
+fn gather_leaves_shared_affine_columns_alone() {
     let mut h = Heap::new();
     let lane = h.leaf(crate::col::ColData::i64(vec![7, 8, 9]));
     let s = h.sum(TagsIn::Const { tag: 0, rows: 3 }, [lane]);
     let crate::heap::NodeKind::Sum { tags, .. } = h.header(&s).kind else { panic!() };
     let t = h.leaf_on(tags);
     let other = h.leaf(crate::col::ColData::i64(vec![5]));
-    // Two sources, so the constant fast path does not apply and the tag leaf is made dense.
+    // Two sources, so the constant fast path does not apply and the tag leaf is read in place.
     let g = h.gather(&[&t, &other], &[0, 1, 0], &[2, 0, 1]);
     assert_eq!(&*h.ints(&g), &[0, 5, 0]);
     assert_eq!(h.const_tag(s.id()), Some(0), "the sum's tags stay affine");
@@ -779,6 +779,152 @@ mod sort_random {
         for (i, j) in all.iter().flat_map(|&i| all.iter().map(move |&j| (i, j))) {
             let s = h.signs(v.id(), v.id(), &[i], &[j])[0];
             assert_eq!(ranks[i].cmp(&ranks[j]) as i8, s.signum(), "case {case} {sh:?}: ranks of rows {i} and {j}");
+        }
+    }
+
+    /// Positions into `n` rows, some of them misses (past the end, or `usize::MAX`).
+    fn picks(r: &mut Rng, k: usize, n: usize) -> Vec<usize> {
+        (0..k).map(|_| match r.below(6) { 0 => n + r.below(3) as usize, 1 => usize::MAX, _ => r.below(n.max(1) as u64) as usize }).collect()
+    }
+
+    /// `signs` through a route of a route, with misses in both and at pairs that include misses,
+    /// agrees with `signs` on copies of the same rows, where a miss is held as the type's default;
+    /// and the route, resolved, holds the copies' rows.
+    #[test]
+    fn signs_through_routes_and_misses_agrees_with_copies() {
+        let mut r = Rng(0x5851_f42d_4c95_7f2d);
+        for case in 0..400 {
+            let sh = shape(&mut r, 3);
+            let n = 1 + r.below(30) as usize;
+            let mut h = Heap::new();
+            let v = value(&mut h, &mut r, &sh, n);
+            let (k1, k2) = (1 + r.below(30) as usize, 1 + r.below(30) as usize);
+            let (p1, p2) = (picks(&mut r, k1, n), picks(&mut r, k2, k1));
+            let r1 = h.gather(&[&v], &vec![0; k1], &p1);
+            let r2 = h.gather(&[&r1], &vec![0; k2], &p2);
+            if let Some((base, _)) = h.peek(&r2) { assert_eq!(base, v.id(), "case {case} {sh:?}: routes compose"); }
+            let c1 = h.gather_copy(&[&v], &vec![0; k1], &p1);
+            let c2 = h.gather_copy(&[&c1], &vec![0; k2], &p2);
+            let m = 1 + r.below(40) as usize;
+            let (ia, ib) = (picks(&mut r, m, k2), picks(&mut r, m, k2));
+            let expect = h.signs(c2.id(), c2.id(), &ia, &ib);
+            assert_eq!(h.signs(r2.id(), r2.id(), &ia, &ib), expect, "case {case} {sh:?}: signs through routes");
+            assert_eq!(h.signs(r2.id(), c2.id(), &ia, &ib), expect, "case {case} {sh:?}: a route against a copy");
+            assert!(h.signs(r2.id(), c2.id(), &ia, &ia).iter().all(|&s| s == 0), "case {case} {sh:?}: a row equals its copy");
+            // Resolved (the inspector does not read through a route with misses), the same rows.
+            h.flat(&r2);
+            assert_eq!(h.plain(&r2), h.plain(&c2), "case {case} {sh:?}: a route of a route");
+        }
+    }
+
+    /// An integer leaf at a random storage (`i64`, `u8`, row numbers, a constant, or affine with
+    /// any slope), and its values.
+    fn any_ints(h: &mut Heap, r: &mut Rng, n: usize) -> (V, Vec<i64>) {
+        use crate::col::Affine;
+        let xs: Vec<i64> = match r.below(5) {
+            0 => (0..n).map(|_| r.below(5) as i64 - 2).collect(),
+            1 => (0..n).map(|_| r.below(4) as i64).collect(),
+            2 => (0..n as i64).collect(),
+            3 => vec![r.below(3) as i64; n],
+            _ => { let (a, b) = (r.below(5) as i64 - 2, r.below(3) as i64 - 1); (0..n as i64).map(|i| a + b * i).collect() }
+        };
+        let v = match r.below(5) {
+            _ if xs.iter().all(|&x| (0..256).contains(&x)) && r.below(2) == 0 => h.leaf(ColData::u8(xs.iter().map(|&x| x as u8).collect())),
+            _ if n > 1 && xs.windows(2).all(|w| w[1] - w[0] == xs[1] - xs[0]) => h.affine_leaf(Affine { a: xs[0], b: xs[1] - xs[0], len: n }),
+            _ => h.leaf(ColData::i64(xs.clone())),
+        };
+        (v, xs)
+    }
+
+    /// Leaves at any storage, and lists of them, compare and gather as their values do, read at
+    /// their storage: against the same values held as `i64`, with misses reading as zero (or an
+    /// empty row).
+    #[test]
+    fn leaves_at_any_storage_compare_and_gather_as_their_values() {
+        let mut r = Rng(0x0bad_cafe_1234_5677);
+        for case in 0..400 {
+            let n = 1 + r.below(20) as usize;
+            let mut h = Heap::new();
+            let (a, xa) = any_ints(&mut h, &mut r, n);
+            let (b, xb) = any_ints(&mut h, &mut r, n);
+            let (da, db) = (h.leaf(ColData::i64(xa.clone())), h.leaf(ColData::i64(xb.clone())));
+            let m = 1 + r.below(30) as usize;
+            let (ia, ib) = (picks(&mut r, m, n), picks(&mut r, m, n));
+            let at = |x: &[i64], i: usize| x.get(i).copied().unwrap_or(0);
+            let expect: Vec<i8> = ia.iter().zip(&ib).map(|(&i, &j)| at(&xa, i).cmp(&at(&xb, j)) as i8).collect();
+            assert_eq!(h.signs(a.id(), b.id(), &ia, &ib), expect, "case {case}: leaves");
+            // Gathers from one and two sources, with misses.
+            let tags: Vec<usize> = (0..m).map(|_| r.below(2) as usize).collect();
+            let offs = picks(&mut r, m, n);
+            for (srcs, dense) in [(vec![&a], vec![&da]), (vec![&a, &b], vec![&da, &db])] {
+                let tags: Vec<usize> = tags.iter().map(|&t| t % srcs.len()).collect();
+                let g = h.gather_copy(&srcs, &tags, &offs);
+                let e = h.gather_copy(&dense, &tags, &offs);
+                assert_eq!(h.plain(&g), h.plain(&e), "case {case}: gather of leaves");
+            }
+            // Lists of them, rows of any length: compared as slices, and gathered as spans.
+            let mut ends = Vec::new();
+            let mut z = 0;
+            while z < n { z = (z + r.below(4) as usize).min(n); ends.push(z); }
+            let rows = ends.len();
+            let lists: Vec<V> = [&a, &b, &da, &db].iter().map(|e| { let e = h.handle(e.id()); h.list_with(ends.clone(), e) }).collect();
+            let (ia, ib) = (picks(&mut r, m, rows), picks(&mut r, m, rows));
+            let expect = h.signs(lists[2].id(), lists[3].id(), &ia, &ib);
+            assert_eq!(h.signs(lists[0].id(), lists[1].id(), &ia, &ib), expect, "case {case}: lists of leaves");
+            let offs: Vec<usize> = (0..m).map(|_| r.below(rows as u64) as usize).collect();
+            for miss in [false, true] {
+                let mut offs = offs.clone();
+                if miss { offs[0] = usize::MAX; }
+                let g = h.gather_copy(&[&lists[0], &lists[1]], &tags, &offs);
+                let e = h.gather_copy(&[&lists[2], &lists[3]], &tags, &offs);
+                assert_eq!(h.plain(&g), h.plain(&e), "case {case}: gather of lists (miss {miss})");
+            }
+        }
+    }
+
+    /// Lists of floats compare by the floats' keys, a row that is a prefix of another first.
+    #[test]
+    fn lists_of_floats_compare_lexicographically() {
+        use crate::col::key;
+        let mut r = Rng(0x7777_1234_abcd_0001);
+        for case in 0..200 {
+            let n = 1 + r.below(10) as usize;
+            let rows: Vec<Vec<f64>> = (0..n).map(|_| (0..r.below(5)).map(|_| [-0.5, 0.0, 1.5][r.below(3) as usize]).collect()).collect();
+            let mut h = Heap::new();
+            let ends: Vec<usize> = rows.iter().scan(0, |z, x| { *z += x.len(); Some(*z) }).collect();
+            let e = h.leaf(ColData::f64(rows.concat()));
+            let v = h.list_with(ends, e);
+            let (ia, ib) = (picks(&mut r, 12, n), picks(&mut r, 12, n));
+            let row = |i: usize| rows.get(i).map_or(Vec::new(), |x| x.iter().map(|&f| key(f)).collect::<Vec<_>>());
+            let expect: Vec<i8> = ia.iter().zip(&ib).map(|(&i, &j)| row(i).cmp(&row(j)) as i8).collect();
+            assert_eq!(h.signs(v.id(), v.id(), &ia, &ib), expect, "case {case}");
+        }
+    }
+
+    /// Lists of non-leaves compare position by position: rows with long shared prefixes,
+    /// differing at any position or only in length, against `Vec`'s order.
+    #[test]
+    fn lists_of_pairs_with_long_shared_prefixes() {
+        let mut r = Rng(0x3141_5926_5358_9793);
+        for case in 0..200 {
+            let base: Vec<(i64, i64)> = (0..40).map(|_| (r.below(3) as i64, r.below(3) as i64)).collect();
+            let n = 1 + r.below(12) as usize;
+            let rows: Vec<Vec<(i64, i64)>> = (0..n).map(|_| {
+                let mut x = base[..r.below(41) as usize].to_vec();
+                if !x.is_empty() && r.below(2) == 0 { let k = r.below(x.len() as u64) as usize; x[k].1 = 5; }
+                x
+            }).collect();
+            let mut h = Heap::new();
+            let ends: Vec<usize> = rows.iter().scan(0, |z, x| { *z += x.len(); Some(*z) }).collect();
+            let all = rows.concat();
+            let p = h.leaf(ColData::i64(all.iter().map(|x| x.0).collect()));
+            let q = h.leaf(ColData::i64(all.iter().map(|x| x.1).collect()));
+            let e = h.prod([p, q]);
+            let v = h.list_with(ends, e);
+            let (ia, ib) = (picks(&mut r, 20, n), picks(&mut r, 20, n));
+            let row = |i: usize| rows.get(i).cloned().unwrap_or_default();
+            let expect: Vec<i8> = ia.iter().zip(&ib).map(|(&i, &j)| row(i).cmp(&row(j)) as i8).collect();
+            assert_eq!(h.signs(v.id(), v.id(), &ia, &ib), expect, "case {case}");
         }
     }
 }

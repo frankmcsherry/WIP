@@ -279,20 +279,6 @@ impl<'a> Heap<'a> {
         slot_mut::<T>(&mut self.cols[col])
     }
 
-    /// Give an affine leaf a buffer of its values, for an op that reads leaves as slices. A column
-    /// only this leaf holds is replaced in place; a shared one (a sum's tags, read as a leaf) is
-    /// left affine for its other holders, and the leaf gets a dense column of its own.
-    pub(crate) fn densify(&mut self, n: usize) {
-        let NodeKind::Leaf { col, kind } = self.hdrs[n].kind else { return };
-        if col == NONE { return; }
-        let Some(f) = self.col(col).affine() else { return };
-        let dense = Slot::Local(ColData::i64(f.to_vec()));
-        if self.crefs[col] == 1 { self.cols[col] = dense; return; }
-        self.release_col(col);
-        let mine = self.push_col(dense);
-        self.hdrs[n].kind = NodeKind::Leaf { col: mine, kind };
-    }
-
     // ---- building ------------------------------------------------------------------------------
 
     pub(crate) fn push(&mut self, rows: usize, kind: NodeKind) -> usize {
