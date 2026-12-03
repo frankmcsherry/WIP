@@ -190,6 +190,25 @@ impl<'a> Heap<'a> {
         if let Some(k) = self.const_int(&b) { self.release(b); return self.bin_k(a, op, Num::I(k), false); }
         if let Some(k) = self.const_int(&a) { self.release(a); return self.bin_k(b, op, Num::I(k), true); }
         if self.is_i64(&a) && self.is_i64(&b) { return with_int_op!(op, f => self.zip_i64(a, b, f)); }
+        // Ops closed over bytes keep two byte columns as bytes: the result fits, and what follows
+        // reads an eighth of the memory.
+        if let (ColRef::U8(x), ColRef::U8(y)) = (self.int_col(&a), self.int_col(&b)) {
+            // Each op its own loop (a function pointer per element would not vectorize).
+            let zip = |f: &dyn Fn(&[u8], &[u8]) -> Vec<u8>| f(x, y);
+            let out: Option<Vec<u8>> = match op {
+                Bin::Min => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p.min(q)).collect())),
+                Bin::Max => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p.max(q)).collect())),
+                Bin::And => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p & q).collect())),
+                Bin::Or => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p | q).collect())),
+                Bin::Xor => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p ^ q).collect())),
+                _ => None,
+            };
+            if let Some(out) = out {
+                self.release(a);
+                self.release(b);
+                return self.leaf(ColData::u8(out));
+            }
+        }
         let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| with_int_slice!(self.int_col(&b), |ys|
             with_int_op!(op, f => xs.iter().zip(ys).map(|(&x, &y)| f(i64::from(x), i64::from(y))).collect())));
         self.release(a);
@@ -298,12 +317,17 @@ impl<'a> Heap<'a> {
                 } else {
                     // A constant on either side is read as itself, not filled first; a column at its
                     // own storage.
+                    // Two byte columns blend as bytes.
+                    if let (ColRef::U8(xs), ColRef::U8(ys)) = (self.int_col(&then), self.int_col(&other)) {
+                        ColData::u8(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { x } else { y }).collect())
+                    } else {
                     match (self.const_int(&then), self.const_int(&other)) {
                         (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| if b != 0 { x } else { y }).collect()),
                         (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| ColData::i64(m.iter().zip(ys).map(|(&b, &y)| if b != 0 { x } else { i64::from(y) }).collect())),
                         (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| ColData::i64(m.iter().zip(xs).map(|(&b, &x)| if b != 0 { i64::from(x) } else { y }).collect())),
                         (None, None) => with_int_slice!(self.int_col(&then), |xs| with_int_slice!(self.int_col(&other), |ys|
                             ColData::i64(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { i64::from(x) } else { i64::from(y) }).collect()))),
+                    }
                     }
                 }
             };

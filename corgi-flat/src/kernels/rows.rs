@@ -158,24 +158,36 @@ impl<'a> Heap<'a> {
     /// Per row the integers `lo .. hi`, empty when `lo >= hi`.
     pub fn range(&mut self, x: V) -> V {
         let (lo, hi) = self.unpair(x);
-        let (l, h) = (self.ints(&lo).into_owned(), self.ints(&hi).into_owned());
+        // Both bounds read at their storage, with no widened copy.
+        let (xs, ends) = with_int_slice!(self.int_col(&lo), |l| with_int_slice!(self.int_col(&hi), |h| {
+            let (mut ends, mut xs) = (Vec::with_capacity(l.len()), Vec::new());
+            for (&a, &b) in l.iter().zip(h) {
+                let (a, b) = (i64::from(a), i64::from(b));
+                if b > a { xs.extend(a..b); }
+                ends.push(xs.len());
+            }
+            (xs, ends)
+        }));
         self.release(lo);
         self.release(hi);
-        let (mut ends, mut xs) = (Vec::with_capacity(l.len()), Vec::new());
-        for (&a, &b) in l.iter().zip(&h) {
-            if b > a { xs.extend(a..b); }
-            ends.push(xs.len());
-        }
         let e = self.leaf(ColData::i64(xs));
         self.list_with(ends, e)
     }
 
-    /// Per row the integers `0 .. n`.
+    /// Per row the integers `0 .. n`: the counts read at their storage, with no column of zeros.
     pub fn iota(&mut self, x: V) -> V {
-        let rows = self.rows(&x);
-        let zeros = self.leaf(ColData::i64(vec![0; rows]));
-        let p = self.prod([zeros, x]);
-        self.range(p)
+        let (xs, ends) = with_int_slice!(self.int_col(&x), |n| {
+            let (mut ends, mut xs) = (Vec::with_capacity(n.len()), Vec::new());
+            for &k in n {
+                let k = i64::from(k);
+                if k > 0 { xs.extend(0..k); }
+                ends.push(xs.len());
+            }
+            (xs, ends)
+        });
+        self.release(x);
+        let e = self.leaf(ColData::i64(xs));
+        self.list_with(ends, e)
     }
 }
 
