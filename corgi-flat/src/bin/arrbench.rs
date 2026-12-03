@@ -82,6 +82,24 @@ fn main() {
         row(name, c, f, same);
     }
 
+    // Find (flat only; ns per needle): needles in one row against the sorted rows, half of them
+    // rows of the haystack and half fresh, at a tenth and at the full size of the haystack.
+    for (name, k) in [("find, n/10 needles", n / 10), ("find, n needles", n)] {
+        let fresh = rows(&mut r, k, 5000);
+        let picks: Vec<usize> = (0..k).map(|_| r.next() as usize % n).collect();
+        let f = best(|| {
+            let mut h = Heap::new();
+            let (x, y) = (to_flat(&mut h, &v), to_flat(&mut h, &fresh));
+            let nd = h.gather(&[&x, &y], &(0..k).map(|i| i % 2).collect::<Vec<_>>(), &(0..k).map(|i| if i % 2 == 0 { picks[i] } else { i }).collect::<Vec<_>>());
+            let (nl, hl) = (h.list_with(vec![k], nd), h.list_with(vec![n], x));
+            let p = h.prod([nl, hl]);
+            let t = Instant::now();
+            let _ = h.find(p);
+            t.elapsed().as_secs_f64()
+        });
+        println!("| {name} | | {:.2} per needle | | |", f * 1e9 / k as f64);
+    }
+
     let mut out = Vec::new();
     let c = best(|| { let t = Instant::now(); out = corgi::hash(&v); t.elapsed().as_secs_f64() });
     let mut got = Vec::new();

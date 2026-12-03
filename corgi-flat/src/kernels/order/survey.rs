@@ -1,4 +1,6 @@
-//! How two sorted values interleave, a column at a time (corgi's `survey_groups`).
+//! How two sorted values interleave, a column at a time (corgi's `survey_groups`), and where rows
+//! of one value fall in ranges of another sorted one (`find`): the same walk, from one class of
+//! all rows, or from one class per needle.
 //!
 //! All rows of both sides start as one class. Each column refines the classes still equal on the
 //! columns before it, by a merge of the two sides' keys within each class. The merge gallops: a
@@ -28,6 +30,9 @@ struct Tree(Vec<Node>);
 /// A class open at a level: its node, and where its rows start in the level's position lists.
 #[derive(Clone, Copy)]
 struct Open { node: usize, la: usize, lb: usize }
+
+/// Rows `lo .. hi` of a side.
+type Rows = (usize, usize);
 
 /// The position lists of a level, one per side: `None` at the top, where position `j` is row `j`.
 type Pos<'p> = Option<(&'p [usize], &'p [usize])>;
@@ -73,6 +78,21 @@ impl Tree {
         if let Node::Class { kids, .. } = &mut self.0[c] { *kids = Some((first, end)); }
     }
 
+    /// For each row of side `a` in class `c`, its range among side `b`'s rows: the rows equal to
+    /// it, or the empty range after the rows below it.
+    fn found(&self, c: usize, out: &mut [(usize, usize)]) {
+        let Node::Class { b: (mut at, _), .. } = self.0[c] else { unreachable!() };
+        let mut stack = vec![c];
+        while let Some(n) = stack.pop() {
+            match self.0[n] {
+                Node::B(_, hi) => at = hi,
+                Node::A(lo, hi) => out[lo..hi].fill((at, at)),
+                Node::Class { kids: Some((s, e)), .. } => stack.extend((s..e).rev()),
+                Node::Class { a, b, kids: None } => { out[a.0..a.1].fill(b); at = b.1; }
+            }
+        }
+    }
+
     /// The leaves, left to right, with runs of one side next to each other joined.
     fn runs(&self) -> Vec<Run> {
         let (mut out, mut stack) = (Vec::new(), vec![0]);
@@ -109,6 +129,21 @@ impl<'a> Heap<'a> {
                 t.runs()
             }
         }
+    }
+
+    /// For each class `(xs, ys)` of `classes`, rows `xs` of node `x` against rows `ys` of node
+    /// `y`, each sorted: for each row of `x` there, `out[row]` is the range of `ys` equal to it, or
+    /// the empty range where it would go. The classes need not be in any order among themselves.
+    pub(super) fn ranges_in(&mut self, x: usize, y: usize, classes: &[(Rows, Rows)], out: &mut [Rows]) {
+        let (mut t, mut open) = (Tree(Vec::new()), Vec::new());
+        for &(a, b) in classes {
+            if a.0 == a.1 { continue; }
+            if b.0 == b.1 { out[a.0..a.1].fill(b); continue; }
+            open.push(Open { node: t.0.len(), la: a.0, lb: b.0 });
+            t.0.push(Node::Class { a, b, kids: None });
+        }
+        self.survey_level(x, y, None, &open, &mut t);
+        for o in &open { t.found(o.node, out); }
     }
 
     /// Refine the classes `open` by nodes `x` and `y`, read at positions `pos`.

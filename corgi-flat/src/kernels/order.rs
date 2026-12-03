@@ -5,8 +5,8 @@
 //! values (survey, find) also goes a column at a time, narrowing ranges of one side in the other,
 //! and reads both where they are.
 //!
-//! The file holds four parts, each a module: [`sort`] orders a node's rows, [`search`] finds
-//! rows in sorted rows, [`survey`] merges two sorted values, and [`hash`] is the content hash. The ops and the host entry points, at the top, compose them.
+//! The file holds three parts, each a module: [`sort`] orders a node's rows, [`survey`] merges
+//! two sorted values and finds rows in sorted rows, and [`hash`] is the content hash. The ops and the host entry points, at the top, compose them.
 
 use crate::col::ColData;
 use crate::heap::{Ends, Heap, V};
@@ -173,22 +173,36 @@ impl<'a> Heap<'a> {
     /// `(needles, haystack)`, both lists: each needle's equal range `(lo, hi)` in its row of the
     /// sorted haystack, as positions in that row.
     ///
-    /// Each needle's range in its row is found a column at a time (see [`search`]).
+    /// The needles are sorted within their rows, and each row's needles surveyed against its row of
+    /// the haystack, a column at a time (see [`survey`]).
     pub fn find(&mut self, x: V) -> V {
         let (nd, hs) = self.unpair(x);
         let (nel, hel) = (self.elems_of(nd.0), self.elems_of(hs.0));
-        // Each needle starts with its row's whole range of the haystack, narrowed a column at a
-        // time (see [`search`]) to the positions equal to it, or the point where it would go.
-        let mut ranges = {
+        // The needles sorted within their rows, then each row's needles surveyed against its row
+        // of the haystack: a needle's range is the haystack rows equal to it, or the point where
+        // it would go.
+        let ends: Vec<i64> = self.ends(nd.0).iter().map(|z| z as i64).collect();
+        let (perm, _, sorted) = self.sort_within(nel, &Ends::Col(&ends), true);
+        let sorted = sorted.unwrap();
+        let (classes, starts) = {
             let (ne, he) = (self.ends(nd.0), self.ends(hs.0));
-            let mut ranges = Vec::with_capacity(ne.total());
-            for (r, z) in ne.iter().enumerate() { ranges.extend(std::iter::repeat_n((he.start(r), he.end(r)), z - ranges.len())); }
-            ranges
+            let (mut classes, mut starts, mut a) = (Vec::new(), Vec::with_capacity(ne.total()), 0);
+            for (r, z) in ne.iter().enumerate() {
+                classes.push(((a, z), (he.start(r), he.end(r))));
+                starts.extend(std::iter::repeat_n(he.start(r), z - a));
+                a = z;
+            }
+            (classes, starts)
         };
-        let starts: Vec<usize> = ranges.iter().map(|&(h0, _)| h0).collect();
-        self.narrow(nel, hel, &mut ranges);
-        let lo: Vec<i64> = ranges.iter().zip(&starts).map(|(r, s)| (r.0 - s) as i64).collect();
-        let hi: Vec<i64> = ranges.iter().zip(&starts).map(|(r, s)| (r.1 - s) as i64).collect();
+        let mut found = vec![(0, 0); perm.len()];
+        self.ranges_in(sorted.0, hel, &classes, &mut found);
+        self.release(sorted);
+        // Back to the needles' own order; a needle keeps its row, so its row's start is its own.
+        let (mut lo, mut hi) = (vec![0i64; perm.len()], vec![0i64; perm.len()]);
+        for (q, &n) in perm.iter().enumerate() {
+            lo[n] = (found[q].0 - starts[q]) as i64;
+            hi[n] = (found[q].1 - starts[q]) as i64;
+        }
         self.release(hs);
         let (l, h) = (self.leaf(ColData::i64(lo)), self.leaf(ColData::i64(hi)));
         let p = self.prod([l, h]);
@@ -629,107 +643,6 @@ mod sort {
     }
 }
 
-/// Finding a column at a time, as sorting goes: each needle carries the range of haystack
-/// positions equal to it on the columns so far, and each column narrows the ranges to the
-/// positions also equal there, or to the point where the needle would go. A leaf, a product and a
-/// list of leaves narrow directly; anything else by a binary search of every needle in lockstep.
-mod search {
-    use crate::col::{key, ColRef};
-    use crate::heap::{Heap, NodeKind, NONE};
-    use std::cmp::Ordering;
-
-
-    impl<'a> Heap<'a> {
-        /// Narrow `ranges[i]`, haystack positions in node `hay`, to those equal to row `i` of node
-        /// `nd` (of the same shape), or to the point where it would go (see the module).
-        pub(super) fn narrow(&mut self, nd: usize, hay: usize, ranges: &mut [(usize, usize)]) {
-            if ranges.iter().all(|r| r.0 == r.1) { return; }
-            self.flat_node(nd);
-            self.flat_node(hay);
-            match (self.hdrs[nd].kind, self.hdrs[hay].kind) {
-                (NodeKind::Leaf { col: a, .. }, NodeKind::Leaf { col: b, .. }) => {
-                    if a == NONE || b == NONE { return; }
-                    let (ca, cb) = (self.col(a), self.col(b));
-                    with_words!(ca, |nw| with_words!(cb, |hw| by_words(ranges, nw, hw)))
-                }
-                (NodeKind::Prod { .. }, NodeKind::Prod { .. }) => {
-                    let (mut fa, mut fb) = (Vec::new(), Vec::new());
-                    self.fields(nd, &mut fa);
-                    self.fields(hay, &mut fb);
-                    for (x, y) in fa.into_iter().zip(fb) { self.narrow(x, y, ranges); }
-                }
-                (NodeKind::List { elems: ea, .. }, NodeKind::List { elems: eb, .. }) => {
-                    self.flat_node(ea);
-                    self.flat_node(eb);
-                    let (na, nb) = (self.ends(nd).to_vec(), self.ends(hay).to_vec());
-                    let (sa, sb) = (|r: usize| (if r == 0 { 0 } else { na[r - 1] }, na[r]), |r: usize| (if r == 0 { 0 } else { nb[r - 1] }, nb[r]));
-                    let leaves = match (self.hdrs[ea].kind, self.hdrs[eb].kind) {
-                        (NodeKind::Leaf { col: a, .. }, NodeKind::Leaf { col: b, .. }) if a != NONE && b != NONE => Some((a, b)),
-                        _ => None,
-                    };
-                    match leaves.map(|(a, b)| (self.col(a), self.col(b))) {
-                        Some((ColRef::I64(x), ColRef::I64(y))) => by_slices(ranges, |i| { let (p, q) = sa(i); &x[p..q] }, |j| { let (p, q) = sb(j); &y[p..q] }, |u, v| u.cmp(v)),
-                        Some((ColRef::U8(x), ColRef::U8(y))) => by_slices(ranges, |i| { let (p, q) = sa(i); &x[p..q] }, |j| { let (p, q) = sb(j); &y[p..q] }, |u, v| u.cmp(v)),
-                        Some((ColRef::F64(x), ColRef::F64(y))) => by_slices(ranges, |i| { let (p, q) = sa(i); &x[p..q] }, |j| { let (p, q) = sb(j); &y[p..q] }, |u, v| u.iter().map(|&f| key(f)).cmp(v.iter().map(|&f| key(f)))),
-                        _ => self.lockstep(nd, hay, ranges),
-                    }
-                }
-                _ => self.lockstep(nd, hay, ranges),
-            }
-        }
-
-        /// Narrow by structural comparison: each needle's two bounds searched in lockstep, each
-        /// round comparing every needle still searching against the middle of its range, in one
-        /// comparison of all the pairs.
-        fn lockstep(&mut self, nd: usize, hay: usize, ranges: &mut [(usize, usize)]) {
-            // `bounds[2i]` closes on needle `i`'s first position not below it, `bounds[2i+1]` on its
-            // first position above it.
-            let mut bounds: Vec<(usize, usize)> = ranges.iter().flat_map(|&r| [r, r]).collect();
-            let (mut needles, mut mids, mut live) = (Vec::new(), Vec::new(), Vec::new());
-            loop {
-                needles.clear(); mids.clear(); live.clear();
-                for (k, &(l, h)) in bounds.iter().enumerate() {
-                    if l < h { live.push(k); needles.push(k / 2); mids.push(l + (h - l) / 2); }
-                }
-                if live.is_empty() { break; }
-                let signs = self.signs(nd, hay, &needles, &mids);
-                for ((&k, &m), s) in live.iter().zip(&mids).zip(signs) {
-                    let past = if k % 2 == 0 { s > 0 } else { s >= 0 };
-                    if past { bounds[k].0 = m + 1 } else { bounds[k].1 = m }
-                }
-            }
-            for (i, r) in ranges.iter_mut().enumerate() { *r = (bounds[2 * i].0, bounds[2 * i + 1].0); }
-        }
-    }
-
-    /// Narrow each range by order words, needle `i`'s `nw(i)` against position `j`'s `hw(j)`.
-    fn by_words(ranges: &mut [(usize, usize)], nw: impl Fn(usize) -> u64, hw: impl Fn(usize) -> u64) {
-        for (i, r) in ranges.iter_mut().enumerate() {
-            if r.0 == r.1 { continue; }
-            let x = nw(i);
-            let lo = partition(r.0, r.1, |j| hw(j) < x);
-            let hi = partition(lo, r.1, |j| hw(j) <= x);
-            *r = (lo, hi);
-        }
-    }
-
-    /// Narrow each range by slices, compared by `cmp`.
-    fn by_slices<'s, T: 's>(ranges: &mut [(usize, usize)], ns: impl Fn(usize) -> &'s [T], hs: impl Fn(usize) -> &'s [T], cmp: impl Fn(&[T], &[T]) -> Ordering) {
-        for (i, r) in ranges.iter_mut().enumerate() {
-            if r.0 == r.1 { continue; }
-            let x = ns(i);
-            let lo = partition(r.0, r.1, |j| cmp(hs(j), x).is_lt());
-            let hi = partition(lo, r.1, |j| cmp(hs(j), x).is_le());
-            *r = (lo, hi);
-        }
-    }
-
-    /// The first position in `l .. h` where `below` stops holding (it holds on a prefix).
-    fn partition(mut l: usize, mut h: usize, below: impl Fn(usize) -> bool) -> usize {
-        while l < h { let m = l + (h - l) / 2; if below(m) { l = m + 1 } else { h = m } }
-        l
-    }
-}
 
 /// The content hash, identical to corgi's.
 mod hash {
