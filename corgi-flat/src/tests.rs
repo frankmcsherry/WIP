@@ -716,36 +716,69 @@ mod sort_random {
             let n = 1 + r.below(60) as usize;
             let mut h = Heap::new();
             let v = value(&mut h, &mut r, &sh, n);
-            let mut ends: Vec<i64> = (1..n).filter(|_| r.below(8) == 0).map(|i| i as i64).collect();
-            ends.push(n as i64);
-            let (perm, starts) = h.sort_rows(&v, Ends::Col(&ends));
-            let mut sorted = perm.clone();
-            sorted.sort();
-            assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "case {case} {sh:?}: a permutation");
-            let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|q| (perm[q - 1], perm[q])).unzip();
-            let signs = h.signs(v.id(), v.id(), &prev, &cur);
-            let seg_of = |row: usize| ends.partition_point(|&e| e as usize <= row);
-            for (q, &row) in perm.iter().enumerate() { assert_eq!(seg_of(row), seg_of(q), "case {case}: rows stay in their segment"); }
-            for q in 1..n {
-                let boundary = seg_of(q) != seg_of(q - 1);
-                if !boundary {
-                    assert!(signs[q - 1] <= 0, "case {case} {sh:?}: positions {} and {q} out of order", q - 1);
-                    if signs[q - 1] == 0 { assert!(perm[q - 1] < perm[q], "case {case} {sh:?}: not stable"); }
-                }
-                assert_eq!(starts[q], boundary || signs[q - 1] != 0, "case {case} {sh:?}: run start at {q}");
+            check_sort(&mut h, &mut r, &v, n, case, &sh);
+        }
+    }
+
+    /// The sort of lists whose rows share long prefixes, so that rows stay tied over many element
+    /// positions: the rows are prefixes of one random row of elements, some with one element of
+    /// another row after, and some repeated. The elements below a list of non-leaves (sums, lists,
+    /// units) are then sorted many times over, each time at a few of their rows.
+    #[test]
+    fn sort_agrees_on_long_shared_prefixes() {
+        let mut r = Rng(0x7f4a_7c15_9e37_79b9);
+        for case in 0..300 {
+            let sh = shape(&mut r, 2);
+            let n = 1 + r.below(30) as usize;
+            let long = 1 + r.below(40) as usize;
+            let mut h = Heap::new();
+            let elems = value(&mut h, &mut r, &sh, long + n);
+            let (mut ends, mut picks) = (Vec::with_capacity(n), Vec::new());
+            for _ in 0..n {
+                let len = if r.below(4) == 0 { long } else { long - r.below(4).min(long as u64 - 1) as usize };
+                picks.extend(0..len);
+                if r.below(2) == 0 { picks.push(long + r.below(n as u64) as usize); }
+                ends.push(picks.len());
             }
-            // The rows the sort emits are the rows at the sorted positions.
-            let (perm2, _, sorted) = h.sort_within(v.id(), &Ends::Col(&ends), true);
-            assert_eq!(perm2, perm, "case {case}: the same order with and without emitting");
-            let sorted = sorted.unwrap();
-            let gathered = h.gather_copy(&[&v], &vec![0; n], &perm);
-            assert_eq!(h.plain(&sorted), h.plain(&gathered), "case {case} {sh:?}: emitted rows");
-            let ranks = h.ranks(v.id());
-            let all: Vec<usize> = (0..n).collect();
-            for (i, j) in all.iter().flat_map(|&i| all.iter().map(move |&j| (i, j))) {
-                let s = h.signs(v.id(), v.id(), &[i], &[j])[0];
-                assert_eq!(ranks[i].cmp(&ranks[j]) as i8, s.signum(), "case {case} {sh:?}: ranks of rows {i} and {j}");
+            let rows = h.gather(&[&elems], &vec![0; picks.len()], &picks);
+            h.release(elems);
+            let v = h.list_with(ends, rows);
+            let sh = Sh::List(Box::new(sh));
+            check_sort(&mut h, &mut r, &v, n, case, &sh);
+        }
+    }
+
+    /// Sort `v`, `n` rows, within random segments, against `signs`.
+    fn check_sort(h: &mut Heap, r: &mut Rng, v: &V, n: usize, case: usize, sh: &Sh) {
+        let mut ends: Vec<i64> = (1..n).filter(|_| r.below(8) == 0).map(|i| i as i64).collect();
+        ends.push(n as i64);
+        let (perm, starts) = h.sort_rows(v, Ends::Col(&ends));
+        let mut sorted = perm.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "case {case} {sh:?}: a permutation");
+        let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|q| (perm[q - 1], perm[q])).unzip();
+        let signs = h.signs(v.id(), v.id(), &prev, &cur);
+        let seg_of = |row: usize| ends.partition_point(|&e| e as usize <= row);
+        for (q, &row) in perm.iter().enumerate() { assert_eq!(seg_of(row), seg_of(q), "case {case}: rows stay in their segment"); }
+        for q in 1..n {
+            let boundary = seg_of(q) != seg_of(q - 1);
+            if !boundary {
+                assert!(signs[q - 1] <= 0, "case {case} {sh:?}: positions {} and {q} out of order", q - 1);
+                if signs[q - 1] == 0 { assert!(perm[q - 1] < perm[q], "case {case} {sh:?}: not stable"); }
             }
+            assert_eq!(starts[q], boundary || signs[q - 1] != 0, "case {case} {sh:?}: run start at {q}");
+        }
+        // The rows the sort emits are the rows at the sorted positions.
+        let (perm2, _, sorted) = h.sort_within(v.id(), &Ends::Col(&ends), true);
+        assert_eq!(perm2, perm, "case {case}: the same order with and without emitting");
+        let sorted = sorted.unwrap();
+        let gathered = h.gather_copy(&[v], &vec![0; n], &perm);
+        assert_eq!(h.plain(&sorted), h.plain(&gathered), "case {case} {sh:?}: emitted rows");
+        let ranks = h.ranks(v.id());
+        let all: Vec<usize> = (0..n).collect();
+        for (i, j) in all.iter().flat_map(|&i| all.iter().map(move |&j| (i, j))) {
+            let s = h.signs(v.id(), v.id(), &[i], &[j])[0];
+            assert_eq!(ranks[i].cmp(&ranks[j]) as i8, s.signum(), "case {case} {sh:?}: ranks of rows {i} and {j}");
         }
     }
 }
