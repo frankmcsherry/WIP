@@ -363,6 +363,8 @@ mod sort {
         /// when nothing is tied are gathered by the final positions.
         fn sort_prod(&mut self, kids: &[usize], labels: &mut [u64], index: &mut [usize], mut ties: Ties, emit: bool, last: bool) -> (Ties, Vec<V>) {
             let mut out: Vec<V> = Vec::new();
+            // A product of no fields (unit) has all its rows equal: each run stays whole.
+            if kids.is_empty() { label_runs(labels, &ties); }
             let mut i = 0;
             while i < kids.len() && !ties.is_empty() {
                 match self.packed(&kids[i..], index) {

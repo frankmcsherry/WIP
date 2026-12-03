@@ -608,7 +608,7 @@ mod sort_random {
         if depth == 0 { return leaf(r); }
         match r.below(6) {
             0 | 1 => leaf(r),
-            2 => Sh::Prod((0..1 + r.below(3)).map(|_| shape(r, depth - 1)).collect()),
+            2 => Sh::Prod((0..r.below(4)).map(|_| shape(r, depth - 1)).collect()),
             3 => Sh::Sum((0..2 + r.below(2)).map(|_| shape(r, depth - 1)).collect()),
             _ => Sh::List(Box::new(shape(r, depth - 1))),
         }
@@ -620,6 +620,7 @@ mod sort_random {
             Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
             Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.5, 0.0, 1.5, f64::INFINITY][r.below(4) as usize]).collect())),
             Sh::Const => h.leaf(ColData::i64(vec![7; n])),
+            Sh::Prod(fs) if fs.is_empty() => h.unit(n),
             Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
             Sh::Sum(ls) => {
                 let tags: Vec<u8> = (0..n).map(|_| r.below(ls.len() as u64) as u8).collect();
