@@ -1,6 +1,7 @@
 //! Family 2: kernels that move rows. Each works out positions from a mask, row ends, or tags,
 //! and hands them to the arena's gather ([`Heap::gather`]).
 
+use crate::col::{ColData, ColRef};
 use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, V};
 
 /// The family's ops, as programs name them.
@@ -199,6 +200,42 @@ impl<'a> Heap<'a> {
                 if fs.is_empty() { self.unit(owner.len()).0 } else { self.prod(fs).0 }
             }
             NodeKind::List { elems, .. } => {
+                self.flat_node(elems);
+                if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
+                    // Rows of positions: each row's positions into its owner's span, in one loop
+                    // over the rows and their positions; no owner column for the elements.
+                    let pspans = self.spans(p);
+                    // Into a leaf: the values themselves, in the same loop, with no position column.
+                    if col != crate::heap::NONE {
+                        if let NodeKind::Leaf { col: ec, .. } = self.hdrs[e].kind {
+                            let picked = if ec == crate::heap::NONE { None } else {
+                                let pos = self.col(col);
+                                match self.col(ec) {
+                                    ColRef::I64(v) => Some(ColData::i64(crate::with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
+                                    ColRef::U8(v) => Some(ColData::u8(crate::with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
+                                    ColRef::F64(v) => Some(ColData::f64(crate::with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
+                                    ColRef::Affine(_) => None,
+                                }
+                            };
+                            if let Some(vals) = picked {
+                                let g = self.leaf(vals);
+                                return self.list_like(p, g).0;
+                            }
+                        }
+                    }
+                    let abs: Vec<usize> = if col == crate::heap::NONE { Vec::new() } else {
+                        crate::with_int_slice!(self.col(col), |pos| {
+                            let mut abs = Vec::with_capacity(pos.len());
+                            for (&(pa, pz), &r) in pspans.iter().zip(owner) {
+                                let (a, z) = spans[r];
+                                abs.extend(pos[pa..pz].iter().map(|&q| { let q = i64::from(q); if q >= 0 && (q as usize) < z - a { a + q as usize } else { MISS } }));
+                            }
+                            abs
+                        })
+                    };
+                    let g = self.gather(&[&V(e)], &vec![0; abs.len()], &abs);
+                    return self.list_like(p, g).0;
+                }
                 let inner: Vec<usize> = owners(self.ends(p)).into_iter().map(|i| owner[i]).collect();
                 let g = self.gather_at(elems, &inner, spans, e);
                 self.list_like(p, V(g)).0
@@ -257,5 +294,18 @@ pub(crate) fn owners(ends: Ends) -> Vec<usize> {
     let mut out = Vec::with_capacity(ends.total());
     let mut a = 0;
     for (r, z) in ends.iter().enumerate() { out.extend(std::iter::repeat_n(r, z - a)); a = z; }
+    out
+}
+
+/// Values of `vals` at row-relative positions: row `i` of the positions (`pspans[i]` of `pos`)
+/// reads its owner's span (`spans[owner[i]]`) of `vals`; a position outside the span reads the
+/// default. One loop over the rows and their positions.
+fn pick_rows<T: Copy + Default, P: Copy>(vals: &[T], pos: &[P], pspans: &[(usize, usize)], owner: &[usize], spans: &[(usize, usize)]) -> Vec<T>
+where i64: From<P> {
+    let mut out = Vec::with_capacity(pos.len());
+    for (&(pa, pz), &r) in pspans.iter().zip(owner) {
+        let (a, z) = spans[r];
+        out.extend(pos[pa..pz].iter().map(|&q| { let q = i64::from(q); if q >= 0 && (q as usize) < z - a { vals[a + q as usize] } else { T::default() } }));
+    }
     out
 }
