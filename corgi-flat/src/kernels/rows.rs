@@ -2,7 +2,7 @@
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
 use crate::col::{key, ColData};
-use crate::heap::{Heap, TagsIn, V};
+use crate::heap::{Ends, Heap, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -41,45 +41,29 @@ impl<'a> Heap<'a> {
     }
 
     /// Each row's fold. An empty row gives 0 for `add`, 1 for `mul`, 0 for `min` and `max`
-    /// (as corgi does), 1 for `all` and 0 for `any`. `all` and `any` give a mask.
+    /// (as corgi does), 1 for `all` and 0 for `any`. `all` and `any` give a mask. The monoid is
+    /// matched once, and each arm's loop is its own.
     pub fn reduce(&mut self, x: V, r: Red) -> V {
         let e = self.elems_leaf(&x);
         let ends = self.ends(x.0);
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
-            let mut a = 0;
-            let v: Vec<f64> = ends.iter().map(|z| {
-                let s = &xs[a..z];
-                a = z;
-                match r {
-                    Red::Add => s.iter().fold(0.0, |p, &q| p + q),
-                    Red::Mul => s.iter().fold(1.0, |p, &q| p * q),
-                    Red::Min => s.iter().copied().min_by_key(|&q| key(q)).unwrap_or(0.0),
-                    Red::Max => s.iter().copied().max_by_key(|&q| key(q)).unwrap_or(0.0),
-                    Red::All | Red::Any => panic!("all/any of floats"),
-                }
-            }).collect();
-            ColData::f64(v)
+            ColData::f64(match r {
+                Red::Add => per_row(&xs, &ends, |s| s.iter().fold(0.0, |p, &q| p + q)),
+                Red::Mul => per_row(&xs, &ends, |s| s.iter().fold(1.0, |p, &q| p * q)),
+                Red::Min => per_row(&xs, &ends, |s| s.iter().copied().min_by_key(|&q| key(q)).unwrap_or(0.0)),
+                Red::Max => per_row(&xs, &ends, |s| s.iter().copied().max_by_key(|&q| key(q)).unwrap_or(0.0)),
+                Red::All | Red::Any => panic!("all/any of floats"),
+            })
         } else {
             let xs = self.ints(&e);
-            let mut a = 0;
             match r {
-                Red::All | Red::Any => ColData::u8(ends.iter().map(|z| {
-                    let s = &xs[a..z];
-                    a = z;
-                    (if r == Red::All { s.iter().all(|&q| q != 0) } else { s.iter().any(|&q| q != 0) }) as u8
-                }).collect()),
-                _ => ColData::i64(ends.iter().map(|z| {
-                    let s = &xs[a..z];
-                    a = z;
-                    match r {
-                        Red::Add => s.iter().fold(0i64, |p, &q| p.wrapping_add(q)),
-                        Red::Mul => s.iter().fold(1i64, |p, &q| p.wrapping_mul(q)),
-                        Red::Min => s.iter().copied().min().unwrap_or(0),
-                        Red::Max => s.iter().copied().max().unwrap_or(0),
-                        _ => unreachable!(),
-                    }
-                }).collect()),
+                Red::Add => ColData::i64(per_row(&xs, &ends, |s| s.iter().fold(0i64, |p, &q| p.wrapping_add(q)))),
+                Red::Mul => ColData::i64(per_row(&xs, &ends, |s| s.iter().fold(1i64, |p, &q| p.wrapping_mul(q)))),
+                Red::Min => ColData::i64(per_row(&xs, &ends, |s| s.iter().copied().min().unwrap_or(0))),
+                Red::Max => ColData::i64(per_row(&xs, &ends, |s| s.iter().copied().max().unwrap_or(0))),
+                Red::All => ColData::u8(per_row(&xs, &ends, |s| s.iter().all(|&q| q != 0) as u8)),
+                Red::Any => ColData::u8(per_row(&xs, &ends, |s| s.iter().any(|&q| q != 0) as u8)),
             }
         };
         self.release(e);
@@ -87,54 +71,32 @@ impl<'a> Heap<'a> {
         self.leaf(out)
     }
 
-    /// Each row's inclusive prefix fold, as a list with the same row ends.
+    /// Each row's inclusive prefix fold, as a list with the same row ends. The monoid is matched
+    /// once; `all` and `any` scan the elements as 0 and 1 by `min` and `max`.
     pub fn scan(&mut self, x: V, r: Red) -> V {
         let e = self.elems_leaf(&x);
         let ends = self.ends(x.0);
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
-            let mut v = Vec::with_capacity(xs.len());
-            let mut a = 0;
-            for z in ends.iter() {
-                let mut acc: Option<f64> = None;
-                for &q in &xs[a..z] {
-                    let n = match (acc, r) {
-                        (None, _) => q,
-                        (Some(p), Red::Add) => p + q,
-                        (Some(p), Red::Mul) => p * q,
-                        (Some(p), Red::Min) => if key(q) < key(p) { q } else { p },
-                        (Some(p), Red::Max) => if key(q) > key(p) { q } else { p },
-                        _ => panic!("all/any of floats"),
-                    };
-                    acc = Some(n);
-                    v.push(n);
-                }
-                a = z;
-            }
-            ColData::f64(v)
+            ColData::f64(match r {
+                Red::Add => scan_rows(&xs, &ends, |p, q| p + q),
+                Red::Mul => scan_rows(&xs, &ends, |p, q| p * q),
+                Red::Min => scan_rows(&xs, &ends, |p, q| if key(q) < key(p) { q } else { p }),
+                Red::Max => scan_rows(&xs, &ends, |p, q| if key(q) > key(p) { q } else { p }),
+                Red::All | Red::Any => panic!("all/any of floats"),
+            })
         } else {
             let xs = self.ints(&e);
-            let mut v = Vec::with_capacity(xs.len());
-            let mut a = 0;
-            for z in ends.iter() {
-                let mut acc: Option<i64> = None;
-                for &q in &xs[a..z] {
-                    let n = match (acc, r) {
-                        (None, Red::All | Red::Any) => (q != 0) as i64,
-                        (None, _) => q,
-                        (Some(p), Red::Add) => p.wrapping_add(q),
-                        (Some(p), Red::Mul) => p.wrapping_mul(q),
-                        (Some(p), Red::Min) => p.min(q),
-                        (Some(p), Red::Max) => p.max(q),
-                        (Some(p), Red::All) => (p != 0 && q != 0) as i64,
-                        (Some(p), Red::Any) => (p != 0 || q != 0) as i64,
-                    };
-                    acc = Some(n);
-                    v.push(n);
+            match r {
+                Red::Add => ColData::i64(scan_rows(&xs, &ends, |p, q| p.wrapping_add(q))),
+                Red::Mul => ColData::i64(scan_rows(&xs, &ends, |p, q| p.wrapping_mul(q))),
+                Red::Min => ColData::i64(scan_rows(&xs, &ends, |p, q| p.min(q))),
+                Red::Max => ColData::i64(scan_rows(&xs, &ends, |p, q| p.max(q))),
+                Red::All | Red::Any => {
+                    let bits: Vec<u8> = xs.iter().map(|&q| (q != 0) as u8).collect();
+                    ColData::u8(if r == Red::All { scan_rows(&bits, &ends, |p, q| p.min(q)) } else { scan_rows(&bits, &ends, |p, q| p.max(q)) })
                 }
-                a = z;
             }
-            if matches!(r, Red::All | Red::Any) { ColData::u8(v.into_iter().map(|b| b as u8).collect()) } else { ColData::i64(v) }
         };
         self.release(e);
         let col = self.leaf(out);
@@ -219,4 +181,26 @@ impl<'a> Heap<'a> {
         let p = self.prod([zeros, x]);
         self.range(p)
     }
+}
+
+/// `f` of each row's slice of `xs`.
+fn per_row<T, U>(xs: &[T], ends: &Ends, f: impl Fn(&[T]) -> U) -> Vec<U> {
+    let mut a = 0;
+    ends.iter().map(|z| { let s = &xs[a..z]; a = z; f(s) }).collect()
+}
+
+/// Each row's inclusive prefix fold of `xs` by `f`: a row's first element, then `f` of the
+/// running value and each next element.
+fn scan_rows<T: Copy>(xs: &[T], ends: &Ends, f: impl Fn(T, T) -> T) -> Vec<T> {
+    let mut out = Vec::with_capacity(xs.len());
+    let mut a = 0;
+    for z in ends.iter() {
+        if a < z {
+            let mut acc = xs[a];
+            out.push(acc);
+            for &q in &xs[a + 1..z] { acc = f(acc, q); out.push(acc); }
+        }
+        a = z;
+    }
+    out
 }
