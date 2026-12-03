@@ -18,6 +18,16 @@ struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
     fn ints(&mut self, n: usize, below: u64) -> Value { Value::i64((0..n).map(|_| (self.next() % below) as i64).collect()) }
+    /// Lists of 1 to 8 integers below 100.
+    fn int_lists(&mut self, n: usize) -> Value {
+        let (mut ends, mut xs) = (Vec::with_capacity(n), Vec::new());
+        for _ in 0..n {
+            let len = 1 + self.next() % 8;
+            for _ in 0..len { xs.push((self.next() % 100) as i64); }
+            ends.push(xs.len());
+        }
+        Value::List(ends.into(), Box::new(Value::i64(xs)))
+    }
     /// Words of 3 to 12 lowercase letters, as `List<Int>` held in bytes.
     fn text(&mut self, n: usize) -> Value {
         let (mut ends, mut bytes) = (Vec::with_capacity(n), Vec::new());
@@ -45,6 +55,9 @@ fn main() {
         ("(Wide, Wide)", Value::Prod(vec![rng.ints(n, 1 << 62), rng.ints(n, 1 << 62)])),
         ("(Int, Wide, Wide)", Value::Prod(vec![rng.ints(n, 100), rng.ints(n, 1 << 62), rng.ints(n, 1 << 62)])),
         ("Text", rng.text(n)),
+        ("(Text, Text)", Value::Prod(vec![rng.text(n), rng.text(n)])),
+        ("(Int, Text, Text)", Value::Prod(vec![rng.ints(n, n as u64 / 8), rng.text(n), rng.text(n)])),
+        ("List<Int>", rng.int_lists(n)),
         ("(Int, Text)", Value::Prod(vec![rng.ints(n, 100), rng.text(n)])),
     ];
     let labels: Vec<u64> = if seg == 0 { Vec::new() } else {
