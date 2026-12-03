@@ -468,7 +468,8 @@ mod sort {
     /// significant digit radix sort over the bytes that vary.
     fn by_words(labels: &mut [u64], index: &mut [usize], word: impl Fn(usize, usize) -> u64) {
         let m = labels.len();
-        let (mut pairs, mut scratch, mut rows): (Vec<(u64, usize)>, Vec<(u64, usize)>, Vec<usize>) = (Vec::new(), Vec::new(), Vec::new());
+        // `(word, row)` pairs: rows travel with their words, so nothing is read back through positions.
+        let (mut pairs, mut scratch): (Vec<(u64, usize)>, Vec<(u64, usize)>) = (Vec::new(), Vec::new());
         // Runs in order, each labelled as it is left: `next` is the next new label.
         let (mut lo, mut next) = (0, 0u64);
         while lo < m {
@@ -482,7 +483,7 @@ mod sort {
                 continue;
             }
             pairs.clear();
-            pairs.extend((lo..hi).map(|q| (word(q, index[q]), q)));
+            pairs.extend((lo..hi).map(|q| (word(q, index[q]), index[q])));
             if !pairs.windows(2).all(|w| w[0].0 <= w[1].0) {
                 if pairs.len() <= 32 {
                     for i in 1..pairs.len() {
@@ -492,14 +493,11 @@ mod sort {
                         pairs[j] = x;
                     }
                 } else if pairs.len() <= 256 {
-                    // The position breaks ties, so an unstable sort is stable.
-                    pairs.sort_unstable();
+                    pairs.sort_by_key(|p| p.0);
                 } else {
                     radix(&mut pairs, &mut scratch);
                 }
-                rows.clear();
-                rows.extend(pairs.iter().map(|&(_, q)| index[q]));
-                index[lo..hi].copy_from_slice(&rows);
+                for (slot, &(_, r)) in index[lo..hi].iter_mut().zip(&pairs) { *slot = r; }
             }
             for (k, q) in (lo..hi).enumerate() {
                 if k > 0 && pairs[k].0 != pairs[k - 1].0 { next += 1; }
@@ -510,8 +508,8 @@ mod sort {
         }
     }
 
-    /// Sort `(word, position)` pairs by word, stably: a least significant digit radix sort over
-    /// the bytes that vary. The keys travel with their positions, so each pass reads in order.
+    /// Sort `(word, row)` pairs by word, stably: a least significant digit radix sort over the
+    /// bytes that vary. The rows travel with their words, so each pass reads in order.
     fn radix(pairs: &mut Vec<(u64, usize)>, next: &mut Vec<(u64, usize)>) {
         let n = pairs.len();
         let mut counts = [[0usize; 256]; 8];
@@ -522,9 +520,9 @@ mod sort {
             if c.iter().any(|&x| x == n) { continue; } // one value in this byte: nothing to move
             let mut at = 0;
             for x in c.iter_mut() { let k = *x; *x = at; at += k; }
-            for &(k, q) in pairs.iter() {
+            for &(k, r) in pairs.iter() {
                 let d = ((k >> (8 * b)) & 0xff) as usize;
-                next[c[d]] = (k, q);
+                next[c[d]] = (k, r);
                 c[d] += 1;
             }
             std::mem::swap(pairs, next);

@@ -1,8 +1,9 @@
 //! The arrangement sort DDIR asks for (corgi's `sort_blocks`, one segment) against the flat
 //! engine's `sort_rows`, on random keys of the shapes DDIR's workloads sort most.
 //!
-//! `sortbench [ROWS [SEGMENT]]`: rows sorted within segments of about SEGMENT rows (default one
-//! segment); best of five per side, ns per row; checks that the permutations agree.
+//! `sortbench [ROWS [SEGMENT [KEY]]]`: rows sorted within segments of about SEGMENT rows (default one
+//! segment), only the key named KEY if given; best of five per side, ns per row; checks that the
+//! permutations agree.
 
 use corgi::Value;
 use corgi_flat::bridge::to_flat;
@@ -51,7 +52,9 @@ fn main() {
     ends.push(n as i64);
     println!("segments: {}", ends.len());
     println!("| key | rows | corgi ns/row | flat ns/row | flat / corgi | same order |\n|---|---:|---:|---:|---:|---|");
+    let only = std::env::args().nth(3);
     for (name, v) in cases {
+        if only.as_deref().is_some_and(|k| k != name) { continue; }
         let (mut tc, mut tf) = (f64::MAX, f64::MAX);
         let (mut pc, mut pf) = (Vec::new(), Vec::new());
         for _ in 0..5 {
