@@ -14,6 +14,7 @@
 //! built for the open classes alone.
 
 use super::Run;
+use crate::col::ColRef;
 use crate::heap::{Heap, NodeKind, NONE};
 use std::cmp::Ordering;
 
@@ -59,18 +60,6 @@ impl Tree {
             }
         }
         out
-    }
-
-    /// Class `c` split into one side below the other, by `ord` (the order of `a` against `b`).
-    fn split(&mut self, c: usize, ord: Ordering) {
-        let (a, b) = self.class(c);
-        let first = self.0.len();
-        match ord {
-            Ordering::Less => { self.0.push(Node::A(a.0, a.1)); self.0.push(Node::B(b.0, b.1)); }
-            Ordering::Greater => { self.0.push(Node::B(b.0, b.1)); self.0.push(Node::A(a.0, a.1)); }
-            Ordering::Equal => return,
-        }
-        self.set_kids(c, first);
     }
 
     fn set_kids(&mut self, c: usize, first: usize) {
@@ -208,18 +197,34 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Lists, lexicographically: position by position over the classes still equal, the rows that
-    /// end at a position first in their class (each a prefix of the rest).
+    /// Lists, lexicographically. A row of leaves is a span of its leaf, and spans order as the
+    /// rows do, so lists of leaves are one merge keyed by each row's span, read only where the
+    /// merge probes. Other lists go position by position over the classes still equal, the rows
+    /// that end at a position first in their class (each a prefix of the rest).
     #[allow(clippy::too_many_arguments)]
     fn survey_lists(&mut self, x: usize, y: usize, ea: usize, eb: usize, pos: Pos, open: &[Open], t: &mut Tree) {
         self.flat_node(ea);
         self.flat_node(eb);
+        // (A leaf with no column holds no elements: its rows are all empty, and the positions
+        // below compare them by length alone.)
+        if let (NodeKind::Leaf { col: a, .. }, NodeKind::Leaf { col: b, .. }) = (self.hdrs[ea].kind, self.hdrs[eb].kind) {
+            if a == NONE || b == NONE { return self.survey_positions(x, y, ea, eb, pos, open, t); }
+            let (ex, ey, ca, cb) = (self.ends(x), self.ends(y), self.col(a), self.col(b));
+            let (ra, rb) = match pos { None => (None, None), Some((p, q)) => (Some(p), Some(q)) };
+            let span = |c, e: crate::heap::Ends, rows: Option<&[usize]>, j: usize| {
+                let r = rows.map_or(j, |p| p[j]);
+                Span(c, e.start(r), e.end(r))
+            };
+            return merge(|j| span(ca, ex, ra, j), |j| span(cb, ey, rb, j), open, t);
+        }
+        self.survey_positions(x, y, ea, eb, pos, open, t)
+    }
+
+    /// Lists position by position (see [`Heap::survey_lists`]).
+    #[allow(clippy::too_many_arguments)]
+    fn survey_positions(&mut self, x: usize, y: usize, ea: usize, eb: usize, pos: Pos, open: &[Open], t: &mut Tree) {
         let (ra, rb, mut cur) = rows_of(pos, open, t);
         let (mut sa, mut sb) = (self.spans_of(x, &ra), self.spans_of(y, &rb));
-        let leaves = match (self.hdrs[ea].kind, self.hdrs[eb].kind) {
-            (NodeKind::Leaf { col: a, .. }, NodeKind::Leaf { col: b, .. }) if a != NONE && b != NONE => Some((a, b)),
-            _ => None,
-        };
         let mut p = 0;
         loop {
             merge(|j| sa[j].1 - sa[j].0 > p, |j| sb[j].1 - sb[j].0 > p, &cur, t);
@@ -230,12 +235,6 @@ impl<'a> Heap<'a> {
                 let (ka, kb) = (&sa[o.la..o.la + a1 - a0], &sb[o.lb..o.lb + b1 - b0]);
                 // Rows that end here are equal throughout.
                 if ka[0].1 - ka[0].0 <= p { continue; }
-                // One row a side over leaves: the rest of the two rows decide at once.
-                if let (Some((ca, cb)), [(s, e)], [(u, v)]) = (leaves, ka, kb) {
-                    let ord = with_words!(self.col(ca), |wa| with_words!(self.col(cb), |wb| (s + p..*e).map(wa).cmp((u + p..*v).map(wb))));
-                    t.split(o.node, ord);
-                    continue;
-                }
                 live.push(Open { node: o.node, la: pa.len(), lb: pb.len() });
                 pa.extend(ka.iter().map(|s| s.0 + p));
                 pb.extend(kb.iter().map(|s| s.0 + p));
@@ -251,6 +250,24 @@ impl<'a> Heap<'a> {
         }
     }
 }
+
+/// Elements `s .. e` of a leaf: one row of a list of leaves, ordered as the row is.
+#[derive(Clone, Copy)]
+struct Span<'c>(ColRef<'c>, usize, usize);
+
+impl Ord for Span<'_> {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self.0, o.0) {
+            // At one storage the elements order as the slices do.
+            (ColRef::U8(a), ColRef::U8(b)) => a[self.1..self.2].cmp(&b[o.1..o.2]),
+            (ColRef::I64(a), ColRef::I64(b)) => a[self.1..self.2].cmp(&b[o.1..o.2]),
+            (a, b) => with_words!(a, |wa| with_words!(b, |wb| (self.1..self.2).map(wa).cmp((o.1..o.2).map(wb)))),
+        }
+    }
+}
+impl PartialOrd for Span<'_> { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl PartialEq for Span<'_> { fn eq(&self, o: &Self) -> bool { self.cmp(o).is_eq() } }
+impl Eq for Span<'_> {}
 
 /// The rows of the classes `open` at positions `pos`, one list per side, and the classes with
 /// their positions in those lists.
