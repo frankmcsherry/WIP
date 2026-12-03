@@ -41,6 +41,9 @@ fn main() {
         ("(Int, ())", Value::Prod(vec![rng.ints(n, n as u64), Value::Unit(n)])),
         ("(Int, Int, Int)", Value::Prod(vec![rng.ints(n, 100), rng.ints(n, 100), rng.ints(n, n as u64)])),
         ("(Int, (Int, Int))", Value::Prod(vec![rng.ints(n, n as u64 / 4), Value::Prod(vec![rng.ints(n, 1000), rng.ints(n, n as u64)])])),
+        // Fields too wide to share a word: 62 bits each.
+        ("(Wide, Wide)", Value::Prod(vec![rng.ints(n, 1 << 62), rng.ints(n, 1 << 62)])),
+        ("(Int, Wide, Wide)", Value::Prod(vec![rng.ints(n, 100), rng.ints(n, 1 << 62), rng.ints(n, 1 << 62)])),
         ("Text", rng.text(n)),
         ("(Int, Text)", Value::Prod(vec![rng.ints(n, 100), rng.text(n)])),
     ];
