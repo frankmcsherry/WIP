@@ -27,6 +27,19 @@ mod gather;
 mod routes;
 
 use crate::col::{Affine, Col, ColData, ColRef, Elem, Kind, Lane};
+
+/// Bind `$f` to a reader of an integer column's elements, `$f(i)` the `i`th as an `i64`, and
+/// evaluate `$body`: the storage is matched once, and the body's loop is compiled per storage.
+macro_rules! with_ints {
+    ($c:expr, |$f:ident| $body:expr) => {
+        match $c {
+            ColRef::I64(s) => { let $f = |i: usize| s[i]; $body }
+            ColRef::U8(s) => { let $f = |i: usize| s[i] as i64; $body }
+            ColRef::Affine(a) => { let $f = |i: usize| a.at(i); $body }
+            ColRef::F64(_) => panic!("integers expected, found floats"),
+        }
+    };
+}
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -552,18 +565,23 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Row `o` of list header `n`, as an element range.
-    pub(crate) fn span(&self, n: usize, o: usize) -> (usize, usize) {
-        let e = self.ends(n);
-        (e.start(o), e.end(o))
+    /// Rows `rows` of list header `n`, as element ranges: the ends' storage matched once.
+    pub(crate) fn spans_of(&self, n: usize, rows: &[usize]) -> Vec<(usize, usize)> {
+        match self.ends(n) {
+            Ends::Col(e) => rows.iter().map(|&r| (if r == 0 { 0 } else { e[r - 1] as usize }, e[r] as usize)).collect(),
+            e @ Ends::Affine(_) => rows.iter().map(|&r| (e.start(r), e.end(r))).collect(),
+        }
     }
 
-    /// Row `o` of sum header `n`: its lane and its offset in that lane.
-    pub(crate) fn lane_at(&self, n: usize, o: usize) -> (usize, usize) {
-        let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("gather: shape mismatch") };
-        // A miss is lane 0, missed again there, so it reads as that lane's default.
-        if o >= self.hdrs[n].rows { return (0, MISS); }
-        (self.col(tags).int(o) as usize, self.col(offs).int(o) as usize)
+    /// Rows `rows` of sum header `n`: each one's lane and its offset in that lane, the tag and
+    /// offset storages matched once. A miss (past the sum's rows) is lane 0, missed again there,
+    /// so it reads as that lane's default.
+    pub(crate) fn lanes_of(&self, n: usize, rows: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
+        let m = self.hdrs[n].rows;
+        with_ints!(self.col(tags), |t| with_ints!(self.col(offs), |o| {
+            rows.iter().map(|&r| if r < m { (t(r) as usize, o(r) as usize) } else { (0, MISS) }).unzip()
+        }))
     }
 
     /// The one lane every row of sum `n` is in, at its own row number, if its tags say so.

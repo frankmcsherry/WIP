@@ -383,7 +383,7 @@ impl<'a> Heap<'a> {
                 self.flat_node(eb);
                 let (ra, rb) = (self.ends(a), self.ends(b));
                 if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
-                let spans: Vec<((usize, usize), (usize, usize))> = ia.iter().zip(ib).map(|(&i, &j)| (self.span(a, i), self.span(b, j))).collect();
+                let spans: Vec<((usize, usize), (usize, usize))> = self.spans_of(a, ia).into_iter().zip(self.spans_of(b, ib)).collect();
                 // Element pairs up to the shorter row, with the pair each belongs to.
                 let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
                 for (k, &((a0, a1), (b0, b1))) in spans.iter().enumerate() {
@@ -405,8 +405,9 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { start: sa, n: lanes, .. } => {
                 let NodeKind::Sum { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
-                let ta: Vec<(usize, usize)> = ia.iter().map(|&i| self.lane_at(a, i)).collect();
-                let tb: Vec<(usize, usize)> = ib.iter().map(|&j| self.lane_at(b, j)).collect();
+                let (la, oa) = self.lanes_of(a, ia);
+                let (lb, ob) = self.lanes_of(b, ib);
+                let (ta, tb): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (la.into_iter().zip(oa).collect(), lb.into_iter().zip(ob).collect());
                 let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
                 for l in 0..lanes {
                     let same: Vec<usize> = (0..n).filter(|&k| out[k] == 0 && ta[k].0 == l).collect();

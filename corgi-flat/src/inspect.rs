@@ -73,7 +73,8 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { start, n: k, .. } => {
                 // Canonical form: each row's tag, and each lane's payload rows in row order.
-                let at: Vec<(usize, usize)> = (0..h.rows).map(|i| self.lane_at(n, i)).collect();
+                let (ts, os) = self.lanes_of(n, &(0..h.rows).collect::<Vec<_>>());
+                let at: Vec<(usize, usize)> = ts.into_iter().zip(os).collect();
                 let lanes = (0..k).map(|l| {
                     let offs: Vec<usize> = at.iter().filter(|(t, _)| *t == l).map(|&(_, o)| o).collect();
                     self.plain_of(self.kids[start + l]).pick(&offs)
@@ -107,13 +108,15 @@ impl<'a> Heap<'a> {
                 s.push(')');
             }
             NodeKind::List { elems, .. } => {
-                let (a, z) = self.span(n, i);
+                // Display goes a row at a time.
+                let (a, z) = self.spans_of(n, &[i])[0];
                 s.push('[');
                 for (j, e) in (a..z).enumerate() { if j > 0 { s.push_str(", ") } self.show_node(elems, e, s); }
                 s.push(']');
             }
             NodeKind::Sum { start, .. } => {
-                let (l, w) = self.lane_at(n, i);
+                let (ls, ws) = self.lanes_of(n, &[i]);
+                let (l, w) = (ls[0], ws[0]);
                 write!(s, "#{l} ").unwrap();
                 self.show_node(self.kids[start + l], w, s);
             }

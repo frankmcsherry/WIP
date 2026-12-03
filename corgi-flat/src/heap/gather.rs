@@ -113,12 +113,20 @@ impl<'a> Heap<'a> {
                     NodeKind::List { elems, .. } => elems,
                     _ => panic!("gather: shape mismatch"),
                 }).collect();
+                // Each source's picks demuxed, and their spans read with its ends matched once.
+                let mut spans = vec![(0, 0); rows];
+                for (s, &id) in ids.iter().enumerate() {
+                    let n = self.hdrs[id].rows;
+                    let at: Vec<usize> = (0..rows).filter(|&i| tags[i] == s && offs[i] < n).collect();
+                    let rs: Vec<usize> = at.iter().map(|&i| offs[i]).collect();
+                    for (&i, sp) in at.iter().zip(self.spans_of(id, &rs)) { spans[i] = sp; }
+                }
                 let (mut et, mut ea, mut ez) = (Vec::new(), Vec::new(), Vec::new());
                 let mut ends = Vec::with_capacity(rows);
                 let mut acc = 0i64;
-                for (&t, &o) in tags.iter().zip(offs) {
+                for (i, (&t, &o)) in tags.iter().zip(offs).enumerate() {
                     if o < self.hdrs[ids[t]].rows {
-                        let (a, z) = self.span(ids[t], o);
+                        let (a, z) = spans[i];
                         et.push(t);
                         ea.push(a);
                         ez.push(z);
@@ -133,13 +141,17 @@ impl<'a> Heap<'a> {
             NodeKind::Sum { n, .. } => {
                 // Each row's lane and offset in its source, then rows grouped by lane (a counting
                 // sort, stable), so each lane gathers one contiguous run of picks.
-                let mut lane_of = Vec::with_capacity(rows);
-                let mut within = Vec::with_capacity(rows);
-                for (&t, &o) in tags.iter().zip(offs) {
-                    let (l, w) = self.lane_at(ids[t], o);
-                    lane_of.push(l);
-                    within.push(w);
-                }
+                // Each source's picks demuxed, and read with its tag and offset storages matched once.
+                let (lane_of, within) = if ids.len() == 1 { self.lanes_of(ids[0], offs) } else {
+                    let (mut lane_of, mut within) = (vec![0; rows], vec![0; rows]);
+                    for (s, &id) in ids.iter().enumerate() {
+                        let at: Vec<usize> = (0..rows).filter(|&i| tags[i] == s).collect();
+                        let rs: Vec<usize> = at.iter().map(|&i| offs[i]).collect();
+                        let (ls, ws) = self.lanes_of(id, &rs);
+                        for ((&i, l), w) in at.iter().zip(ls).zip(ws) { lane_of[i] = l; within[i] = w; }
+                    }
+                    (lane_of, within)
+                };
                 let mut starts = vec![0; n + 1];
                 for &l in &lane_of { starts[l + 1] += 1; }
                 for l in 0..n { starts[l + 1] += starts[l]; }
