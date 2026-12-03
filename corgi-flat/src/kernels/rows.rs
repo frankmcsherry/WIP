@@ -1,7 +1,7 @@
 //! Family 4: kernels per list row. Folds, scans and splits walk the row ends and work on each
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
-use crate::col::{key, ColData};
+use crate::col::{key, ColData, ColRef};
 use crate::with_int_slice;
 use crate::heap::{Ends, Heap, TagsIn, V};
 
@@ -110,20 +110,16 @@ impl<'a> Heap<'a> {
     pub fn split(&mut self, x: V, d: u8) -> V {
         let e = self.elems_leaf(&x);
         let ends = self.ends(x.0);
-        let xs = self.ints(&e);
-        let (mut keep, mut inner, mut outer) = (Vec::new(), Vec::new(), Vec::with_capacity(ends.rows()));
-        let mut a = 0;
-        for z in ends.iter() {
-            for (i, &x) in xs.iter().enumerate().take(z).skip(a) {
-                if x == d as i64 { inner.push(keep.len()); } else { keep.push(i); }
-            }
-            inner.push(keep.len());
-            outer.push(inner.len());
-            a = z;
-        }
-        self.release(x);
-        let g = self.gather(&[&e], &vec![0; keep.len()], &keep);
+        // One pass at the elements' storage: elements other than the delimiter copy straight
+        // through, each delimiter and each row end closes a piece, each row end closes the row.
+        let (elems, inner, outer) = match self.int_col(&e) {
+            ColRef::U8(s) => { let (o, i, r) = split_rows(s, &ends, d); (ColData::u8(o), i, r) }
+            ColRef::I64(s) => { let (o, i, r) = split_rows(s, &ends, d as i64); (ColData::i64(o), i, r) }
+            c => { let v = c.map_ints(|x| x); let (o, i, r) = split_rows(&v, &ends, d as i64); (ColData::i64(o), i, r) }
+        };
         self.release(e);
+        self.release(x);
+        let g = self.leaf(elems);
         let inner = self.list_with(inner, g);
         self.list_with(outer, inner)
     }
@@ -203,4 +199,20 @@ fn scan_rows<T: Copy>(xs: &[T], ends: &Ends, f: impl Fn(T, T) -> T) -> Vec<T> {
         a = z;
     }
     out
+}
+
+/// Split each row of `xs` at `d`: the elements kept, each piece's end in them, and each row's end
+/// in the pieces.
+fn split_rows<T: Copy + PartialEq>(xs: &[T], ends: &Ends, d: T) -> (Vec<T>, Vec<usize>, Vec<usize>) {
+    let (mut out, mut pieces, mut rows) = (Vec::with_capacity(xs.len()), Vec::new(), Vec::with_capacity(ends.rows()));
+    let mut a = 0;
+    for z in ends.iter() {
+        for &x in &xs[a..z] {
+            if x == d { pieces.push(out.len()); } else { out.push(x); }
+        }
+        pieces.push(out.len());
+        rows.push(pieces.len());
+        a = z;
+    }
+    (out, pieces, rows)
 }
