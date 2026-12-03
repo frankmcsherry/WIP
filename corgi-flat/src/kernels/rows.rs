@@ -50,10 +50,10 @@ impl<'a> Heap<'a> {
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
             ColData::f64(match r {
-                Red::Add => per_row(&xs, &ends, |s| s.iter().fold(0.0, |p, &q| p + q)),
-                Red::Mul => per_row(&xs, &ends, |s| s.iter().fold(1.0, |p, &q| p * q)),
-                Red::Min => per_row(&xs, &ends, |s| s.iter().copied().min_by_key(|&q| key(q)).unwrap_or(0.0)),
-                Red::Max => per_row(&xs, &ends, |s| s.iter().copied().max_by_key(|&q| key(q)).unwrap_or(0.0)),
+                Red::Add => per_row(xs, &ends, |s| s.iter().fold(0.0, |p, &q| p + q)),
+                Red::Mul => per_row(xs, &ends, |s| s.iter().fold(1.0, |p, &q| p * q)),
+                Red::Min => per_row(xs, &ends, |s| s.iter().copied().min_by_key(|&q| key(q)).unwrap_or(0.0)),
+                Red::Max => per_row(xs, &ends, |s| s.iter().copied().max_by_key(|&q| key(q)).unwrap_or(0.0)),
                 Red::All | Red::Any => panic!("all/any of floats"),
             })
         } else {
@@ -79,10 +79,10 @@ impl<'a> Heap<'a> {
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
             ColData::f64(match r {
-                Red::Add => scan_rows(&xs, &ends, |p, q| p + q),
-                Red::Mul => scan_rows(&xs, &ends, |p, q| p * q),
-                Red::Min => scan_rows(&xs, &ends, |p, q| if key(q) < key(p) { q } else { p }),
-                Red::Max => scan_rows(&xs, &ends, |p, q| if key(q) > key(p) { q } else { p }),
+                Red::Add => scan_rows(xs, &ends, |p, q| p + q),
+                Red::Mul => scan_rows(xs, &ends, |p, q| p * q),
+                Red::Min => scan_rows(xs, &ends, |p, q| if key(q) < key(p) { q } else { p }),
+                Red::Max => scan_rows(xs, &ends, |p, q| if key(q) > key(p) { q } else { p }),
                 Red::All | Red::Any => panic!("all/any of floats"),
             })
         } else {

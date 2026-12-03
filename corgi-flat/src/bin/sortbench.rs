@@ -49,7 +49,7 @@ fn main() {
     ];
     let labels: Vec<u64> = if seg == 0 { Vec::new() } else {
         let mut l = 0;
-        (0..n).map(|_| { if rng.next() % seg == 0 { l += 1; } l }).collect()
+        (0..n).map(|_| { if rng.next().is_multiple_of(seg) { l += 1; } l }).collect()
     };
     let mut ends: Vec<i64> = (1..labels.len()).filter(|&i| labels[i] != labels[i - 1]).map(|i| i as i64).collect();
     ends.push(n as i64);

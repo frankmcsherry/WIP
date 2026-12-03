@@ -99,7 +99,7 @@ fn write(st: &State) {
     let Some(p) = path() else { return };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     let mut rows: Vec<_> = st.rows.iter().collect();
-    rows.sort_by(|a, b| b.1.corgi.cmp(&a.1.corgi));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1.corgi));
     let mut s = String::from("| op | key | calls | rows | corgi ms | sampled | corgi ms (sampled) | flat ms (sampled) | flat / corgi | result |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
     for ((op, key), r) in &rows {
         let ratio = if r.flat > Duration::ZERO && r.corgi_sampled > Duration::ZERO { format!("{:.2}", r.flat.as_secs_f64() / r.corgi_sampled.as_secs_f64()) } else { String::new() };
@@ -140,7 +140,7 @@ pub fn eval_graph(g: &Graph<NumOp>, v: Value) -> Value {
     let out = corgi::eval_graph(g, v);
     let tc = t.elapsed();
     let flat = shadow.map(|input| {
-        let prog = match &state().lock().unwrap().graphs[&id].2 { Ok(p) => p.clone(), Err(op) => return Err(format!("{op}")) };
+        let prog = match &state().lock().unwrap().graphs[&id].2 { Ok(p) => p.clone(), Err(op) => return Err(op.to_string()) };
         flat_run(|| {
             let mut h = Heap::new();
             let x = to_flat(&mut h, &input);

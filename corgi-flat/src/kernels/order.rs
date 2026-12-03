@@ -235,6 +235,12 @@ mod sort {
     /// Runs of more than one position, as `(start, end)` position ranges, ascending.
     pub(super) type Ties = Vec<(usize, usize)>;
 
+    /// A field packed into a sort word: its node, its least word, and its bits.
+    type Packed = (usize, u64, u32);
+
+    /// Order words travelling with their rows.
+    type Pairs = Vec<(u64, usize)>;
+
     impl<'a> Heap<'a> {
         /// Sort the positions of node `n` within the runs `ties` (see the module).
         pub(super) fn sort_node(&mut self, n: usize, labels: &mut [u64], index: &mut [usize], ties: Ties) -> Ties {
@@ -395,7 +401,7 @@ mod sort {
         /// The leaf fields leading `kids` packed into one word per position, most significant
         /// first, each taking the bits of its range over the rows at hand, as many as fit: the
         /// words, and each field's `(node, least word, bits)`. `None` unless that is two fields.
-        fn packed(&mut self, kids: &[usize], index: &[usize]) -> Option<(Vec<u64>, Vec<(usize, u64, u32)>)> {
+        fn packed(&mut self, kids: &[usize], index: &[usize]) -> Option<(Vec<u64>, Vec<Packed>)> {
             let mut fields: Vec<(Vec<u64>, u64, u32)> = Vec::new();
             let mut used = 0;
             for &kid in kids {
@@ -563,7 +569,7 @@ mod sort {
     fn by_words(labels: &mut [u64], index: &mut [usize], ties: &[(usize, usize)], last: bool, word: impl Fn(usize, usize) -> u64, mut out: Option<&mut Vec<u64>>) -> Ties {
         if let Some(out) = out.as_deref_mut() { out.clear(); out.extend((0..index.len()).map(|q| word(q, index[q]))); }
         // `(word, row)` pairs: rows travel with their words, so nothing is read back through positions.
-        let (mut pairs, mut scratch): (Vec<(u64, usize)>, Vec<(u64, usize)>) = (Vec::new(), Vec::new());
+        let (mut pairs, mut scratch): (Pairs, Pairs) = (Vec::new(), Vec::new());
         let (mut left, mut buf) = (Vec::new(), Vec::new());
         for &(lo, hi) in ties {
             pairs.clear();
@@ -615,7 +621,7 @@ mod sort {
         next.clear();
         next.resize(n, (0, 0));
         for (b, c) in counts.iter_mut().enumerate() {
-            if c.iter().any(|&x| x == n) { continue; } // one value in this byte: nothing to move
+            if c.contains(&n) { continue; } // one value in this byte: nothing to move
             let mut at = 0;
             for x in c.iter_mut() { let k = *x; *x = at; at += k; }
             for &(k, r) in pairs.iter() {

@@ -194,13 +194,12 @@ impl<'a> Heap<'a> {
         // reads an eighth of the memory.
         if let (ColRef::U8(x), ColRef::U8(y)) = (self.int_col(&a), self.int_col(&b)) {
             // Each op its own loop (a function pointer per element would not vectorize).
-            let zip = |f: &dyn Fn(&[u8], &[u8]) -> Vec<u8>| f(x, y);
             let out: Option<Vec<u8>> = match op {
-                Bin::Min => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p.min(q)).collect())),
-                Bin::Max => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p.max(q)).collect())),
-                Bin::And => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p & q).collect())),
-                Bin::Or => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p | q).collect())),
-                Bin::Xor => Some(zip(&|x, y| x.iter().zip(y).map(|(&p, &q)| p ^ q).collect())),
+                Bin::Min => Some(x.iter().zip(y).map(|(&p, &q)| p.min(q)).collect()),
+                Bin::Max => Some(x.iter().zip(y).map(|(&p, &q)| p.max(q)).collect()),
+                Bin::And => Some(x.iter().zip(y).map(|(&p, &q)| p & q).collect()),
+                Bin::Or => Some(x.iter().zip(y).map(|(&p, &q)| p | q).collect()),
+                Bin::Xor => Some(x.iter().zip(y).map(|(&p, &q)| p ^ q).collect()),
                 _ => None,
             };
             if let Some(out) = out {
@@ -508,7 +507,8 @@ impl<'a> Heap<'a> {
                 let NodeKind::Sum { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
                 let (la, oa) = self.lanes_of(a, ia);
                 let (lb, ob) = self.lanes_of(b, ib);
-                let (ta, tb): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (la.into_iter().zip(oa).collect(), lb.into_iter().zip(ob).collect());
+                let ta: Vec<(usize, usize)> = la.into_iter().zip(oa).collect();
+                let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
                 let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
                 for l in 0..lanes {
                     let same: Vec<usize> = (0..n).filter(|&k| out[k] == 0 && ta[k].0 == l).collect();

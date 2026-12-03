@@ -689,7 +689,7 @@ mod sort_random {
             let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|q| (perm[q - 1], perm[q])).unzip();
             let signs = h.signs(v.id(), v.id(), &prev, &cur);
             let seg_of = |row: usize| ends.partition_point(|&e| e as usize <= row);
-            for q in 0..n { assert_eq!(seg_of(perm[q]), seg_of(q), "case {case}: rows stay in their segment"); }
+            for (q, &row) in perm.iter().enumerate() { assert_eq!(seg_of(row), seg_of(q), "case {case}: rows stay in their segment"); }
             for q in 1..n {
                 let boundary = seg_of(q) != seg_of(q - 1);
                 if !boundary {
