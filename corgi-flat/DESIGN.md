@@ -137,9 +137,11 @@ Constant-factor gaps (sorted input, group bounds on products, gather of text, ha
 
 ## Open items
 
-- Sort resolves a route (a gathered value not yet copied) in full when it first reaches it, through `flat_node`, which copies every element under the route.
-  This is not counted against the bound: the sorted rows are moved into place anyway, by sort's own emit or by the caller's gather of the permutation, and that costs the same elements; copying first makes every later read contiguous.
-  Whether to copy first or read through the route is open: datatoad found compacting before sorting to be a win, which is worth measuring here.
-  Only a caller that wants the permutation and never moves the rows would pay it as extra.
+- Sort copies a route (a gathered value not yet copied) in full when it first reaches it, through `flat_node`, and sorts the copy.
+  The copy costs every element under the route, but the sorted rows are moved into place anyway, by sort's own emit or by the caller's gather of the permutation, so the total stays within the cost of that move.
+  Reading through the route's positions instead was measured on December 3 (branch `sort-through-experiment`, probe `routesort`), sorting about 4M routed elements and then moving the rows.
+  Reading through was up to about 2x faster for lists of leaves, where the sort reads little of each row; copying first was about 1.3-1.5x faster for nested lists tied over many positions, where every pass would go through the positions.
+  Neither is worse than about 2x in any case measured; copying first is kept, as the one code path whose cost is bounded by the move.
+  A caller that wants only the permutation and never moves the rows pays the copy as extra.
 - One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.
 - A tied pair under a list of non-leaves costs 4 to 5 times `List<Int>` per position, from the small vectors each `sort_runs` call builds.
