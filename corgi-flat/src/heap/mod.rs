@@ -25,6 +25,7 @@
 
 mod gather;
 mod routes;
+pub(crate) mod path;
 
 use crate::col::{Affine, Col, ColData, ColRef, Elem, Kind, Lane};
 

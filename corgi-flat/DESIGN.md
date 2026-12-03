@@ -18,6 +18,7 @@ The rule below forbids it: a level may spend in proportion to the work set it is
 - `n`, `m`: the rows of the inputs.
 - Structural order: leaves by their order words; a product by its fields in turn, nested products spread out; a sum by tag, then by the payload in its lane; a list lexicographically, a row that is a prefix of another first.
 - `D`: the distinguishing work of a sorted input, the sum over rows of the elements that must be read to tell the row from its sorted neighbours, plus one per row.
+- `C`: the elements compared, counting each pair of rows up to their first difference (or the shorter row's end), never past it.
 - `R`: the runs a survey reports (at most about twice the smaller side, plus one).
 - The work set of a level: what the level above hands it to refine. For sort, the positions still tied. For survey and find, the open classes.
 - A level reads a node at a row when it reads anything indexed by that row: a word, an end, a tag, an offset.
@@ -36,6 +37,7 @@ Consequences:
 | op | bound | notes |
 |---|---|---|
 | sort within segments | `O(n + D)` word operations | Already-sorted input should cost one pass per level, which is a constant-factor goal, not part of the bound. |
+| sort limit, `k` per row | as sort, over the rows still in play | A level reads only the rows it has not yet settled. |
 | group bounds | `O(n + C)`, `C` the elements compared between neighbours | One batched comparison of neighbours. |
 | survey | `O(R log(n + m) + C)` per level, `C` the elements compared | Never in the larger side. A side of one row against `n` rows costs `O(log n)` per level. |
 | find, `k` needles in `h` rows | sort of the needles, plus `O(k log h + C)`, plus a constant per call | The constant per call is a goal of a few allocations, not one per level per field. |
@@ -46,6 +48,25 @@ The 2x-of-Rust bound in `rustbench` is the constant-factor target for each cell;
 ## The recursion
 
 Each op walks the value's type, one case per constructor, and hands a work set to the next level.
+
+### Reading a node at a level's rows
+
+Every op reads a node at rows that its caller names: tied positions, the rows of open classes, pairs, rows to gather.
+The rows a level names are rarely the node's own rows; between them sits a chain of row maps, one per step down:
+
+- a route maps a row to `positions[row]`;
+- a sum's lane maps a row to `offsets[row]`;
+- a list's position `p` maps a row to `start(row) + p`.
+
+A level reads through the chain, at the rows it reads and at the storage each column has (bytes, words, affine), and builds nothing sized by the node.
+Resolving a route, widening a leaf to `i64`, or listing a node's rows to read a few of them is a violation unless the work set is the whole node.
+The chain is `heap::Path`.
+
+A row that does not exist (a miss, from a route or a gather past the end) reads as the default of the node's type: zero, the empty list, a sum's first lane at its default, and compares as that value.
+
+A sum's offsets rise with its rows when each lane's rows appear in row order, each one more than the last of its lane.
+Then the rows of one tag in a contiguous range of the sum's rows are a contiguous range of the lane's rows, and a level may pass the range rather than the map.
+Whether a sum has this property is known when it is built and should be recorded then; without it, the map is read at the rows probed.
 
 ### Sort
 
@@ -100,6 +121,9 @@ Products narrow to the pairs still tied before reading the next field; lists of 
 ## Known violations (rustbench, 2^12 to 2^22 rows)
 
 These are the cells whose ratio to Rust grows with `n`; each is a bound broken, not a constant.
+
+The assessments of December 3 (one per module, in `WIP-comp-*/COMPLIANCE.md`) confirmed these and found more: flat's sort is quadratic for a list or sum under a list of non-leaves; `signs` and gather widen affine and mixed-width leaves whole and resolve routes whole; list comparison off the slice path compares past the first difference; corgi breaks the rule at the same levels and in `sort_limit`.
+Find with many needles on nested values is not a pass over the haystack; it slows past cache size, which is a constant factor.
 
 | case | corgi | flat | the level |
 |---|---|---|---|
