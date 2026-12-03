@@ -134,3 +134,13 @@ Find with many needles on nested values is not a pass over the haystack; it slow
 | find, 4096 needles, `List<List<Int>>` and `Int \| Text` | 1.6-4.9x | 0.6x to 8.7x, rising | the same levels |
 
 Constant-factor gaps (sorted input, group bounds on products, gather of text, hash of integer pairs, fold bodies) are real but not bounds broken; they come after.
+
+## Open items
+
+- Sort resolves a route (a gathered value not yet copied) in full when it first reaches it, through `flat_node`.
+  That copies every element under the route, while the bound counts only the elements read to tell rows apart.
+  For example, `n` routed rows of 1,000 elements that differ at their first element have `D` about `n`, but the copy costs `1,000 n`.
+  It happens once per sort, not per position, so it is at most a factor of the row length, not a product of sizes.
+  Survey, find and `signs` read through routes instead; sort could do the same.
+- One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.
+- A tied pair under a list of non-leaves costs 4 to 5 times `List<Int>` per position, from the small vectors each `sort_runs` call builds.
