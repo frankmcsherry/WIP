@@ -358,7 +358,8 @@ mod sort {
                                 let mask = if bits == 0 { 0 } else { u64::MAX >> (64 - bits) };
                                 let NodeKind::Leaf { col, .. } = self.hdrs[kid].kind else { unreachable!() };
                                 let field = if col == NONE { self.rows_at(kid, index) } else {
-                                    let w: Vec<u64> = sorted.iter().map(|&p| ((p >> shift) & mask) + lo).collect();
+                                    // A field of no bits is constant: its least word throughout.
+                                    let w: Vec<u64> = if bits == 0 { vec![lo; sorted.len()] } else { sorted.iter().map(|&p| ((p >> shift) & mask) + lo).collect() };
                                     self.leaf_of_words(col, w)
                                 };
                                 out.push(field);
@@ -517,8 +518,11 @@ mod sort {
     }
 
     /// Whether some run holds more than one position.
+    ///
+    /// Labels are a dense run index, so there are `last + 1` runs: one look, not a scan.
     fn tied(labels: &[u64]) -> bool {
-        labels.windows(2).any(|w| w[0] == w[1])
+        debug_assert!(labels.windows(2).all(|w| w[1] == w[0] || w[1] == w[0] + 1) && labels.first().is_none_or(|&l| l == 0), "labels: a dense run index");
+        labels.last().is_some_and(|&l| (l as usize) + 1 < labels.len())
     }
 
     /// The positions in runs of more than one, ascending.
