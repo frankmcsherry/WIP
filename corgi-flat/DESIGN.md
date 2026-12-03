@@ -1,0 +1,112 @@
+# Ordering ops: contracts and structure
+
+This note says what sort, group bounds, survey and find must cost, and how each meets that by structural recursion over a value's type.
+A bound is a property the code must have, whatever the data; a method is how one case meets it.
+The bounds come first because the worst failures so far were methods that looked right and broke a bound nobody had written down.
+
+## The failure this guards against
+
+Every factor over 100x seen so far was one mechanism.
+A level built per-row state (row lists, span lists, position lists) for every row of every open class, before its merge could skip any of them.
+At the top, one class holds every row of both sides, so the level cost the larger side even when the answer was one run.
+It appeared in flat's list level (fixed for lists of leaves in d0df084), flat's sum level, flat's list-of-non-leaves level, corgi's sum and list levels, and the old find's `ends().to_vec()`.
+
+The rule below forbids it: a level may spend in proportion to the work set it is handed, never to the size of the node it reads.
+
+## Terms
+
+- `n`, `m`: the rows of the inputs.
+- Structural order: leaves by their order words; a product by its fields in turn, nested products spread out; a sum by tag, then by the payload in its lane; a list lexicographically, a row that is a prefix of another first.
+- `D`: the distinguishing work of a sorted input, the sum over rows of the elements that must be read to tell the row from its sorted neighbours, plus one per row.
+- `R`: the runs a survey reports (at most about twice the smaller side, plus one).
+- The work set of a level: what the level above hands it to refine. For sort, the positions still tied. For survey and find, the open classes.
+- A level reads a node at a row when it reads anything indexed by that row: a word, an end, a tag, an offset.
+
+## The locality rule
+
+A call at a level costs at most a constant times the work set it is handed plus the elements it reads to refine it, plus a constant per call.
+It never costs in the rows of the node it reads, and it allocates nothing sized by the node.
+
+Consequences:
+- No `self.ends(n).to_vec()`, `tag_columns(n)`, `vec![0; rows]` or `lanes_of(n, all rows)` inside a level, unless the work set is all of the node's rows.
+- A level called once per position, per lane or per class inherits the rule at each call: a per-call cost in the node size becomes a product of the two.
+
+## Contracts
+
+| op | bound | notes |
+|---|---|---|
+| sort within segments | `O(n + D)` word operations | Already-sorted input should cost one pass per level, which is a constant-factor goal, not part of the bound. |
+| group bounds | `O(n + C)`, `C` the elements compared between neighbours | One batched comparison of neighbours. |
+| survey | `O(R log(n + m) + C)` per level, `C` the elements compared | Never in the larger side. A side of one row against `n` rows costs `O(log n)` per level. |
+| find, `k` needles in `h` rows | sort of the needles, plus `O(k log h + C)`, plus a constant per call | The constant per call is a goal of a few allocations, not one per level per field. |
+| gather | `O(rows out + elements out)` | Spans copy as ranges. |
+
+The 2x-of-Rust bound in `rustbench` is the constant-factor target for each cell; this note is about the bounds those constants multiply.
+
+## The recursion
+
+Each op walks the value's type, one case per constructor, and hands a work set to the next level.
+
+### Sort
+
+The work set is the tied runs: positions `lo..hi` whose rows are equal so far.
+Each level sorts within each run by a key it reads at those positions, and returns the runs left tied.
+Labels carry the run starts, and `index` carries the permutation.
+Sort reads every row at least once, so enumerating the tied positions is within the bound; reading anything at untied positions, or sized by the node, is not.
+
+| constructor | method | what goes down |
+|---|---|---|
+| leaf | radix or comparison sort of order words within each run | the runs left tied |
+| unit, or a leaf with no column | nothing; every run stays tied | the same runs |
+| product | fields in turn; adjacent narrow leaf fields pack into one word | the runs each field leaves |
+| sum | tag, then each lane at the lane offsets of the positions in its runs | per lane, the runs of its tag, read through offsets of those positions only |
+| list of bytes | 7-byte windows per pass over tied runs | runs whose rows go on past the window |
+| list of other leaves | one pass per element position over tied runs; a tied block should first step over the span its rows share (corgi #166) | runs whose rows go on |
+| list of anything else | rows that end first, then the elements at the next position, read through `start(row) + p` for the tied positions only | runs whose rows go on |
+| list of one element per row | the elements, as the rows | the same runs |
+
+Things to check under the rule: `sort_list` copies the node's ends, `sort_list` sizes `back` by the node's elements, and `sort_sum` reads `tag_columns(n)` and sizes `back` by each lane.
+Each is fine once at the top and a product of sizes when a list or sum sits under a list of non-leaves, which calls the level once per position.
+
+### Survey and find
+
+The work set is the open classes: pairs of row ranges, one per side, equal on everything so far.
+A class's rows are always a contiguous range of top-level rows on each side, because both inputs are sorted.
+Each level merges each open class by a key it reads at the class's rows, galloping, so a class costs in the runs it splits into.
+A class the key does not split stays open with no children; one it splits gets its runs and classes as children.
+
+The question each case must answer is how it reads its node at a class's rows without listing them.
+The answer the design asks for is a path: a level reads its node at top-level row `j` through the row maps from the top down to it (a sum lane maps a row to its offset, a list position maps a row to `start(row) + p`), evaluated only where the merge probes.
+A probe then costs the depth of the path, and nothing is built per row.
+Position lists, as today, are allowed only for a work set that is already small (for example, after the class has been narrowed to its rows of one tag, if that is a fraction of the node), and the case must say why.
+
+| constructor | method | addressing |
+|---|---|---|
+| leaf | galloping merge of order words | read through the path |
+| unit, or a leaf with no column | decides nothing; classes stay open | none |
+| product | fields in turn over the classes left open | the same path |
+| sum | galloping merge of tags, then each lane over the classes of its tag | path extended by the offset map; when a sum's offsets of one tag rise with its rows, a class's lane rows are a range and need no map |
+| list of leaves | one merge keyed by each row's span (done in flat d0df084; corgi #166) | the path to the row, then its span |
+| list of anything else | position by position: rows that end first (a prefix of the rest), then the elements at position `p` | path extended by `start(row) + p` |
+| list of one element per row | the elements | the same path |
+
+Find is a survey of the sorted needles against the haystack, each needle row's class being its haystack row, and inherits every case.
+
+### Group bounds
+
+One batched comparison of each row with the row before it (`signs`), which recurses the same way with pairs of rows as its work set.
+Products narrow to the pairs still tied before reading the next field; lists of leaves compare a pair as two slices.
+
+## Known violations (rustbench, 2^12 to 2^22 rows)
+
+These are the cells whose ratio to Rust grows with `n`; each is a bound broken, not a constant.
+
+| case | corgi | flat | the level |
+|---|---|---|---|
+| find, 1 needle, `List<List<Int>>` | 13-35x, flat in n | 70x to 30,000x | flat list of non-leaves (survey) |
+| find, 1 needle, `Int \| Text` | 16-86x | 117x to 72,000x | flat sum (survey) |
+| survey 1000:1, `List<List<Int>>` | 12-39x | 10-28x | list of non-leaves, both engines |
+| survey 1000:1, `Int \| Text` | 8-14x | 15-20x | sum, both engines |
+| find, 4096 needles, `List<List<Int>>` and `Int \| Text` | 1.6-4.9x | 0.6x to 8.7x, rising | the same levels |
+
+Constant-factor gaps (sorted input, group bounds on products, gather of text, hash of integer pairs, fold bodies) are real but not bounds broken; they come after.
