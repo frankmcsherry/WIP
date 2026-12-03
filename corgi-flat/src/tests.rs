@@ -698,6 +698,12 @@ mod sort_random {
                 }
                 assert_eq!(starts[q], boundary || signs[q - 1] != 0, "case {case} {sh:?}: run start at {q}");
             }
+            // The rows the sort emits are the rows at the sorted positions.
+            let (perm2, _, sorted) = h.sort_within(v.id(), &Ends::Col(&ends), true);
+            assert_eq!(perm2, perm, "case {case}: the same order with and without emitting");
+            let sorted = sorted.unwrap();
+            let gathered = h.gather_copy(&[&v], &vec![0; n], &perm);
+            assert_eq!(h.plain(&sorted), h.plain(&gathered), "case {case} {sh:?}: emitted rows");
             let ranks = h.ranks(v.id());
             let all: Vec<usize> = (0..n).collect();
             for (i, j) in all.iter().flat_map(|&i| all.iter().map(move |&j| (i, j))) {

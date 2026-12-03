@@ -50,12 +50,14 @@ impl<'a> Heap<'a> {
     /// permutation, and where each run of equal rows starts. A host's arrangement sort (corgi's
     /// `sort_blocks`).
     pub fn sort_rows(&mut self, v: &V, ends: Ends) -> (Vec<usize>, Vec<bool>) {
-        self.sort_within(v.0, &ends)
+        let (perm, starts, _) = self.sort_within(v.0, &ends, false);
+        (perm, starts)
     }
 
     /// Node `n`'s rows sorted within the segments `ends` (over its rows), stably: the permutation,
-    /// and where each run of equal rows starts (every segment starts one).
-    fn sort_within(&mut self, n: usize, ends: &Ends) -> (Vec<usize>, Vec<bool>) {
+    /// where each run of equal rows starts (every segment starts one), and with `emit` the sorted
+    /// rows themselves, as the sort produced them.
+    pub(crate) fn sort_within(&mut self, n: usize, ends: &Ends, emit: bool) -> (Vec<usize>, Vec<bool>, Option<V>) {
         // One label per segment that holds a row, so the labels are a dense run index.
         let mut labels = Vec::with_capacity(ends.total());
         let mut l = 0;
@@ -66,9 +68,9 @@ impl<'a> Heap<'a> {
             }
         }
         let mut index: Vec<usize> = (0..labels.len()).collect();
-        self.sort_node(n, &mut labels, &mut index);
+        let sorted = self.sort_emit(n, &mut labels, &mut index, emit);
         let starts = (0..labels.len()).map(|q| q == 0 || labels[q] != labels[q - 1]).collect();
-        (index, starts)
+        (index, starts, sorted)
     }
 
     /// The ends of the runs of equal rows in `v`, which is sorted: the last is `v`'s row count.
@@ -114,10 +116,11 @@ impl<'a> Heap<'a> {
         out
     }
 
-    /// A stable order of each row's elements by key, rows kept in place (see [`order`]).
-    fn sort_by_key(&mut self, list: usize, k: usize) -> (Vec<usize>, Vec<bool>) {
+    /// A stable order of each row's elements by key, rows kept in place, and the sorted keys.
+    fn sort_by_key(&mut self, list: usize, k: usize) -> (Vec<usize>, Vec<bool>, V) {
         let ends: Vec<i64> = self.ends(list).iter().map(|z| z as i64).collect();
-        self.sort_within(k, &Ends::Col(&ends))
+        let (perm, starts, sorted) = self.sort_within(k, &Ends::Col(&ends), true);
+        (perm, starts, sorted.unwrap())
     }
 
     /// `List<(K, V)>` → `List<(K, V, Int)>`: each row sorted by `K` (stable), `V` carried, and
@@ -126,12 +129,12 @@ impl<'a> Heap<'a> {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (k, v) = self.unpair(pair);
-        let (perm, starts) = self.sort_by_key(x.0, k.0);
+        // The sort hands back the sorted keys; the values follow the permutation (a route, unless
+        // they are a leaf).
+        let (perm, starts, sk) = self.sort_by_key(x.0, k.0);
         let mut run = -1i64;
         let runs: Vec<i64> = starts.iter().map(|&s| { if s { run += 1; } run }).collect();
-        let zeros = vec![0; perm.len()];
-        let sk = self.gather_copy(&[&k], &zeros, &perm);
-        let sv = self.gather(&[&v], &zeros, &perm);
+        let sv = self.gather(&[&v], &vec![0; perm.len()], &perm);
         self.release(k);
         self.release(v);
         let r = self.leaf(ColData::i64(runs));
@@ -144,20 +147,19 @@ impl<'a> Heap<'a> {
     /// Each row's first `k` elements in sorted order.
     pub fn sort_limit(&mut self, x: V, k: usize) -> V {
         let e = self.elems_of(x.0);
-        let (perm, _) = self.sort_by_key(x.0, e);
+        let (_, _, sorted) = self.sort_by_key(x.0, e);
         // The sort keeps each row's elements in the row's place, so a row's first k sorted
-        // elements are the first k of its span of the permutation.
+        // elements are the first k positions of its span of the sorted elements.
         let ends = self.ends(x.0);
         let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.rows()));
         let mut a = 0;
         for z in ends.iter() {
-            keep.extend_from_slice(&perm[a..(a + k).min(z)]);
+            keep.extend(a..(a + k).min(z));
             out.push(keep.len());
             a = z;
         }
-        let eh = self.handle(e);
-        let g = self.gather(&[&eh], &vec![0; keep.len()], &keep);
-        self.release(eh);
+        let g = self.gather(&[&sorted], &vec![0; keep.len()], &keep);
+        self.release(sorted);
         self.release(x);
         self.list_with(out, g)
     }
@@ -225,28 +227,80 @@ impl<'a> Heap<'a> {
 /// positions of each run among themselves, stably, and renumbers the labels so that two positions
 /// share one exactly when they did before and their rows are equal.
 mod sort {
-    use crate::col::{key, ColRef};
-    use crate::heap::{Ends, Heap, NodeKind, NONE};
+    use crate::col::{key, Affine, ColData, ColRef};
+    use crate::heap::{BoundsIn, Ends, Heap, NodeKind, NONE, V};
 
     const SIGN: u64 = 1 << 63;
 
     impl<'a> Heap<'a> {
         /// Sort the positions of node `n` within the runs of `labels` (see the module).
         pub(super) fn sort_node(&mut self, n: usize, labels: &mut [u64], index: &mut [usize]) {
-            if !tied(labels) { return; }
+            self.sort_emit(n, labels, index, false);
+        }
+
+        /// [`Heap::sort_node`], and with `emit` the rows at the sorted positions as a new node
+        /// (count 1). A leaf's column comes out of its sort, from the words it sorted by, and a
+        /// product's fields out of theirs; a field the sort did not reach, and a sum or a list of
+        /// more than one element per row, are gathered by the final positions.
+        pub(super) fn sort_emit(&mut self, n: usize, labels: &mut [u64], index: &mut [usize], emit: bool) -> Option<V> {
+            if !tied(labels) { return emit.then(|| self.rows_at(n, index)); }
             self.flat_node(n);
             match self.hdrs[n].kind {
-                NodeKind::Leaf { col, .. } => if col != NONE { self.sort_leaf(col, labels, index) },
+                NodeKind::Leaf { col, .. } if col != NONE => {
+                    let mut words = emit.then(Vec::new);
+                    self.sort_leaf(col, labels, index, words.as_mut());
+                    words.map(|w| self.leaf_of_words(col, w))
+                }
+                NodeKind::Leaf { .. } => emit.then(|| self.rows_at(n, index)),
                 NodeKind::Prod { .. } => {
                     // A product orders as the sequence of its fields with nested products spread out.
                     let mut kids = Vec::new();
                     self.fields(n, &mut kids);
-                    self.sort_prod(&kids, labels, index);
+                    let fields = self.sort_prod(&kids, labels, index, emit);
+                    emit.then(|| self.rebuild(n, &mut fields.into_iter()))
                 }
-                NodeKind::Sum { .. } => self.sort_sum(n, labels, index),
-                NodeKind::List { elems, .. } => self.sort_list(n, elems, labels, index),
+                NodeKind::Sum { .. } => { self.sort_sum(n, labels, index); emit.then(|| self.rows_at(n, index)) }
+                NodeKind::List { elems, .. } => {
+                    if matches!(self.ends(n), Ends::Affine(f) if f.a == 1 && f.b == 1) {
+                        // Row `r` is element `r`: the rows sort, and come out, as their elements.
+                        let rows = index.len();
+                        let sorted = self.sort_emit(elems, labels, index, emit);
+                        return sorted.map(|e| self.list(BoundsIn::Stride { k: 1, rows }, e));
+                    }
+                    self.sort_list(n, elems, labels, index);
+                    emit.then(|| self.rows_at(n, index))
+                }
                 NodeKind::Select { .. } => unreachable!("resolved above"),
             }
+        }
+
+        /// Rows `index` of node `n`, copied, as a new node.
+        fn rows_at(&mut self, n: usize, index: &[usize]) -> V {
+            let h = self.handle(n);
+            let out = self.gather_copy(&[&h], &vec![0; index.len()], index);
+            self.release(h);
+            out
+        }
+
+        /// A leaf over order words, at the storage of column `col`.
+        fn leaf_of_words(&mut self, col: usize, words: Vec<u64>) -> V {
+            let data = match self.col(col) {
+                ColRef::U8(_) => ColData::u8(words.into_iter().map(|w| w as u8).collect()),
+                ColRef::F64(_) => ColData::f64(words.into_iter().map(|w| f64::from_bits(if w >> 63 == 1 { w ^ SIGN } else { !w })).collect()),
+                ColRef::Affine(f) if f.b == 0 => return self.affine_leaf(Affine::constant(f.a, words.len())),
+                ColRef::I64(_) | ColRef::Affine(_) => ColData::i64(words.into_iter().map(|w| (w ^ SIGN) as i64).collect()),
+            };
+            self.leaf(data)
+        }
+
+        /// Product `n` again, nested as it is, over `fields` (its leaves and other non-products,
+        /// in the order [`Heap::fields`] lists them).
+        fn rebuild(&mut self, n: usize, fields: &mut impl Iterator<Item = V>) -> V {
+            let NodeKind::Prod { start, n: k } = self.hdrs[n].kind else { return fields.next().unwrap() };
+            if k == 0 { return self.unit(self.hdrs[n].rows); }
+            let kids: Vec<usize> = self.kids[start..start + k].to_vec();
+            let parts: Vec<V> = kids.into_iter().map(|kid| self.rebuild(kid, fields)).collect();
+            self.prod(parts)
         }
 
         /// The labels of `n`'s rows sorted as one run: each row's dense rank among them.
@@ -260,14 +314,15 @@ mod sort {
         }
 
         /// A leaf: by its order words, read at its storage (the storage matched once).
-        fn sort_leaf(&self, col: usize, labels: &mut [u64], index: &mut [usize]) {
+        /// With `out`, also each position's word after the sort.
+        fn sort_leaf(&self, col: usize, labels: &mut [u64], index: &mut [usize], out: Option<&mut Vec<u64>>) {
             match self.col(col) {
-                ColRef::I64(s) => by_words(labels, index, |_, r| s[r] as u64 ^ SIGN),
-                ColRef::U8(s) => by_words(labels, index, |_, r| s[r] as u64),
-                ColRef::F64(s) => by_words(labels, index, |_, r| key(s[r])),
+                ColRef::I64(s) => by_words(labels, index, |_, r| s[r] as u64 ^ SIGN, out),
+                ColRef::U8(s) => by_words(labels, index, |_, r| s[r] as u64, out),
+                ColRef::F64(s) => by_words(labels, index, |_, r| key(s[r]), out),
                 // A constant orders nothing; otherwise `a + b * r` orders as `r` does, or reversed.
-                ColRef::Affine(f) if f.b == 0 => {}
-                ColRef::Affine(f) => by_words(labels, index, |_, r| f.at(r) as u64 ^ SIGN),
+                ColRef::Affine(f) if f.b == 0 => { if let Some(out) = out { out.resize(index.len(), f.a as u64 ^ SIGN); } }
+                ColRef::Affine(f) => by_words(labels, index, |_, r| f.at(r) as u64 ^ SIGN, out),
             }
         }
 
@@ -283,20 +338,48 @@ mod sort {
 
         /// A product: its fields in turn, each under the runs the fields before it left. Leaf
         /// fields next to each other whose values span few enough bits sort as one packed word.
-        fn sort_prod(&mut self, kids: &[usize], labels: &mut [u64], index: &mut [usize]) {
+        ///
+        /// With `emit`, each field's rows in sorted order. A field's rows are final once it has
+        /// sorted, since later fields move positions only among rows equal on it; fields left
+        /// when nothing is tied are gathered by the final positions.
+        fn sort_prod(&mut self, kids: &[usize], labels: &mut [u64], index: &mut [usize], emit: bool) -> Vec<V> {
+            let mut out: Vec<V> = Vec::new();
             let mut i = 0;
             while i < kids.len() && tied(labels) {
                 match self.packed(&kids[i..], index) {
-                    Some((words, taken)) => { by_words(labels, index, |q, _| words[q]); i += taken; }
-                    None => { self.sort_node(kids[i], labels, index); i += 1; }
+                    Some((words, fields)) => {
+                        let mut sorted = emit.then(Vec::new);
+                        by_words(labels, index, |q, _| words[q], sorted.as_mut());
+                        if let Some(sorted) = sorted {
+                            // Each field's words back out of the packed words, most significant first.
+                            let mut shift = 64;
+                            for &(kid, lo, bits) in &fields {
+                                shift -= bits;
+                                let mask = if bits == 0 { 0 } else { u64::MAX >> (64 - bits) };
+                                let NodeKind::Leaf { col, .. } = self.hdrs[kid].kind else { unreachable!() };
+                                let field = if col == NONE { self.rows_at(kid, index) } else {
+                                    let w: Vec<u64> = sorted.iter().map(|&p| ((p >> shift) & mask) + lo).collect();
+                                    self.leaf_of_words(col, w)
+                                };
+                                out.push(field);
+                            }
+                        }
+                        i += fields.len();
+                    }
+                    None => {
+                        if let Some(v) = self.sort_emit(kids[i], labels, index, emit) { out.push(v); }
+                        i += 1;
+                    }
                 }
             }
+            if emit { for &kid in &kids[i..] { let v = self.rows_at(kid, index); out.push(v); } }
+            out
         }
 
         /// The leaf fields leading `kids` packed into one word per position, most significant
         /// first, each taking the bits of its range over the rows at hand, as many as fit: the
-        /// words and how many fields they hold. `None` unless that is at least two fields.
-        fn packed(&mut self, kids: &[usize], index: &[usize]) -> Option<(Vec<u64>, usize)> {
+        /// words, and each field's `(node, least word, bits)`. `None` unless that is two fields.
+        fn packed(&mut self, kids: &[usize], index: &[usize]) -> Option<(Vec<u64>, Vec<(usize, u64, u32)>)> {
             let mut fields: Vec<(Vec<u64>, u64, u32)> = Vec::new();
             let mut used = 0;
             for &kid in kids {
@@ -323,7 +406,8 @@ mod sort {
                 shift -= bits;
                 for (o, &w) in out.iter_mut().zip(words) { *o |= (w - lo) << shift; }
             }
-            Some((out, fields.len()))
+            let meta = kids.iter().zip(&fields).map(|(&kid, (_, lo, bits))| (kid, *lo, *bits)).collect();
+            Some((out, meta))
         }
 
         /// A sum: by tag, and then each lane at the positions that carry its tag and are still
@@ -331,7 +415,7 @@ mod sort {
         fn sort_sum(&mut self, n: usize, labels: &mut [u64], index: &mut [usize]) {
             let NodeKind::Sum { start, n: k, .. } = self.hdrs[n].kind else { unreachable!() };
             let (tags, offs) = self.tag_columns(n);
-            by_words(labels, index, |_, r| tags[r] as u64);
+            by_words(labels, index, |_, r| tags[r] as u64, None);
             // Every run now holds one tag.
             for lane in 0..k {
                 let qs: Vec<usize> = tied_positions(labels).filter(|&q| tags[index[q]] == lane).collect();
@@ -344,26 +428,22 @@ mod sort {
             }
         }
 
-        /// A list, lexicographically, a row that is a prefix of another first. Rows of one element
-        /// sort as their elements; rows of leaves compare as slices; other rows one element
-        /// position at a time.
+        /// A list, lexicographically, a row that is a prefix of another first (rows of one element
+        /// sort as their elements; see [`Heap::sort_emit`]). Rows of leaves compare as slices; other
+        /// rows one element position at a time.
         fn sort_list(&mut self, n: usize, elems: usize, labels: &mut [u64], index: &mut [usize]) {
-            if matches!(self.ends(n), Ends::Affine(f) if f.a == 1 && f.b == 1) {
-                // Row `r` is element `r`.
-                return self.sort_node(elems, labels, index);
-            }
             let ends = self.ends(n).to_vec();
             let span = |r: usize| (if r == 0 { 0 } else { ends[r - 1] }, ends[r]);
             self.flat_node(elems);
             match self.hdrs[elems].kind {
-                NodeKind::Leaf { col, .. } if col == NONE => by_words(labels, index, |_, r| { let (a, z) = span(r); (z - a) as u64 }),
+                NodeKind::Leaf { col, .. } if col == NONE => by_words(labels, index, |_, r| { let (a, z) = span(r); (z - a) as u64 }, None),
                 // Rows of leaves, a slice per row: one radix pass per digit of the rows still tied,
                 // a digit being seven bytes and a count for bytes, one element otherwise.
                 NodeKind::Leaf { col, .. } => match self.col(col) {
                     ColRef::U8(s) => {
                         let mut p = 0;
                         loop {
-                            by_words(labels, index, |_, r| { let (a, z) = span(r); window_key(&s[(a + p).min(z)..z]) });
+                            by_words(labels, index, |_, r| { let (a, z) = span(r); window_key(&s[(a + p).min(z)..z]) }, None);
                             p += WINDOW;
                             if !tied_positions(labels).any(|q| { let (a, z) = span(index[q]); z - a > p }) { break; }
                         }
@@ -377,7 +457,7 @@ mod sort {
                     let mut p = 0;
                     while tied(labels) {
                         // Rows that end here come first in their runs.
-                        by_words(labels, index, |_, r| { let (a, z) = span(r); (z - a > p) as u64 });
+                        by_words(labels, index, |_, r| { let (a, z) = span(r); (z - a > p) as u64 }, None);
                         let qs: Vec<usize> = tied_positions(labels).filter(|&q| { let (a, z) = span(index[q]); z - a > p }).collect();
                         if qs.is_empty() { break; }
                         let rows: Vec<usize> = qs.iter().map(|&q| span(index[q]).0 + p).collect();
@@ -430,8 +510,8 @@ mod sort {
     fn by_elements(labels: &mut [u64], index: &mut [usize], span: &impl Fn(usize) -> (usize, usize), word: impl Fn(usize) -> u64) {
         let mut p = 0;
         while tied_positions(labels).any(|q| { let (a, z) = span(index[q]); z - a > p }) {
-            by_words(labels, index, |_, r| { let (a, z) = span(r); (z - a > p) as u64 });
-            by_words(labels, index, |_, r| { let (a, z) = span(r); if z - a > p { word(a + p) } else { 0 } });
+            by_words(labels, index, |_, r| { let (a, z) = span(r); (z - a > p) as u64 }, None);
+            by_words(labels, index, |_, r| { let (a, z) = span(r); if z - a > p { word(a + p) } else { 0 } }, None);
             p += 1;
         }
     }
@@ -463,11 +543,15 @@ mod sort {
     }
 
     /// Sort each run by a word per position, `word(q, index[q])` read before anything moves, and
-    /// refine the labels where the words differ. Stable. A run already in order moves nothing; a
-    /// few rows sort by insertion, a few hundred by a comparison sort of pairs, more by a least
-    /// significant digit radix sort over the bytes that vary.
-    fn by_words(labels: &mut [u64], index: &mut [usize], word: impl Fn(usize, usize) -> u64) {
+    /// refine the labels where the words differ. Stable. A run already in order moves nothing; up
+    /// to a few hundred rows sort by the standard stable sort (measured faster than a hand-written
+    /// insertion sort for short runs), more by a least significant digit radix sort over the bytes
+    /// that vary.
+    ///
+    /// With `out`, also each position's word after the sort: the sorted column, as words.
+    fn by_words(labels: &mut [u64], index: &mut [usize], word: impl Fn(usize, usize) -> u64, mut out: Option<&mut Vec<u64>>) {
         let m = labels.len();
+        if let Some(out) = out.as_deref_mut() { out.clear(); out.resize(m, 0); }
         // `(word, row)` pairs: rows travel with their words, so nothing is read back through positions.
         let (mut pairs, mut scratch): (Vec<(u64, usize)>, Vec<(u64, usize)>) = (Vec::new(), Vec::new());
         // Runs in order, each labelled as it is left: `next` is the next new label.
@@ -477,6 +561,7 @@ mod sort {
             let mut hi = lo + 1;
             while hi < m && labels[hi] == old { hi += 1; }
             if hi - lo == 1 {
+                if let Some(out) = out.as_deref_mut() { out[lo] = word(lo, index[lo]); }
                 labels[lo] = next;
                 next += 1;
                 lo = hi;
@@ -485,14 +570,7 @@ mod sort {
             pairs.clear();
             pairs.extend((lo..hi).map(|q| (word(q, index[q]), index[q])));
             if !pairs.windows(2).all(|w| w[0].0 <= w[1].0) {
-                if pairs.len() <= 32 {
-                    for i in 1..pairs.len() {
-                        let x = pairs[i];
-                        let mut j = i;
-                        while j > 0 && x.0 < pairs[j - 1].0 { pairs[j] = pairs[j - 1]; j -= 1; }
-                        pairs[j] = x;
-                    }
-                } else if pairs.len() <= 256 {
+                if pairs.len() <= 256 {
                     pairs.sort_by_key(|p| p.0);
                 } else {
                     radix(&mut pairs, &mut scratch);
@@ -503,6 +581,7 @@ mod sort {
                 if k > 0 && pairs[k].0 != pairs[k - 1].0 { next += 1; }
                 labels[q] = next;
             }
+            if let Some(out) = out.as_deref_mut() { for (o, &(w, _)) in out[lo..hi].iter_mut().zip(&pairs) { *o = w; } }
             next += 1;
             lo = hi;
         }
