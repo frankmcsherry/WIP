@@ -103,10 +103,6 @@ impl<'a> Heap<'a> {
             return (elems, spans);
         }
         let e = self.elems_of(list);
-        let spans = match self.ends(list) {
-            Ends::Col(e) => { let mut a = 0; e.iter().map(|&z| { let s = (a, z as usize); a = z as usize; s }).collect() }
-            ends @ Ends::Affine(_) => (0..ends.rows()).map(|r| (ends.start(r), ends.end(r))).collect(),
-        };
-        (e, spans)
+        (e, self.spans(list))
     }
 }

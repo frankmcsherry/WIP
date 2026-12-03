@@ -565,6 +565,14 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Every row of list header `n`, as element ranges: the ends' storage matched once.
+    pub(crate) fn spans(&self, n: usize) -> Vec<(usize, usize)> {
+        match self.ends(n) {
+            Ends::Col(e) => { let mut a = 0; e.iter().map(|&z| { let s = (a, z as usize); a = z as usize; s }).collect() }
+            e @ Ends::Affine(_) => (0..e.rows()).map(|r| (e.start(r), e.end(r))).collect(),
+        }
+    }
+
     /// Rows `rows` of list header `n`, as element ranges: the ends' storage matched once.
     pub(crate) fn spans_of(&self, n: usize, rows: &[usize]) -> Vec<(usize, usize)> {
         match self.ends(n) {
