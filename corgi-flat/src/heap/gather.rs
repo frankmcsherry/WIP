@@ -403,32 +403,34 @@ impl<'a> Heap<'a> {
         if affine { None } else { self.common_kind(ids) }
     }
 
-    /// Integer leaves `ids` read at rows `offs` (row `i` from source `tags[i]`) as `i64`: each
-    /// source's picks demuxed and read with its storage matched once, an affine column as
-    /// `a + b * i`. A position past a source's rows is a miss, and reads as zero.
+    /// Integer leaves `ids` read at rows `offs` (row `i` from source `tags[i]`) as `i64`, each at
+    /// its own storage (an affine column as `a + b * i`). A position past a source's rows is a
+    /// miss, and reads as zero. One source is read with its storage matched once; several by a
+    /// match per row on the source's storage, which needs no pass to split the rows by source.
     fn ints_at(&self, ids: &[usize], tags: &[usize], offs: &[usize]) -> Vec<i64> {
-        let mut out = vec![0i64; tags.len()];
-        for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
-            let c = self.int_col(&V(ids[s]));
+        if let [s] = ids {
+            let c = self.int_col(&V(*s));
             let len = c.len();
-            with_ints!(c, |f| for i in picks { let o = offs[i]; if o < len { out[i] = f(o); } });
+            return with_ints!(c, |f| offs.iter().map(|&o| if o < len { f(o) } else { 0 }).collect());
         }
-        out
+        let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
+        tags.iter().zip(offs).map(|(&t, &o)| { let c = cols[t]; if o < c.len() { c.int(o) } else { 0 } }).collect()
     }
 
     /// Integer leaves `ids` read at spans `sa[i] .. sz[i]` of source `tags[i]`, appended in order
-    /// as `i64` (`rows` in all): each source's spans demuxed and read with its storage matched
-    /// once, an affine column as `a + b * i`.
+    /// as `i64` (`rows` in all), each span at its source's storage: a slice of `i64` copied as one,
+    /// bytes widened, an affine column as `a + b * i`.
     fn int_spans(&self, ids: &[usize], tags: &[usize], sa: &[usize], sz: &[usize], rows: usize) -> Vec<i64> {
-        // Where each span lands in the output.
-        let mut at = Vec::with_capacity(tags.len());
-        let mut acc = 0;
-        for i in 0..tags.len() { at.push(acc); acc += sz[i] - sa[i]; }
-        let mut out = vec![0i64; rows];
-        for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
-            with_ints!(self.int_col(&V(ids[s])), |f| for i in picks {
-                for (x, r) in out[at[i]..at[i] + sz[i] - sa[i]].iter_mut().zip(sa[i]..sz[i]) { *x = f(r); }
-            });
+        let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
+        let mut out = Vec::with_capacity(rows);
+        for i in 0..tags.len() {
+            let (a, z) = (sa[i], sz[i]);
+            match cols[tags[i]] {
+                ColRef::I64(s) => out.extend_from_slice(&s[a..z]),
+                ColRef::U8(s) => out.extend(s[a..z].iter().map(|&x| x as i64)),
+                ColRef::Affine(f) => out.extend((a..z).map(|r| f.at(r))),
+                ColRef::F64(_) => panic!("integers expected, found floats"),
+            }
         }
         out
     }
