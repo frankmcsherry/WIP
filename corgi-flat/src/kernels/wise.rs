@@ -289,30 +289,32 @@ impl<'a> Heap<'a> {
     /// Per-row blend: row `i` is `then[i]` where `mask[i]` is set, else `other[i]`. Leaves blend
     /// element by element; other shapes gather from the two sources by the mask.
     pub fn select(&mut self, mask: V, then: V, other: V) -> V {
-        let m = self.mask(&mask);
-        self.release(mask);
         if matches!(self.hdrs[then.id()].kind, NodeKind::Leaf { .. }) {
-            let out = if self.is_float(&then) {
-                let (t, o) = (self.floats(&then), self.floats(&other));
-                ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| if b { x } else { y }).collect())
-            } else {
-                // A constant on either side is read as itself, not filled first.
-                match (self.const_int(&then), self.const_int(&other)) {
-                    (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| if b { x } else { y }).collect()),
-                    (Some(x), None) => ColData::i64(m.iter().zip(self.ints(&other).iter()).map(|(&b, &y)| if b { x } else { y }).collect()),
-                    (None, Some(y)) => ColData::i64(m.iter().zip(self.ints(&then).iter()).map(|(&b, &x)| if b { x } else { y }).collect()),
-                    (None, None) => {
-                        let (t, o) = (self.ints(&then), self.ints(&other));
-                        ColData::i64(m.iter().zip(t.iter()).zip(o.iter()).map(|((&b, &x), &y)| if b { x } else { y }).collect())
+            let out = {
+                let m = self.mask(&mask);
+                if self.is_float(&then) {
+                    let (t, o) = (self.floats(&then), self.floats(&other));
+                    ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| if b != 0 { x } else { y }).collect())
+                } else {
+                    // A constant on either side is read as itself, not filled first; a column at its
+                    // own storage.
+                    match (self.const_int(&then), self.const_int(&other)) {
+                        (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| if b != 0 { x } else { y }).collect()),
+                        (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| ColData::i64(m.iter().zip(ys).map(|(&b, &y)| if b != 0 { x } else { i64::from(y) }).collect())),
+                        (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| ColData::i64(m.iter().zip(xs).map(|(&b, &x)| if b != 0 { i64::from(x) } else { y }).collect())),
+                        (None, None) => with_int_slice!(self.int_col(&then), |xs| with_int_slice!(self.int_col(&other), |ys|
+                            ColData::i64(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { i64::from(x) } else { i64::from(y) }).collect()))),
                     }
                 }
             };
+            self.release(mask);
             self.release(then);
             self.release(other);
             return self.leaf(out);
         }
-        let tags: Vec<usize> = m.iter().map(|&b| if b { 0 } else { 1 }).collect();
-        let rows: Vec<usize> = (0..m.len()).collect();
+        let tags: Vec<usize> = self.mask(&mask).iter().map(|&b| if b != 0 { 0 } else { 1 }).collect();
+        self.release(mask);
+        let rows: Vec<usize> = (0..tags.len()).collect();
         let out = self.gather_copy(&[&then, &other], &tags, &rows);
         self.release(then);
         self.release(other);

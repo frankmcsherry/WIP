@@ -241,19 +241,21 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// A mask leaf's elements as booleans (nonzero is set), read at their own storage.
-    pub fn mask(&self, v: &V) -> Vec<bool> {
+    /// A mask leaf's elements as bytes, nonzero set: borrowed when held as bytes, as masks are.
+    pub fn mask(&self, v: &V) -> Cow<'_, [u8]> {
         match self.hdrs[v.id()].kind {
-            NodeKind::Leaf { col, .. } if col == NONE => Vec::new(),
+            NodeKind::Leaf { col, .. } if col == NONE => Cow::Borrowed(&[]),
             NodeKind::Leaf { col, .. } => match self.col(col) {
-                ColRef::U8(s) => s.iter().map(|&x| x != 0).collect(),
-                ColRef::I64(s) => s.iter().map(|&x| x != 0).collect(),
-                ColRef::Affine(f) => (0..f.len).map(|i| f.at(i) != 0).collect(),
+                // Masks are bytes (comparisons make them so): read in place.
+                ColRef::U8(s) => Cow::Borrowed(s),
+                ColRef::I64(s) => Cow::Owned(s.iter().map(|&x| (x != 0) as u8).collect()),
+                ColRef::Affine(f) => Cow::Owned((0..f.len).map(|i| (f.at(i) != 0) as u8).collect()),
                 ColRef::F64(_) => panic!("a mask of floats"),
             },
             k => panic!("a mask expected, found {k:?}"),
         }
     }
+
 
     pub fn is_float(&self, v: &V) -> bool {
         matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::F64, .. })

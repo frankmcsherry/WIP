@@ -38,19 +38,22 @@ impl<'a> Heap<'a> {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
-        let m = self.mask(&mask);
+        let (keep, out) = {
+            let m = self.mask(&mask);
+            // Branch-free compress: every position is written, and the count advances only when
+            // its mask is set, so a random mask costs no mispredictions.
+            let mut keep = vec![0usize; m.len()];
+            let mut n = 0;
+            for (i, &b) in m.iter().enumerate() { keep[n] = i; n += (b != 0) as usize; }
+            keep.truncate(n);
+            // Each row's end in `keep`: the running count of set bits at the row's end.
+            let ends = self.ends(x.0);
+            let mut out = Vec::with_capacity(ends.rows());
+            let (mut a, mut c) = (0, 0);
+            for z in ends.iter() { c += m[a..z].iter().filter(|&&b| b != 0).count(); out.push(c); a = z; }
+            (keep, out)
+        };
         self.release(mask);
-        // Branch-free compress: every position is written, and the count advances only when
-        // its mask is set, so a random mask costs no mispredictions.
-        let mut keep = vec![0usize; m.len()];
-        let mut n = 0;
-        for (i, &b) in m.iter().enumerate() { keep[n] = i; n += b as usize; }
-        keep.truncate(n);
-        // Each row's end in `keep`: the running count of set bits at the row's end.
-        let ends = self.ends(x.0);
-        let mut out = Vec::with_capacity(ends.rows());
-        let (mut a, mut c) = (0, 0);
-        for z in ends.iter() { c += m[a..z].iter().filter(|&&b| b).count(); out.push(c); a = z; }
         let g = self.gather(&[&vals], &vec![0; keep.len()], &keep);
         self.release(vals);
         self.release(x);

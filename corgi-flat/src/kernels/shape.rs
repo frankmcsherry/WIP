@@ -161,18 +161,21 @@ impl<'a> Heap<'a> {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
-        let m = self.mask(&mask);
+        let (inner, outer) = {
+            let m = self.mask(&mask);
+            let ends = self.ends(x.0);
+            let (mut inner, mut outer) = (Vec::new(), Vec::with_capacity(ends.rows()));
+            let mut a = 0;
+            for z in ends.iter() {
+                #[allow(clippy::needless_range_loop)]
+                for i in a..z { if i > a && m[i] != 0 { inner.push(i); } }
+                if z > a { inner.push(z); }
+                outer.push(inner.len());
+                a = z;
+            }
+            (inner, outer)
+        };
         self.release(mask);
-        let ends = self.ends(x.0);
-        let (mut inner, mut outer) = (Vec::new(), Vec::with_capacity(ends.rows()));
-        let mut a = 0;
-        for z in ends.iter() {
-            #[allow(clippy::needless_range_loop)]
-            for i in a..z { if i > a && m[i] { inner.push(i); } }
-            if z > a { inner.push(z); }
-            outer.push(inner.len());
-            a = z;
-        }
         self.release(x);
         let inner = self.list_with(inner, vals);
         self.list_with(outer, inner)
