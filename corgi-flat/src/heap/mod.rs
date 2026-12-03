@@ -453,7 +453,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A new handle to node `n`: one increment.
-    pub(crate) fn handle(&mut self, n: usize) -> V { self.hdrs[n].refs += 1; V(n) }
+    pub fn handle(&mut self, n: usize) -> V { self.hdrs[n].refs += 1; V(n) }
 
     /// Give up a handle. Headers whose count reaches zero release their children and columns.
     pub fn release(&mut self, v: V) { self.release_node(v.0) }

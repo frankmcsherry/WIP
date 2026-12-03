@@ -83,14 +83,16 @@ fn main() {
     }
 
     // Find (flat only; ns per needle): needles in one row against the sorted rows, half of them
-    // rows of the haystack and half fresh, at a tenth and at the full size of the haystack.
-    for (name, k) in [("find, n/10 needles", n / 10), ("find, n needles", n)] {
+    // rows of the haystack and half fresh, from one needle to as many as the haystack has rows.
+    for (name, k) in [("find, 1 needle", 1), ("find, 16 needles", 16), ("find, 256 needles", 256), ("find, 4096 needles", 4096), ("find, n/10 needles", n / 10), ("find, n needles", n)] {
         let fresh = rows(&mut r, k, 5000);
         let picks: Vec<usize> = (0..k).map(|_| r.next() as usize % n).collect();
         let f = best(|| {
             let mut h = Heap::new();
             let (x, y) = (to_flat(&mut h, &v), to_flat(&mut h, &fresh));
             let nd = h.gather(&[&x, &y], &(0..k).map(|i| i % 2).collect::<Vec<_>>(), &(0..k).map(|i| if i % 2 == 0 { picks[i] } else { i }).collect::<Vec<_>>());
+            // A second handle on the haystack, so that its release is not in the timing.
+            let _keep = h.handle(x.id());
             let (nl, hl) = (h.list_with(vec![k], nd), h.list_with(vec![n], x));
             let p = h.prod([nl, hl]);
             let t = Instant::now();
