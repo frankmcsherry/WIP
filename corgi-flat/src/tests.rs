@@ -966,3 +966,233 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     let out = h.select(mask, a, b);
     assert_eq!(&*h.ints(&out), &[3, 2]);
 }
+
+/// Review of survey/find (uncommitted): targeted cases and a random test over routes with misses.
+mod review_survey {
+    use crate::col::{Affine, ColData, Kind};
+    use crate::heap::{BoundsIn, Heap, TagsIn, V};
+    use crate::kernels::order::Run;
+
+    fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
+
+    /// A sum of one constant tag (1) read through a route with a miss: the miss is lane 0 at its
+    /// default, below every row of lane 1.
+    #[test]
+    fn const_tag_sum_through_a_miss() {
+        let mut h = Heap::new();
+        let (l0, l1) = (ints(&mut h, &[]), ints(&mut h, &[0]));
+        let y = h.sum(TagsIn::Const { tag: 1, rows: 1 }, [l0, l1]);
+        assert_eq!(h.const_tag(y.id()), Some(1));
+        // x = [miss, y[0]], sorted: (0, 0) < (1, 0).
+        let x = h.gather(&[&y], &[0, 0], &[usize::MAX, 0]);
+        assert!(h.peek(&x).is_some());
+        let s = h.signs(x.id(), x.id(), &[0], &[1]);
+        assert_eq!(s, vec![-1], "signs: the miss is below");
+        assert_eq!(h.survey(&x, &y), vec![Run::A(0, 1), Run::Both(1, 2, 0, 1)]);
+    }
+
+    /// A route over a product of no rows (its leaf has no column): every row a miss, which reads
+    /// as zero, against a row holding 3.
+    #[test]
+    fn no_column_leaf_through_a_miss() {
+        let mut h = Heap::new();
+        let e = h.empty_leaf(Kind::I64);
+        let u = h.unit(0);
+        let base = h.prod([e, u]);
+        let x = h.gather(&[&base], &[0], &[0]);
+        let (three, u1) = (ints(&mut h, &[3]), h.unit(1));
+        let y = h.prod([three, u1]);
+        assert_eq!(h.signs(x.id(), y.id(), &[0], &[0]), vec![-1], "signs: zero below three");
+        assert_eq!(h.survey(&x, &y), vec![Run::A(0, 1), Run::B(0, 1)]);
+    }
+
+    /// The same through a sum whose lane 0 holds no rows (a no-column leaf, as gather makes it):
+    /// a miss is lane 0 at zero, below lane 0 at 5.
+    #[test]
+    fn empty_lane_zero_through_a_miss() {
+        let mut h = Heap::new();
+        let (l0, l1) = (h.empty_leaf(Kind::I64), ints(&mut h, &[9]));
+        let base = h.sum(TagsIn::Column { tags: vec![1], offs: vec![0] }, [l0, l1]);
+        let x = h.gather(&[&base], &[0], &[usize::MAX]);
+        let (m0, m1) = (ints(&mut h, &[5]), ints(&mut h, &[]));
+        let y = h.sum(TagsIn::Column { tags: vec![0], offs: vec![0] }, [m0, m1]);
+        assert_eq!(h.signs(x.id(), y.id(), &[0], &[0]), vec![-1], "signs: zero below five");
+        assert_eq!(h.survey(&x, &y), vec![Run::A(0, 1), Run::B(0, 1)]);
+    }
+
+    /// A route stored with a position past its base's rows (`route_to` does not normalise them
+    /// to -1, as gather does), over a product of an affine leaf: the row should read as zero.
+    #[test]
+    fn route_to_past_the_end_over_affine() {
+        let mut h = Heap::new();
+        let a = h.affine_leaf(Affine::iota(3));
+        let u = h.unit(3);
+        let base = h.prod([a, u]);
+        let pos = ints(&mut h, &[7]);
+        let x = h.route_to(&base, &pos);
+        let (z, u1) = (ints(&mut h, &[0]), h.unit(1));
+        let y = h.prod([z, u1]);
+        assert_eq!(h.survey(&x, &y), vec![Run::Both(0, 1, 0, 1)]);
+    }
+
+    // ---- random: routes with misses, constant tags, strides, affine and no-column leaves ----
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
+        fn below(&mut self, k: u64) -> u64 { self.next() % k }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Sh { Int, Byte, Float, Affine, Prod(Vec<Sh>), Sum(Vec<Sh>), List(Box<Sh>) }
+
+    fn shape(r: &mut Rng, depth: u32) -> Sh {
+        let leaf = |r: &mut Rng| match r.below(4) { 0 => Sh::Int, 1 => Sh::Byte, 2 => Sh::Float, _ => Sh::Affine };
+        if depth == 0 { return leaf(r); }
+        match r.below(6) {
+            0 | 1 => leaf(r),
+            2 => Sh::Prod((0..r.below(4)).map(|_| shape(r, depth - 1)).collect()),
+            3 => Sh::Sum((0..2 + r.below(2)).map(|_| shape(r, depth - 1)).collect()),
+            _ => Sh::List(Box::new(shape(r, depth - 1))),
+        }
+    }
+
+    fn value(h: &mut Heap, r: &mut Rng, sh: &Sh, n: usize) -> V {
+        match sh {
+            Sh::Int | Sh::Byte | Sh::Float | Sh::Affine if n == 0 && std::env::var("REVIEW_NONONE").is_err() && r.below(2) == 0 => {
+                let k = match sh { Sh::Byte => Kind::U8, Sh::Float => Kind::F64, _ => Kind::I64 };
+                h.empty_leaf(k)
+            }
+            Sh::Int => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
+            Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
+            Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.5, 0.0, 1.5, f64::INFINITY][r.below(4) as usize]).collect())),
+            Sh::Affine => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }),
+            Sh::Prod(fs) if fs.is_empty() => h.unit(n),
+            Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
+            Sh::Sum(ls) => {
+                if std::env::var("REVIEW_NOCONST").is_err() && r.below(3) == 0 {
+                    // One constant tag.
+                    let t = r.below(ls.len() as u64) as usize;
+                    let lanes: Vec<V> = ls.iter().enumerate().map(|(l, s)| value(h, r, s, if l == t { n } else { 0 })).collect();
+                    return h.sum(TagsIn::Const { tag: t, rows: n }, lanes);
+                }
+                let tags: Vec<u8> = (0..n).map(|_| r.below(ls.len() as u64) as u8).collect();
+                let mut count = vec![0i64; ls.len()];
+                let offs: Vec<i64> = tags.iter().map(|&t| { count[t as usize] += 1; count[t as usize] - 1 }).collect();
+                let lanes: Vec<V> = ls.iter().zip(&count).map(|(l, &c)| value(h, r, l, c as usize)).collect();
+                h.sum(TagsIn::Column { tags, offs }, lanes)
+            }
+            Sh::List(e) => {
+                match r.below(4) {
+                    0 => { let k = r.below(3) as usize; let el = value(h, r, e, k * n); h.list(BoundsIn::Stride { k, rows: n }, el) }
+                    _ => {
+                        let mut ends = Vec::with_capacity(n);
+                        let mut total = 0;
+                        for _ in 0..n { total += r.below(4) as usize; ends.push(total); }
+                        let elems = value(h, r, e, total);
+                        h.list_with(ends, elems)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sorted rows of `v` at `picks` (some misses): a route over `v` in sorted order, and a copy
+    /// of the same rows.
+    fn sorted_route(h: &mut Heap, v: &V, picks: &[usize]) -> (V, V) {
+        let k = picks.len();
+        let copy = h.gather_copy(&[v], &vec![0; k], picks);
+        let (perm, _) = h.sort_rows(&copy, crate::heap::Ends::Col(&[k as i64]));
+        let q: Vec<usize> = perm.iter().map(|&i| picks[i]).collect();
+        let route = h.gather(&[v], &vec![0; k], &q);
+        let sorted_copy = h.gather_copy(&[v], &vec![0; k], &q);
+        (route, sorted_copy)
+    }
+
+    fn picks(r: &mut Rng, k: usize, n: usize) -> Vec<usize> {
+        (0..k).map(|_| match r.below(5) { 0 => usize::MAX, _ => r.below(n.max(1) as u64) as usize }).collect()
+    }
+
+    fn expect_runs(h: &Heap, a: &V, n: usize, b: &V, m: usize) -> Vec<Run> {
+        let cmp = |p: &V, i: usize, q: &V, j: usize| h.signs(p.id(), q.id(), &[i], &[j])[0];
+        let (mut i, mut j, mut out) = (0, 0, Vec::new());
+        while i < n || j < m {
+            if j == m { out.push(Run::A(i, n)); break; }
+            if i == n { out.push(Run::B(j, m)); break; }
+            let s = cmp(a, i, b, j);
+            let (si, sj) = (i, j);
+            if s < 0 { while i < n && cmp(a, i, b, j) < 0 { i += 1; } out.push(Run::A(si, i)); }
+            else if s > 0 { while j < m && cmp(a, i, b, j) > 0 { j += 1; } out.push(Run::B(sj, j)); }
+            else {
+                while i < n && cmp(a, i, a, si) == 0 { i += 1; }
+                while j < m && cmp(b, j, a, si) == 0 { j += 1; }
+                out.push(Run::Both(si, i, sj, j));
+            }
+        }
+        out
+    }
+
+    /// Survey of routes with misses against copies of the same rows, and both against a merge by
+    /// `signs` on the copies.
+    #[test]
+    fn survey_through_routes_with_misses() {
+        let mut r = Rng(0x0dd_b1a5_e5_7a11);
+        let mut fails = Vec::new();
+        let cases: usize = std::env::var("REVIEW_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(3000);
+        let depth: u32 = std::env::var("REVIEW_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+        for case in 0..cases {
+            let sh = shape(&mut r, depth);
+            let (n, ka, kb) = (r.below(12) as usize, 1 + r.below(20) as usize, 1 + r.below(20) as usize);
+            let mut h = Heap::new();
+            let v = value(&mut h, &mut r, &sh, n);
+            if matches!(h.header(&v).kind, crate::heap::NodeKind::Leaf { .. }) { continue; }
+            let (pa, pb) = (picks(&mut r, ka, n), picks(&mut r, kb, n));
+            let (ra, ca) = sorted_route(&mut h, &v, &pa);
+            let (rb, cb) = sorted_route(&mut h, &v, &pb);
+            let expect = expect_runs(&h, &ca, ka, &cb, kb);
+            let copies = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&ca, &cb)));
+            let routes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&ra, &rb)));
+            let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&ra, &cb)));
+            let ok = |x: &std::thread::Result<Vec<Run>>| matches!(x, Ok(v) if *v == expect);
+            if !(ok(&copies) && ok(&routes) && ok(&mixed)) {
+                fails.push(format!("case {case} {sh:?} n={n}: copies ok {} routes ok {} mixed ok {}", ok(&copies), ok(&routes), ok(&mixed)));
+            }
+        }
+        assert!(fails.is_empty(), "{} failures, first: {:#?}", fails.len(), &fails[..fails.len().min(8)]);
+    }
+
+    /// Find with a haystack that is a route with misses, against `signs` on copies.
+    #[test]
+    fn find_through_routed_haystack_with_misses() {
+        let mut r = Rng(0xfeed_f00d_1234_5679);
+        let mut fails = Vec::new();
+        let cases: usize = std::env::var("REVIEW_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(2000);
+        let depth: u32 = std::env::var("REVIEW_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+        for case in 0..cases {
+            let sh = shape(&mut r, depth);
+            let (n, kh, kn) = (r.below(12) as usize, 1 + r.below(20) as usize, 1 + r.below(8) as usize);
+            let mut h = Heap::new();
+            let v = value(&mut h, &mut r, &sh, n);
+            if matches!(h.header(&v).kind, crate::heap::NodeKind::Leaf { .. }) { continue; }
+            let ph = picks(&mut r, kh, n);
+            let (hay, hay_copy) = sorted_route(&mut h, &v, &ph);
+            let pn = picks(&mut r, kn, n);
+            let needles = h.gather_copy(&[&v], &vec![0; kn], &pn);
+            let expect: Vec<(i64, i64)> = (0..kn).map(|i| {
+                let s = h.signs(needles.id(), hay_copy.id(), &vec![i; kh], &(0..kh).collect::<Vec<_>>());
+                (s.iter().filter(|&&x| x > 0).count() as i64, s.iter().filter(|&&x| x >= 0).count() as i64)
+            }).collect();
+            let (nl, hl) = (h.list_with(vec![kn], needles), h.list_with(vec![kh], hay));
+            let x = h.prod([nl, hl]);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let out = h.find(x);
+                let crate::inspect::Plain::List(_, pair) = h.plain(&out) else { panic!() };
+                let crate::inspect::Plain::Tuple(fields) = *pair else { panic!() };
+                let (crate::inspect::Plain::Ints(lo), crate::inspect::Plain::Ints(hi)) = (&fields[0], &fields[1]) else { panic!() };
+                lo.iter().copied().zip(hi.iter().copied()).collect::<Vec<(i64, i64)>>()
+            }));
+            if !matches!(&got, Ok(g) if *g == expect) { fails.push(format!("case {case} {sh:?}: {:?} vs {expect:?}", got.as_ref().ok())); }
+        }
+        assert!(fails.is_empty(), "{} failures, first: {:#?}", fails.len(), &fails[..fails.len().min(8)]);
+    }
+}

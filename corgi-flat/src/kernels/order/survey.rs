@@ -16,7 +16,7 @@
 //! (DESIGN.md, the locality rule).
 
 use super::Run;
-use crate::col::ColRef;
+use crate::col::{ColRef, Kind};
 use crate::heap::path::Path;
 use crate::heap::{Ends, Heap, NodeKind, MISS, NONE};
 use std::cmp::Ordering;
@@ -136,8 +136,19 @@ impl<'a> Heap<'a> {
         if open.is_empty() { return; }
         let ((x, pa), (y, pb)) = (self.through(x, pa), self.through(y, pb));
         match (self.hdrs[x].kind, self.hdrs[y].kind) {
-            (NodeKind::Leaf { col: a, .. }, NodeKind::Leaf { col: b, .. }) => {
-                if a == NONE || b == NONE { return; }
+            (NodeKind::Leaf { col: a, kind: ka }, NodeKind::Leaf { col: b, kind: kb }) => {
+                // A leaf with no column holds no rows: every row read there is a miss, the
+                // default. Two such sides decide nothing; one is a constant against the other.
+                if a == NONE && b == NONE { return; }
+                let zero = |k: Kind| if k == Kind::F64 { crate::col::key(0.0) } else { 1 << 63 };
+                if a == NONE || b == NONE {
+                    let (za, zb) = (zero(ka), zero(kb));
+                    return if a == NONE {
+                        with_words!(self.col(b), |wb| merge(|_| za, |j| { let r = pb.at(j); if r == MISS { zb } else { wb(r) } }, open, t))
+                    } else {
+                        with_words!(self.col(a), |wa| merge(|j| { let r = pa.at(j); if r == MISS { za } else { wa(r) } }, |_| zb, open, t))
+                    };
+                }
                 let (ca, cb) = (self.col(a), self.col(b));
                 if pa.is_top() && pb.is_top() {
                     with_words!(ca, |wa| with_words!(cb, |wb| merge(wa, wb, open, t)))
@@ -163,11 +174,13 @@ impl<'a> Heap<'a> {
             }
             (NodeKind::Sum { n: k, .. }, NodeKind::Sum { .. }) => {
                 // One tag throughout, the same on both sides, at offsets equal to the rows: row `r`
-                // is row `r` of that lane.
+                // is row `r` of that lane. A miss reads as lane 0, so this holds for tag 0, or
+                // where no route can miss (at the top).
                 if let (Some(s), Some(u)) = (self.const_tag(x), self.const_tag(y)) {
-                    if s == u {
-                        let (lx, ly) = (self.lane_through(x, s, &pa).0, self.lane_through(y, s, &pb).0);
-                        return self.survey_level(lx, ly, &pa, &pb, open, t);
+                    if s == u && (s == 0 || (pa.is_top() && pb.is_top())) {
+                        let NodeKind::Sum { start: sa, .. } = self.hdrs[x].kind else { unreachable!() };
+                        let NodeKind::Sum { start: sb, .. } = self.hdrs[y].kind else { unreachable!() };
+                        return self.survey_level(self.kids[sa + s], self.kids[sb + s], &pa, &pb, open, t);
                     }
                 }
                 // The tag first, then each lane over the classes of its tag, through the offsets.

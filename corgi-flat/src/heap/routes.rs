@@ -60,6 +60,17 @@ impl<'a> Heap<'a> {
 
     /// Rows `positions` (an integer leaf, a miss -1) of `base`: a route, or for a leaf a copy.
     pub fn route_to(&mut self, base: &V, positions: &V) -> V {
+        // A position past the base's rows is a miss, stored as -1, as gather stores it: reads
+        // through the route then need not know the base's rows.
+        let rows = self.hdrs[base.0].rows;
+        let past = with_ints!(self.positions(positions.0), |q| (0..self.hdrs[positions.0].rows).any(|i| q(i) >= rows as i64));
+        if past {
+            let at: Vec<i64> = self.positions_of(positions.0).into_iter().map(|p| if p < rows { p as i64 } else { -1 }).collect();
+            let fixed = V(self.push_leaf_i64(at));
+            let out = self.route_to(base, &fixed);
+            self.release(fixed);
+            return out;
+        }
         if !self.routes {
             let offs = self.positions_of(positions.0);
             return self.gather_copy(&[base], &vec![0; offs.len()], &offs);
