@@ -67,8 +67,14 @@ impl<'a> Heap<'a> {
         let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("append of a non-product") };
         let lists: Vec<usize> = self.kids[start..start + n].to_vec();
         let elems: Vec<usize> = lists.iter().map(|&l| self.elems_of(l)).collect();
-        let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
         let rows = self.hdrs[x.0].rows;
+        // Leaves at one storage: each row's parts copied straight into the output, as slices.
+        if let Some((data, out)) = self.append_leaves(&lists, &elems, rows) {
+            let g = self.leaf(data);
+            self.release(x);
+            return self.list_with(out, g);
+        }
+        let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
         let spans = rows * n;
         let (mut tags, mut sa, mut sz, mut out) = (Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(rows));
         let mut acc = 0;
@@ -85,6 +91,38 @@ impl<'a> Heap<'a> {
         let g = self.gather_spans(&elems, &tags, &sa, &sz);
         self.release(x);
         self.list_with(out, V(g))
+    }
+
+    /// [`Heap::append`] when every part's elements are a leaf at one storage (i64, u8 or f64):
+    /// the elements and the row ends, each row's parts copied in turn as slices.
+    fn append_leaves(&mut self, lists: &[usize], elems: &[usize], rows: usize) -> Option<(ColData, Vec<usize>)> {
+        fn go<T: Copy>(parts: &[(&[T], Ends)], rows: usize) -> (Vec<T>, Vec<usize>) {
+            let (mut out, mut ends) = (Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum()), Vec::with_capacity(rows));
+            // Parts of one width per row (an enlisted column has width 1): no ends read per row.
+            let widths: Option<Vec<usize>> = parts.iter().map(|(_, e)| match e { Ends::Affine(f) if f.a == f.b => Some(f.a as usize), _ => None }).collect();
+            if let Some(w) = widths {
+                for r in 0..rows {
+                    for ((v, _), &k) in parts.iter().zip(&w) {
+                        if k == 1 { out.push(v[r]) } else { out.extend_from_slice(&v[r * k..(r + 1) * k]) }
+                    }
+                    ends.push(out.len());
+                }
+                return (out, ends);
+            }
+            for r in 0..rows {
+                for (v, e) in parts { out.extend_from_slice(&v[e.start(r)..e.end(r)]); }
+                ends.push(out.len());
+            }
+            (out, ends)
+        }
+        for &e in elems { if !matches!(self.hdrs[e].kind, NodeKind::Leaf { col, .. } if col != crate::heap::NONE) { return None; } }
+        let cols: Vec<ColRef> = elems.iter().map(|&e| { let NodeKind::Leaf { col, .. } = self.hdrs[e].kind else { unreachable!() }; self.col(col) }).collect();
+        let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
+        macro_rules! all { ($V:ident) => { cols.iter().map(|c| if let ColRef::$V(s) = c { Some(*s) } else { None }).collect::<Option<Vec<_>>>() } }
+        if let Some(v) = all!(I64) { let (o, e) = go(&v.into_iter().zip(ends).collect::<Vec<_>>(), rows); return Some((ColData::i64(o), e)); }
+        if let Some(v) = all!(U8) { let (o, e) = go(&v.into_iter().zip(ends).collect::<Vec<_>>(), rows); return Some((ColData::u8(o), e)); }
+        if let Some(v) = all!(F64) { let (o, e) = go(&v.into_iter().zip(ends).collect::<Vec<_>>(), rows); return Some((ColData::f64(o), e)); }
+        None
     }
 
     /// `(X, List<Y>)` → `List<(X, Y)>`: each element paired with its row's `X`, which is routed
