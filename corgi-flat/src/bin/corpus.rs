@@ -65,7 +65,7 @@ mod common {
         }
     }
 
-    pub fn run_case<R>(cfg: &Cfg, name: &str, _what: &str, src: &str, input: Value, expected: Value, _rust: impl FnMut() -> R) {
+    pub fn run_case<R>(cfg: &Cfg, name: &str, _what: &str, src: &str, input: Value, expected: Value, mut rust: impl FnMut() -> R) {
         if !cfg.names.is_empty() && !cfg.names.iter().any(|n| name.contains(n.as_str())) { return; }
         let rows = input.len();
         let g = corgi::optimize(&corgi::parse_ml(src).unwrap_or_else(|e| panic!("{name}: {e}")));
@@ -95,8 +95,11 @@ mod common {
             || { let mut h = Heap::new(); let v = to_flat(&mut h, &input); (h, v) },
             |(mut h, v)| { let out = ev.run(&mut h, &prog, v); h.flat(&out); std::hint::black_box(&h); },
         );
+        // The case's own Rust version, on the same data as plain Rust values (prepared untimed).
+        let tr = best(|| (), |_| { std::hint::black_box(rust()); });
         let per = |t: f64| t * 1e9 / rows as f64;
-        println!("| {name} | ok | {:.1} | {:.1} | {:.2} |", per(tc), per(tf), tf / tc);
+        let over = |t: f64| if t / tr > 2.0 { " **" } else { "" };
+        println!("| {name} | ok | {:.1} | {:.1} | {:.1} | {:.2} | {:.2}{} | {:.2}{} |", per(tr), per(tc), per(tf), tf / tc, tc / tr, over(tc), tf / tr, over(tf));
     }
 }
 
@@ -153,8 +156,8 @@ fn main() {
     let cfg = Cfg { rows: arg("--rows").unwrap_or(1 << 16), check, explain: false, profile, optimize: true, scale: 1, names };
     if std::env::var("CONFORM_DEBUG").is_err() { std::panic::set_hook(Box::new(|_| {})); }
     if args.iter().any(|a| a == "--programs") { return programs(); }
-    println!("| program | result | corgi ns/row | flat ns/row | flat / corgi |");
-    println!("|---|---|---:|---:|---:|");
+    println!("| program | result | rust ns/row | corgi ns/row | flat ns/row | flat / corgi | corgi / rust | flat / rust |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|");
     for run in FAMILIES { run(&cfg); }
 }
 
