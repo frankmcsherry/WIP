@@ -60,12 +60,10 @@ impl<'a> Heap<'a> {
                         if offs.iter().all(|&o| o < len) { return self.affine_leaf(Affine::constant(k, rows)).0; }
                     }
                 }
-                for &s in ids { self.densify(s); }
-                // Integers stored at different widths are read, and written, as `i64`.
-                let Some(kind) = self.common_kind(ids) else {
-                    let srcs: Vec<_> = ids.iter().map(|&s| self.ints(&V(s))).collect();
-                    let out: Vec<i64> = tags.iter().zip(offs).map(|(&t, &o)| srcs[t].get(o).copied().unwrap_or_default()).collect();
-                    drop(srcs);
+                // Integers stored at different widths, or affine, are read at their own storage
+                // and written as `i64`.
+                let Some(kind) = self.slice_kind(ids) else {
+                    let out = self.ints_at(ids, tags, offs);
                     let col = self.push_col(Slot::Local(ColData::i64(out)));
                     return self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 });
                 };
@@ -215,12 +213,8 @@ impl<'a> Heap<'a> {
                 if let [src] = ids {
                     if let Some(k) = self.const_int(&V(*src)) { return self.affine_leaf(Affine::constant(k, rows)).0; }
                 }
-                for &s in ids { self.densify(s); }
-                let Some(kind) = self.common_kind(ids) else {
-                    let srcs: Vec<_> = ids.iter().map(|&s| self.ints(&V(s))).collect();
-                    let mut out: Vec<i64> = Vec::with_capacity(rows);
-                    copy_spans(&mut out, &srcs, tags, sa, sz);
-                    drop(srcs);
+                let Some(kind) = self.slice_kind(ids) else {
+                    let out = self.int_spans(ids, tags, sa, sz, rows);
                     let col = self.push_col(Slot::Local(ColData::i64(out)));
                     return self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 });
                 };
@@ -400,6 +394,43 @@ impl<'a> Heap<'a> {
         if kinds.all(|k| k == first) { return Some(first); }
         assert!(ids.iter().filter_map(|&s| kind_of(s)).all(|k| k != Kind::F64), "gather: floats and integers in one column");
         None
+    }
+
+    /// The storage that leaves `ids` share as slices, as [`Heap::common_kind`]; `None` also when a
+    /// leaf is affine, which has no slice to read.
+    fn slice_kind(&self, ids: &[usize]) -> Option<Kind> {
+        let affine = ids.iter().any(|&s| matches!(self.hdrs[s].kind, NodeKind::Leaf { col, .. } if col != NONE && self.col(col).affine().is_some()));
+        if affine { None } else { self.common_kind(ids) }
+    }
+
+    /// Integer leaves `ids` read at rows `offs` (row `i` from source `tags[i]`) as `i64`: each
+    /// source's picks demuxed and read with its storage matched once, an affine column as
+    /// `a + b * i`. A position past a source's rows is a miss, and reads as zero.
+    fn ints_at(&self, ids: &[usize], tags: &[usize], offs: &[usize]) -> Vec<i64> {
+        let mut out = vec![0i64; tags.len()];
+        for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
+            let c = self.int_col(&V(ids[s]));
+            let len = c.len();
+            with_ints!(c, |f| for i in picks { let o = offs[i]; if o < len { out[i] = f(o); } });
+        }
+        out
+    }
+
+    /// Integer leaves `ids` read at spans `sa[i] .. sz[i]` of source `tags[i]`, appended in order
+    /// as `i64` (`rows` in all): each source's spans demuxed and read with its storage matched
+    /// once, an affine column as `a + b * i`.
+    fn int_spans(&self, ids: &[usize], tags: &[usize], sa: &[usize], sz: &[usize], rows: usize) -> Vec<i64> {
+        // Where each span lands in the output.
+        let mut at = Vec::with_capacity(tags.len());
+        let mut acc = 0;
+        for i in 0..tags.len() { at.push(acc); acc += sz[i] - sa[i]; }
+        let mut out = vec![0i64; rows];
+        for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
+            with_ints!(self.int_col(&V(ids[s])), |f| for i in picks {
+                for (x, r) in out[at[i]..at[i] + sz[i] - sa[i]].iter_mut().zip(sa[i]..sz[i]) { *x = f(r); }
+            });
+        }
+        out
     }
 
     fn is_route(&self, n: usize) -> bool { matches!(self.hdrs[n].kind, NodeKind::Select { .. }) }

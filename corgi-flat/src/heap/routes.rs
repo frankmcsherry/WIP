@@ -40,10 +40,12 @@ impl<'a> Heap<'a> {
                 self.gather_nodes(&[base], &vec![0; rows], &offs)
             }
             NodeKind::Select { base: b, positions: inner } => {
-                // The composed positions: the inner route's positions, read at these. A miss in
-                // either stays a miss.
-                let (outer, inner_at) = (self.positions_of(positions), self.positions_of(inner));
-                let at: Vec<i64> = outer.iter().map(|&p| inner_at.get(p).map_or(-1, |&q| q as i64)).collect();
+                // The composed positions: the inner route's positions, read in place at these
+                // only. A miss in either stays a miss.
+                let outer = self.positions_of(positions);
+                let inner_at = self.positions(inner);
+                let len = inner_at.len();
+                let at: Vec<i64> = with_ints!(inner_at, |q| outer.iter().map(|&p| if p < len { q(p) } else { -1 }).collect());
                 let composed = self.push_leaf_i64(at);
                 self.hdrs[b].refs += 1;
                 self.push(rows, NodeKind::Select { base: b, positions: composed })
