@@ -1136,7 +1136,7 @@ mod review_survey {
     /// `signs` on the copies.
     #[test]
     fn survey_through_routes_with_misses() {
-        let mut r = Rng(0x0dd_b1a5_e5_7a11);
+        let mut r = Rng(0x0ddb_1a5e_57a1_1000);
         let mut fails = Vec::new();
         let cases: usize = std::env::var("REVIEW_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(3000);
         let depth: u32 = std::env::var("REVIEW_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
