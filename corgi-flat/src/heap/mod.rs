@@ -28,18 +28,7 @@ mod routes;
 
 use crate::col::{Affine, Col, ColData, ColRef, Elem, Kind, Lane};
 
-/// Bind `$f` to a reader of an integer column's elements, `$f(i)` the `i`th as an `i64`, and
-/// evaluate `$body`: the storage is matched once, and the body's loop is compiled per storage.
-macro_rules! with_ints {
-    ($c:expr, |$f:ident| $body:expr) => {
-        match $c {
-            ColRef::I64(s) => { let $f = |i: usize| s[i]; $body }
-            ColRef::U8(s) => { let $f = |i: usize| s[i] as i64; $body }
-            ColRef::Affine(a) => { let $f = |i: usize| a.at(i); $body }
-            ColRef::F64(_) => panic!("integers expected, found floats"),
-        }
-    };
-}
+use crate::with_ints;
 use std::borrow::Cow;
 use std::sync::Arc;
 

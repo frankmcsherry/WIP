@@ -3,7 +3,8 @@
 //! through routes resolve them in place with [`Heap::flat`], which is a gather.
 
 use crate::col::{ColData, ColRef, Kind};
-use crate::heap::{Header, Heap, NodeKind, Slot, NONE, V};
+use crate::with_ints;
+use crate::heap::{Ends, Header, Heap, NodeKind, Slot, NONE, V};
 
 impl<'a> Heap<'a> {
     /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
@@ -91,12 +92,21 @@ impl<'a> Heap<'a> {
     pub(crate) fn row_spans(&mut self, list: usize) -> (usize, Vec<(usize, usize)>) {
         if let NodeKind::Select { base, positions } = self.hdrs[list].kind {
             let NodeKind::List { elems, .. } = self.hdrs[base].kind else { panic!("a list expected") };
+            // The positions and the base's ends each matched once, outside the loop; a miss is an
+            // empty row.
             let (b, at) = (self.ends(base), self.positions(positions));
-            let spans = (0..at.len()).map(|i| { let p = at.int(i) as usize; if p < b.rows() { (b.start(p), b.end(p)) } else { (0, 0) } }).collect();
+            let rows = b.rows();
+            let spans = with_ints!(at, |p| match b {
+                Ends::Col(e) => (0..at.len()).map(|i| { let q = p(i) as usize; if q < rows { (if q == 0 { 0 } else { e[q - 1] as usize }, e[q] as usize) } else { (0, 0) } }).collect(),
+                Ends::Affine(_) => (0..at.len()).map(|i| { let q = p(i) as usize; if q < rows { (b.start(q), b.end(q)) } else { (0, 0) } }).collect(),
+            });
             return (elems, spans);
         }
         let e = self.elems_of(list);
-        let ends = self.ends(list);
-        (e, (0..ends.rows()).map(|r| (ends.start(r), ends.end(r))).collect())
+        let spans = match self.ends(list) {
+            Ends::Col(e) => { let mut a = 0; e.iter().map(|&z| { let s = (a, z as usize); a = z as usize; s }).collect() }
+            ends @ Ends::Affine(_) => (0..ends.rows()).map(|r| (ends.start(r), ends.end(r))).collect(),
+        };
+        (e, spans)
     }
 }

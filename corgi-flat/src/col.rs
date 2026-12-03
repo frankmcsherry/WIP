@@ -97,6 +97,20 @@ macro_rules! elems {
 }
 elems! { i64 => I64, u8 => U8, f64 => F64 }
 
+/// Bind `$f` to a reader of an integer column's elements, `$f(i)` the `i`th as an `i64`, and
+/// evaluate `$body`: the storage is matched once, and the body's loop is compiled per storage.
+#[macro_export]
+macro_rules! with_ints {
+    ($c:expr, |$f:ident| $body:expr) => {
+        match $c {
+            $crate::col::ColRef::I64(s) => { let $f = |i: usize| s[i]; $body }
+            $crate::col::ColRef::U8(s) => { let $f = |i: usize| s[i] as i64; $body }
+            $crate::col::ColRef::Affine(a) => { let $f = |i: usize| a.at(i); $body }
+            $crate::col::ColRef::F64(_) => panic!("integers expected, found floats"),
+        }
+    };
+}
+
 /// Run `$body` with `$T` bound to the element type that `$kind` names.
 #[macro_export]
 macro_rules! by_kind {

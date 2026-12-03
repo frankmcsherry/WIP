@@ -3,7 +3,7 @@
 //! source that is not a leaf makes a route rather than a copy. Resolving a route is a gather, so
 //! routes and gather depend on each other, and both live in the arena's module.
 
-use crate::by_kind;
+use crate::{by_kind, with_ints};
 use crate::col::{Affine, ColData, ColRef, Kind};
 use crate::heap::{Ends, Heap, NodeKind, Slot, MISS, NONE, V};
 use std::sync::Arc;
@@ -115,9 +115,9 @@ impl<'a> Heap<'a> {
                 }).collect();
                 // Each source's picks demuxed, and their spans read with its ends matched once.
                 let mut spans = vec![(0, 0); rows];
-                for (s, &id) in ids.iter().enumerate() {
-                    let n = self.hdrs[id].rows;
-                    let at: Vec<usize> = (0..rows).filter(|&i| tags[i] == s && offs[i] < n).collect();
+                for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
+                    let (id, n) = (ids[s], self.hdrs[ids[s]].rows);
+                    let at: Vec<usize> = picks.into_iter().filter(|&i| offs[i] < n).collect();
                     let rs: Vec<usize> = at.iter().map(|&i| offs[i]).collect();
                     for (&i, sp) in at.iter().zip(self.spans_of(id, &rs)) { spans[i] = sp; }
                 }
@@ -144,10 +144,9 @@ impl<'a> Heap<'a> {
                 // Each source's picks demuxed, and read with its tag and offset storages matched once.
                 let (lane_of, within) = if ids.len() == 1 { self.lanes_of(ids[0], offs) } else {
                     let (mut lane_of, mut within) = (vec![0; rows], vec![0; rows]);
-                    for (s, &id) in ids.iter().enumerate() {
-                        let at: Vec<usize> = (0..rows).filter(|&i| tags[i] == s).collect();
+                    for (s, at) in demux(tags, ids.len()).into_iter().enumerate() {
                         let rs: Vec<usize> = at.iter().map(|&i| offs[i]).collect();
-                        let (ls, ws) = self.lanes_of(id, &rs);
+                        let (ls, ws) = self.lanes_of(ids[s], &rs);
                         for ((&i, l), w) in at.iter().zip(ls).zip(ws) { lane_of[i] = l; within[i] = w; }
                     }
                     (lane_of, within)
@@ -413,13 +412,15 @@ impl<'a> Heap<'a> {
             NodeKind::Select { positions, .. } => Some(self.positions(positions)),
             _ => None,
         }).collect();
-        // A stored miss is -1, which reads back as `MISS`.
-        let offs = tags.iter().zip(offs).map(|(&t, &o)| match at[t] {
-            Some(ColRef::I64(p)) => p.get(o).map_or(MISS, |&q| q as usize),
-            Some(p) => if o < p.len() { p.int(o) as usize } else { MISS },
-            None => o,
-        }).collect();
-        (bases, offs)
+        // Each source's picks demuxed, and read through its positions with their storage matched
+        // once. A stored miss is -1, which reads back as `MISS`.
+        let mut out = offs.to_vec();
+        for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
+            let Some(p) = at[s] else { continue };
+            let len = p.len();
+            with_ints!(p, |q| for i in picks { let o = offs[i]; out[i] = if o < len { q(o) as usize } else { MISS }; });
+        }
+        (bases, out)
     }
 }
 
@@ -442,4 +443,12 @@ fn copy_spans<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs:
         let src = &srcs[tags[i]][sa[i]..sz[i]];
         if src.len() <= 8 { for &x in src { out.push(x); } } else { out.extend_from_slice(src); }
     }
+}
+
+/// The positions of `tags` that name each source, in order: one pass over the tags.
+fn demux(tags: &[usize], sources: usize) -> Vec<Vec<usize>> {
+    let mut out = vec![Vec::new(); sources];
+    if sources == 1 { out[0] = (0..tags.len()).collect(); return out; }
+    for (i, &t) in tags.iter().enumerate() { out[t].push(i); }
+    out
 }
