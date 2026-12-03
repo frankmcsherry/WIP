@@ -44,22 +44,29 @@ All from this directory, `cargo build --release --bins` first.
 Every check passes against corgi: the tests, `conform`, the corpus, and corgi's programs.
 In DDIR (a local branch that routes DDIR's corgi calls through `shadow`), every shadowed call agreed with corgi on the AoC suite, nine example programs and the 41 LDBC SF0.1 reads; DDIR's host functions (`call ...`) are the one gap.
 
-Measured time, flat over corgi (lower is better; under 1 is faster than corgi):
+Measured time, flat over corgi (lower is better; under 1 is faster than corgi), on one laptop:
 
 | what | flat / corgi |
 |---|---:|
-| algorithm corpus, geometric mean | about 1.2 |
-| LDBC, `group_bounds` | 1.11 |
-| LDBC, `hash` | 1.14 |
-| LDBC, program evaluation | 1.02 |
-| LDBC, `survey_groups` | 1.26 |
-| LDBC, `gather` | 1.49 |
-| LDBC, `gather_lanes` | 0.71 |
-| LDBC, `sort_blocks` | 1.91 |
+| algorithm corpus, 48 programs, geometric mean, 65,536 rows | 1.00 (20 programs faster; the slowest 1.32) |
+| algorithm corpus, geometric mean, 4,096 rows | 0.90 (the slowest 1.41) |
+
+The LDBC figures measured earlier (`sort_blocks` 1.91, `gather` 1.49 and others) predate the column-wise sort and the changes below, and have not been measured again.
+
+How the kernels are held to their shape:
+
+- Lane-wise: every kernel works a column at a time.
+- A column's storage is matched once, outside the loop over its rows: `with_ints` and `with_int_slice` (in `col.rs`) bind a reader or a slice per storage, and `lanes_of` and `spans_of` read a sum's lanes and a list's rows for many rows at once.
+- Narrow columns stay narrow through ops whose result fits (bytes through min, max, bitwise ops and select), and integers are read at their storage rather than widened.
+- The sort goes a column at a time, by the contract datatoad's and corgi's sorts share; its work follows the runs still tied, and it hands back the sorted columns it produces. Find narrows each needle's range a column at a time.
+- Positions that follow from structure (row spans, row-relative offsets, delimiters) are computed in the loop that uses them, not written out as columns first: gather by rows of positions, append and split each go in one pass. Measured: writing such index columns cost up to 2x against walking the rows.
 
 Known open items:
 
-- Kernels read the arena's internals directly; a small read API (match a column's storage once, hand back a slice or a stride) would hide the representation and remove a class of per-row storage matches.
-- The sort now goes a column at a time (datatoad's and corgi's contract), and find narrows a column at a time; merging (survey) still ranks a copy of both sides, and should go column-wise next. The LDBC figures above predate this change.
+- Merging (survey) still ranks a copy of both sides, and should go column-wise next.
+- Sort, find and hash copy a route before reading it, where they could read through its positions.
+- Index columns are `usize`; `u32` would halve their bytes.
+- The sort's run bookkeeping costs about 6% in SortBy on short rows of integer pairs, against 10% faster text.
+- Some kernels that rarely run still widen integers to i64 first (`ints()`).
 - `BinK`/`CmpK` (ops with a constant) are redundant now that `bin` reads a constant operand.
 - Affine row ends with `a != b` are handled in three places but never built.
