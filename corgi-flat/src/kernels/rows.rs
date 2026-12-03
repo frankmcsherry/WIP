@@ -2,6 +2,7 @@
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
 use crate::col::{key, ColData};
+use crate::with_int_slice;
 use crate::heap::{Ends, Heap, TagsIn, V};
 
 /// The family's ops, as programs name them.
@@ -56,15 +57,14 @@ impl<'a> Heap<'a> {
                 Red::All | Red::Any => panic!("all/any of floats"),
             })
         } else {
-            let xs = self.ints(&e);
-            match r {
-                Red::Add => ColData::i64(per_row(&xs, &ends, |s| s.iter().fold(0i64, |p, &q| p.wrapping_add(q)))),
-                Red::Mul => ColData::i64(per_row(&xs, &ends, |s| s.iter().fold(1i64, |p, &q| p.wrapping_mul(q)))),
-                Red::Min => ColData::i64(per_row(&xs, &ends, |s| s.iter().copied().min().unwrap_or(0))),
-                Red::Max => ColData::i64(per_row(&xs, &ends, |s| s.iter().copied().max().unwrap_or(0))),
-                Red::All => ColData::u8(per_row(&xs, &ends, |s| s.iter().all(|&q| q != 0) as u8)),
-                Red::Any => ColData::u8(per_row(&xs, &ends, |s| s.iter().any(|&q| q != 0) as u8)),
-            }
+            with_int_slice!(self.int_col(&e), |xs| match r {
+                Red::Add => ColData::i64(per_row(xs, &ends, |s| s.iter().fold(0i64, |p, &q| p.wrapping_add(i64::from(q))))),
+                Red::Mul => ColData::i64(per_row(xs, &ends, |s| s.iter().fold(1i64, |p, &q| p.wrapping_mul(i64::from(q))))),
+                Red::Min => ColData::i64(per_row(xs, &ends, |s| s.iter().map(|&q| i64::from(q)).min().unwrap_or(0))),
+                Red::Max => ColData::i64(per_row(xs, &ends, |s| s.iter().map(|&q| i64::from(q)).max().unwrap_or(0))),
+                Red::All => ColData::u8(per_row(xs, &ends, |s| s.iter().all(|&q| i64::from(q) != 0) as u8)),
+                Red::Any => ColData::u8(per_row(xs, &ends, |s| s.iter().any(|&q| i64::from(q) != 0) as u8)),
+            })
         };
         self.release(e);
         self.release(x);

@@ -111,6 +111,21 @@ macro_rules! with_ints {
     };
 }
 
+/// Bind `$xs` to an integer column as a slice at its own storage (`&[i64]` or `&[u8]`; an affine
+/// column is written out), and evaluate `$body`, which reads elements through `i64::from`: the
+/// storage is matched once, and the body's loop is compiled per storage, with no widening copy.
+#[macro_export]
+macro_rules! with_int_slice {
+    ($c:expr, |$xs:ident| $body:expr) => {
+        match $c {
+            $crate::col::ColRef::I64($xs) => $body,
+            $crate::col::ColRef::U8($xs) => $body,
+            $crate::col::ColRef::Affine(a) => { let v = a.to_vec(); let $xs = &v[..]; $body }
+            $crate::col::ColRef::F64(_) => panic!("integers expected, found floats"),
+        }
+    };
+}
+
 /// Run `$body` with `$T` bound to the element type that `$kind` names.
 #[macro_export]
 macro_rules! by_kind {

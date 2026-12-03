@@ -202,6 +202,15 @@ impl<'a> Heap<'a> {
         match self.hdrs[v.0].kind { NodeKind::Leaf { col, .. } => col, k => panic!("not a leaf: {k:?}") }
     }
 
+    /// An integer leaf's column at its own storage (an empty leaf as no elements).
+    pub(crate) fn int_col(&self, v: &V) -> ColRef<'_> {
+        match self.hdrs[v.id()].kind {
+            NodeKind::Leaf { col, .. } if col == NONE => ColRef::I64(&[]),
+            NodeKind::Leaf { col, .. } => self.col(col),
+            k => panic!("integers expected, found {k:?}"),
+        }
+    }
+
     /// A leaf's elements as `i64`: borrowed when stored as `i64`, widened when stored narrower.
     pub fn ints(&self, v: &V) -> Cow<'_, [i64]> {
         match self.hdrs[v.id()].kind {

@@ -7,6 +7,7 @@
 //! with one slice replaced by the value.
 
 use crate::col::{key, Affine, ColData, ColRef, Kind, Lane};
+use crate::with_int_slice;
 use crate::heap::{Ends, Heap, NodeKind, Slot, NONE, V};
 use std::sync::Arc;
 
@@ -189,7 +190,8 @@ impl<'a> Heap<'a> {
         if let Some(k) = self.const_int(&b) { self.release(b); return self.bin_k(a, op, Num::I(k), false); }
         if let Some(k) = self.const_int(&a) { self.release(a); return self.bin_k(b, op, Num::I(k), true); }
         if self.is_i64(&a) && self.is_i64(&b) { return with_int_op!(op, f => self.zip_i64(a, b, f)); }
-        let out: Vec<i64> = with_int_op!(op, f => self.ints(&a).iter().zip(self.ints(&b).iter()).map(|(&x, &y)| f(x, y)).collect());
+        let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| with_int_slice!(self.int_col(&b), |ys|
+            with_int_op!(op, f => xs.iter().zip(ys).map(|(&x, &y)| f(i64::from(x), i64::from(y))).collect())));
         self.release(a);
         self.release(b);
         self.leaf(ColData::i64(out))
@@ -254,7 +256,7 @@ impl<'a> Heap<'a> {
     /// Rows compared with a constant: a mask of 0 and 1.
     pub fn cmp_k(&mut self, a: V, p: Pred, k: Num) -> V {
         let out: Vec<u8> = match k {
-            Num::I(k) => { let xs = self.ints(&a); with_pred!(p, t => xs.iter().map(|&x| t(x.cmp(&k)) as u8).collect()) }
+            Num::I(k) => with_int_slice!(self.int_col(&a), |xs| with_pred!(p, t => xs.iter().map(|&x| t(i64::from(x).cmp(&k)) as u8).collect())),
             Num::F(k) => { let xs = self.floats(&a); let k = key(k); with_pred!(p, t => xs.iter().map(|&x| t(key(x).cmp(&k)) as u8).collect()) }
         };
         self.release(a);
@@ -269,8 +271,8 @@ impl<'a> Heap<'a> {
                 let (x, y) = (self.floats(&a), self.floats(&b));
                 with_pred!(p, t => x.iter().zip(y).map(|(&i, &j)| t(key(i).cmp(&key(j))) as u8).collect())
             } else {
-                let (x, y) = (self.ints(&a), self.ints(&b));
-                with_pred!(p, t => x.iter().zip(y.iter()).map(|(i, j)| t(i.cmp(j)) as u8).collect())
+                with_int_slice!(self.int_col(&a), |x| with_int_slice!(self.int_col(&b), |y|
+                    with_pred!(p, t => x.iter().zip(y).map(|(&i, &j)| t(i64::from(i).cmp(&i64::from(j))) as u8).collect())))
             };
             self.release(a);
             self.release(b);
