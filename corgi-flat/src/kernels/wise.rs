@@ -503,75 +503,84 @@ impl<'a> Heap<'a> {
                 }
                 out
             }
-            NodeKind::List { elems: ea, .. } => {
-                let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
-                // Lists of leaves: each pair of rows compared as two slices.
-                let (ra, rb) = (self.ends(a), self.ends(b));
-                if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
-                // Lists of anything else: position by position over the pairs still tied, so a
-                // pair is read only up to its first difference. Where an element has a bounded
-                // size (it holds no list), positions go in windows of doubling width (1, 2, 4,
-                // ...), which bounds the calls below by the log of the longest shared prefix and
-                // the elements read by twice those compared. An element that holds a list can be
-                // any size, so a window past the first difference could read without bound:
-                // those go one position at a time.
-                let grow = if self.holds_list(ea) || self.holds_list(eb) { 1 } else { 2 };
-                let sa: Vec<(usize, usize)> = ia.iter().map(|&r| ra.span(r)).collect();
-                let sb: Vec<(usize, usize)> = ib.iter().map(|&r| rb.span(r)).collect();
-                let mut out = vec![0i8; n];
-                let mut live: Vec<usize> = (0..n).collect();
-                let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
-                let (mut p, mut w) = (0, 1);
-                while !live.is_empty() {
-                    // Element pairs at positions `p .. p + w`, up to the shorter row, with the pair
-                    // each belongs to.
-                    owner.clear();
-                    pa.clear();
-                    pb.clear();
-                    for &k in &live {
-                        let ((a0, a1), (b0, b1)) = (sa[k], sb[k]);
-                        let m = (a1 - a0).min(b1 - b0).saturating_sub(p).min(w);
-                        owner.extend(std::iter::repeat_n(k, m));
-                        pa.extend(a0 + p..a0 + p + m);
-                        pb.extend(b0 + p..b0 + p + m);
-                    }
-                    if !owner.is_empty() {
-                        let s = self.signs(ea, eb, &pa, &pb);
-                        // A pair's elements are in position order: its first nonzero sign decides it.
-                        for (&k, s) in owner.iter().zip(s) {
-                            if out[k] == 0 { out[k] = s; }
-                        }
-                    }
-                    // A pair still tied whose shorter row ended in the window is decided by length.
-                    live.retain(|&k| {
-                        if out[k] != 0 { return false; }
-                        let (la, lb) = (sa[k].1 - sa[k].0, sb[k].1 - sb[k].0);
-                        if la.min(lb) <= p + w { out[k] = la.cmp(&lb) as i8; return false; }
-                        true
-                    });
-                    p += w;
-                    w *= grow;
-                }
-                out
-            }
-            NodeKind::Sum { start: sa, n: lanes, .. } => {
-                let NodeKind::Sum { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
-                let (la, oa) = self.lanes_of(a, ia);
-                let (lb, ob) = self.lanes_of(b, ib);
-                let ta: Vec<(usize, usize)> = la.into_iter().zip(oa).collect();
-                let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
-                let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
-                for l in 0..lanes {
-                    let same: Vec<usize> = (0..n).filter(|&k| out[k] == 0 && ta[k].0 == l).collect();
-                    if same.is_empty() { continue; }
-                    let (pa, pb): (Vec<usize>, Vec<usize>) = same.iter().map(|&k| (ta[k].1, tb[k].1)).unzip();
-                    let s = self.signs(self.kids[sa + l], self.kids[sb + l], &pa, &pb);
-                    for (&k, s) in same.iter().zip(s) { out[k] = s; }
-                }
-                out
-            }
+            NodeKind::List { elems, .. } => self.list_signs(a, b, elems, ia, ib),
+            NodeKind::Sum { .. } => self.sum_signs(a, b, ia, ib),
             NodeKind::Select { .. } => unreachable!("read through above"),
         }
+    }
+
+    /// [`Heap::signs`] for lists `a` and `b`, the elements of `a` being node `ea`.
+    fn list_signs(&self, a: usize, b: usize, ea: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        let n = ia.len();
+        let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
+        // Lists of leaves: each pair of rows compared as two slices.
+        let (ra, rb) = (self.ends(a), self.ends(b));
+        if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
+        // Lists of anything else: position by position over the pairs still tied, so a
+        // pair is read only up to its first difference. Where an element has a bounded
+        // size (it holds no list), positions go in windows of doubling width (1, 2, 4,
+        // ...), which bounds the calls below by the log of the longest shared prefix and
+        // the elements read by twice those compared. An element that holds a list can be
+        // any size, so a window past the first difference could read without bound:
+        // those go one position at a time.
+        let grow = if self.holds_list(ea) || self.holds_list(eb) { 1 } else { 2 };
+        let sa: Vec<(usize, usize)> = ia.iter().map(|&r| ra.span(r)).collect();
+        let sb: Vec<(usize, usize)> = ib.iter().map(|&r| rb.span(r)).collect();
+        let mut out = vec![0i8; n];
+        let mut live: Vec<usize> = (0..n).collect();
+        let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut p, mut w) = (0, 1);
+        while !live.is_empty() {
+            // Element pairs at positions `p .. p + w`, up to the shorter row, with the pair
+            // each belongs to.
+            owner.clear();
+            pa.clear();
+            pb.clear();
+            for &k in &live {
+                let ((a0, a1), (b0, b1)) = (sa[k], sb[k]);
+                let m = (a1 - a0).min(b1 - b0).saturating_sub(p).min(w);
+                owner.extend(std::iter::repeat_n(k, m));
+                pa.extend(a0 + p..a0 + p + m);
+                pb.extend(b0 + p..b0 + p + m);
+            }
+            if !owner.is_empty() {
+                let s = self.signs(ea, eb, &pa, &pb);
+                // A pair's elements are in position order: its first nonzero sign decides it.
+                for (&k, s) in owner.iter().zip(s) {
+                    if out[k] == 0 { out[k] = s; }
+                }
+            }
+            // A pair still tied whose shorter row ended in the window is decided by length.
+            live.retain(|&k| {
+                if out[k] != 0 { return false; }
+                let (la, lb) = (sa[k].1 - sa[k].0, sb[k].1 - sb[k].0);
+                if la.min(lb) <= p + w { out[k] = la.cmp(&lb) as i8; return false; }
+                true
+            });
+            p += w;
+            w *= grow;
+        }
+        out
+    }
+
+    /// [`Heap::signs`] for sums `a` and `b`.
+    fn sum_signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        let n = ia.len();
+        let NodeKind::Sum { start: sa, n: lanes, .. } = self.hdrs[a].kind else { unreachable!() };
+        let NodeKind::Sum { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
+        let (la, oa) = self.lanes_of(a, ia);
+        let (lb, ob) = self.lanes_of(b, ib);
+        let ta: Vec<(usize, usize)> = la.into_iter().zip(oa).collect();
+        let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
+        let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
+        for l in 0..lanes {
+            let same: Vec<usize> = (0..n).filter(|&k| out[k] == 0 && ta[k].0 == l).collect();
+            if same.is_empty() { continue; }
+            let (pa, pb): (Vec<usize>, Vec<usize>) = same.iter().map(|&k| (ta[k].1, tb[k].1)).unzip();
+            let s = self.signs(self.kids[sa + l], self.kids[sb + l], &pa, &pb);
+            for (&k, s) in same.iter().zip(s) { out[k] = s; }
+        }
+        out
     }
 }
 
