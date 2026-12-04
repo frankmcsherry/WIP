@@ -203,10 +203,13 @@ impl<'a> Heap<'a> {
                 let e = self.ends(n);
                 let span = |r: usize| if r == MISS || r >= e.rows() { (0, 0) } else { (e.start(r), e.end(r)) };
                 let len = |r: usize| { let (s, z) = span(r); z - s };
-                for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
                 if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
-                    // Rows of leaves of equal length: compared as two slices, or word by word.
-                    if col == NONE { return; }
+                    // Rows of leaves: compared as two slices, or word by word, which compares
+                    // their lengths too; rows of a leaf with no column, by length alone.
+                    if col == NONE {
+                        for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
+                        return;
+                    }
                     // The storage matched once, outside the loop over pairs.
                     fn slices<T: PartialEq>(d: &mut [u8], s: &[T], ab: impl Fn(usize) -> ((usize, usize), (usize, usize))) {
                         for (k, dk) in d.iter_mut().enumerate() {
@@ -223,7 +226,9 @@ impl<'a> Heap<'a> {
                     }
                     return;
                 }
-                // Rows of anything else: position by position over the pairs still equal.
+                // Rows of anything else: lengths, then position by position over the pairs still
+                // equal.
+                for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
                 let mut live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && len(a(k)) > 0).collect();
                 let mut p = 0;
                 while !live.is_empty() {
