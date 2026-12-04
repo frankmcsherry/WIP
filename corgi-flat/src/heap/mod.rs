@@ -287,6 +287,13 @@ impl<'a> Heap<'a> {
         self.hdrs.len() - 1
     }
 
+    /// Append children of a product or sum to `kids`: where they start, and how many there are.
+    pub(crate) fn push_kids(&mut self, kids: impl IntoIterator<Item = usize>) -> (usize, usize) {
+        let start = self.kids.len();
+        self.kids.extend(kids);
+        (start, self.kids.len() - start)
+    }
+
     pub(crate) fn push_col(&mut self, s: Slot<'a>) -> usize {
         self.cols.push(s);
         self.crefs.push(1);
@@ -315,9 +322,7 @@ impl<'a> Heap<'a> {
 
     /// A product of `fields`, which move into it. At least one field (a fieldless product is `unit`).
     pub fn prod(&mut self, fields: impl IntoIterator<Item = V>) -> V {
-        let start = self.kids.len();
-        self.kids.extend(fields.into_iter().map(|f| f.0));
-        let n = self.kids.len() - start;
+        let (start, n) = self.push_kids(fields.into_iter().map(|f| f.0));
         assert!(n > 0, "a product needs a field");
         let rows = self.hdrs[self.kids[start]].rows;
         V(self.push(rows, NodeKind::Prod { start, n }))
@@ -369,9 +374,7 @@ impl<'a> Heap<'a> {
                 (rows, self.push_col(Slot::Local(ColData::u8(tags))), self.push_col(Slot::Local(ColData::i64(offs))))
             }
         };
-        let start = self.kids.len();
-        self.kids.extend(lanes.into_iter().map(|l| l.0));
-        let n = self.kids.len() - start;
+        let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
         V(self.push(rows, NodeKind::Sum { tags, offs, start, n }))
     }
 
@@ -380,9 +383,7 @@ impl<'a> Heap<'a> {
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[like].kind else { panic!("a sum expected") };
         self.share_col(tags);
         self.share_col(offs);
-        let start = self.kids.len();
-        self.kids.extend(lanes.into_iter().map(|l| l.0));
-        let n = self.kids.len() - start;
+        let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
         V(self.push(self.hdrs[like].rows, NodeKind::Sum { tags, offs, start, n }))
     }
 
@@ -402,9 +403,7 @@ impl<'a> Heap<'a> {
             Shape::Prod(ss) | Shape::Sum(ss) => {
                 let mut tmp = Vec::new();
                 for s in ss { let k = self.empty_of(s); tmp.push(k); }
-                let start = self.kids.len();
-                self.kids.extend_from_slice(&tmp);
-                let n = tmp.len();
+                let (start, n) = self.push_kids(tmp);
                 match shape {
                     Shape::Prod(_) => self.push(0, NodeKind::Prod { start, n }),
                     _ => {

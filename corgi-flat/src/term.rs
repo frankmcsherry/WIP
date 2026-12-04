@@ -66,13 +66,7 @@ impl<'a> Heap<'a> {
         let kind = match self.hdrs[n].kind {
             NodeKind::Select { .. } => unreachable!("resolved above"),
             NodeKind::Leaf { col, kind } => NodeKind::Leaf { col: self.extract_col(col, term, memo), kind },
-            NodeKind::Prod { start, n: k } => {
-                let mut tmp = Vec::new();
-                for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
-                let s = term.kids.len();
-                term.kids.extend_from_slice(&tmp);
-                NodeKind::Prod { start: s, n: k }
-            }
+            NodeKind::Prod { start, n: k } => NodeKind::Prod { start: self.extract_kids(start, k, term, memo), n: k },
             NodeKind::List { ends, elems } => {
                 let ends = self.extract_col(ends, term, memo);
                 let elems = self.extract_node(elems, term, memo);
@@ -80,17 +74,23 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { tags, offs, start, n: k } => {
                 let (tags, offs) = (self.extract_col(tags, term, memo), self.extract_col(offs, term, memo));
-                let mut tmp = Vec::new();
-                for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
-                let s = term.kids.len();
-                term.kids.extend_from_slice(&tmp);
-                NodeKind::Sum { tags, offs, start: s, n: k }
+                NodeKind::Sum { tags, offs, start: self.extract_kids(start, k, term, memo), n: k }
             }
         };
         term.hdrs.push(Header { rows, refs: 0, kind });
         let m = term.hdrs.len() - 1;
         memo.nodes.insert(n, m);
         m
+    }
+
+    /// Children `kids[start .. start + k]` extracted, then appended to the term's children
+    /// together (each extraction appends its own first): where they start there.
+    fn extract_kids(&mut self, start: usize, k: usize, term: &mut Term, memo: &mut Memo) -> usize {
+        let mut tmp = Vec::new();
+        for i in 0..k { let c = self.kids[start + i]; let m = self.extract_node(c, term, memo); tmp.push(m); }
+        let s = term.kids.len();
+        term.kids.extend_from_slice(&tmp);
+        s
     }
 
     /// Bring a term in by reference: its headers are appended (renumbered), its columns cloned

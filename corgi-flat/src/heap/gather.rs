@@ -92,8 +92,7 @@ impl<'a> Heap<'a> {
                     let g = self.gather_nodes(&fids, tags, offs);
                     out.push(g);
                 }
-                let start = self.kids.len();
-                self.kids.extend_from_slice(&out);
+                let (start, n) = self.push_kids(out);
                 self.push(rows, NodeKind::Prod { start, n })
             }
             NodeKind::List { .. } => {
@@ -188,8 +187,7 @@ impl<'a> Heap<'a> {
                         (self.push_col(Slot::Local(ColData::u8(t8))), self.push_col(Slot::Local(ColData::i64(new_offs))))
                     }
                 };
-                let start = self.kids.len();
-                self.kids.extend_from_slice(&out);
+                let (start, n) = self.push_kids(out);
                 self.push(rows, NodeKind::Sum { tags: t, offs: o, start, n })
             }
         }
@@ -240,8 +238,7 @@ impl<'a> Heap<'a> {
                     let g = self.gather_spans(&fids, tags, sa, sz);
                     out.push(g);
                 }
-                let start = self.kids.len();
-                self.kids.extend_from_slice(&out);
+                let (start, n) = self.push_kids(out);
                 self.push(rows, NodeKind::Prod { start, n })
             }
             NodeKind::List { .. } => {
