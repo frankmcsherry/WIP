@@ -8,9 +8,9 @@
 //! The file holds three parts, each a module: [`sort`] orders a node's rows, [`survey`] merges
 //! two sorted values and finds rows in sorted rows, and [`hash`] is the content hash. The ops and the host entry points, at the top, compose them.
 
-use crate::col::ColData;
+use crate::col::{ColData, ColRef};
 use crate::heap::path::Path;
-use crate::heap::{Ends, Heap, NodeKind, MISS, V};
+use crate::heap::{Ends, Heap, NodeKind, MISS, NONE, V};
 use sort::{Prune, Ties};
 
 /// Bind `$w` to the order word of a leaf column's element (integers at either width compare as
@@ -104,16 +104,75 @@ impl<'a> Heap<'a> {
         (index, starts, sorted)
     }
 
-    /// The ends of the runs of equal rows in `v`, which is sorted: the last is `v`'s row count.
-    /// A host's run boundaries (corgi's `group_bounds`).
+    /// The ends of the runs of equal neighbouring rows in `v`: the last is `v`'s row count. A
+    /// host's run boundaries (corgi's `group_bounds`), on rows sorted, or grouped (as by hash),
+    /// so that equal rows are next to each other.
+    ///
+    /// It needs equality only, not order. Leaves, products of them and lists of leaves are
+    /// compared a column at a time, each pass marking where a row differs from the one before,
+    /// with no lists of row pairs; other shapes compare the pairs of neighbours with `signs`.
     pub fn group_bounds(&mut self, v: &V) -> Vec<usize> {
         let n = self.hdrs[v.0].rows;
         if n == 0 { return Vec::new(); }
-        let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|i| (i - 1, i)).unzip();
-        let s = self.signs(v.0, v.0, &prev, &cur);
-        let mut ends: Vec<usize> = s.iter().enumerate().filter(|(_, &s)| s != 0).map(|(k, _)| k + 1).collect();
+        let mut differs = vec![0u8; n];
+        if !self.neighbours_differ(v.0, &mut differs) {
+            let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|i| (i - 1, i)).unzip();
+            let s = self.signs(v.0, v.0, &prev, &cur);
+            for (d, s) in differs[1..].iter_mut().zip(s) { *d = (s != 0) as u8; }
+        }
+        let mut ends: Vec<usize> = (1..n).filter(|&i| differs[i] != 0).collect();
         ends.push(n);
         ends
+    }
+
+    /// Marks `differs[i]` where row `i` of node `n` differs from row `i - 1`, for the shapes that
+    /// compare a column at a time; `false` (with `differs` partly written) for the others.
+    fn neighbours_differ(&self, n: usize, differs: &mut [u8]) -> bool {
+        // Each pass ORs in whether element `i` differs from element `i - 1`: no branch per row.
+        fn mark<T: PartialEq>(d: &mut [u8], s: &[T]) {
+            for (d, w) in d[1..].iter_mut().zip(s.windows(2)) { *d |= (w[0] != w[1]) as u8; }
+        }
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { col, .. } if col == NONE => true,
+            NodeKind::Leaf { col, .. } => {
+                match self.col(col) {
+                    ColRef::I64(s) => mark(differs, s),
+                    ColRef::U8(s) => mark(differs, s),
+                    // Floats are equal when their order keys are (so -0.0 is not 0.0, as in sort).
+                    ColRef::F64(s) => { for (d, w) in differs[1..].iter_mut().zip(s.windows(2)) { *d |= (crate::col::key(w[0]) != crate::col::key(w[1])) as u8; } }
+                    ColRef::Affine(f) => if f.b != 0 { differs[1..].fill(1) },
+                }
+                true
+            }
+            NodeKind::Prod { start, n: k } => (0..k).all(|i| self.neighbours_differ(self.kids[start + i], differs)),
+            NodeKind::List { elems, .. } => {
+                let e = self.ends(n);
+                let len = |r: usize| e.end(r) - e.start(r);
+                match self.hdrs[elems].kind {
+                    NodeKind::Leaf { col, .. } if col == NONE => {
+                        for (i, d) in differs.iter_mut().enumerate().skip(1) { *d |= (len(i) != len(i - 1)) as u8; }
+                        true
+                    }
+                    NodeKind::Leaf { col, .. } => {
+                        // Lengths first, then the two rows as slices.
+                        fn rows<T: PartialEq>(d: &mut [u8], e: Ends, s: &[T]) {
+                            for (i, d) in d.iter_mut().enumerate().skip(1) {
+                                let (a, b) = (&s[e.start(i - 1)..e.end(i - 1)], &s[e.start(i)..e.end(i)]);
+                                *d |= (a != b) as u8;
+                            }
+                        }
+                        match self.col(col) {
+                            ColRef::I64(s) => rows(differs, e, s),
+                            ColRef::U8(s) => rows(differs, e, s),
+                            _ => return false,
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// How two sorted values interleave, as maximal runs (corgi's `survey_groups`): rows of one
