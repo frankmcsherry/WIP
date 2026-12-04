@@ -15,6 +15,7 @@
 
 use crate::col::{key, ColData, Kind};
 use crate::heap::path::Path;
+use crate::kernels::rows::Red;
 use crate::heap::{Ends, Heap, NodeKind, MISS, V};
 use sort::{Prune, Ties};
 
@@ -57,7 +58,7 @@ pub enum OrderOp {
     Adjacent,
     Find,
     /// `(keys, values)` → each row's `(key, total)` per distinct key (corgi's `scatter_<op>`).
-    Scatter(crate::kernels::rows::Red),
+    Scatter(Red),
     Hash,
 }
 

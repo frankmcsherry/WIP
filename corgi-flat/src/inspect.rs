@@ -1,7 +1,7 @@
 //! Inspection, for tests and the harness: a value as plain vectors ([`Plain`]), and a row as text.
 
 use crate::col::{ColRef, Kind};
-use crate::heap::{Heap, NodeKind, NONE, V};
+use crate::heap::{Heap, NodeKind, MISS, NONE, V};
 
 /// A value as plain vectors: integer columns, lists as row ends and elements, and tuples.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl<'a> Heap<'a> {
         if !matches!(self.hdrs[n].kind, NodeKind::Select { .. }) && i >= self.hdrs[n].rows { return self.show_default(n, s); }
         match self.hdrs[n].kind {
             NodeKind::Select { base, positions } => {
-                let at = self.positions_of(positions).get(i).copied().unwrap_or(crate::heap::MISS);
+                let at = self.positions_of(positions).get(i).copied().unwrap_or(MISS);
                 self.show_node(base, at, s)
             }
             NodeKind::Leaf { col, .. } => match self.col(col) {
@@ -133,7 +133,7 @@ impl<'a> Heap<'a> {
     fn show_default(&self, n: usize, s: &mut String) {
         match self.hdrs[n].kind {
             NodeKind::Select { base, .. } => self.show_default(base, s),
-            NodeKind::Leaf { kind, .. } => s.push_str(if kind == crate::col::Kind::F64 { "0.0" } else { "0" }),
+            NodeKind::Leaf { kind, .. } => s.push_str(if kind == Kind::F64 { "0.0" } else { "0" }),
             NodeKind::Prod { start, n: k, .. } => {
                 s.push('(');
                 for (j, &c) in self.kids[start..start + k].iter().enumerate() { if j > 0 { s.push_str(", ") } self.show_default(c, s); }

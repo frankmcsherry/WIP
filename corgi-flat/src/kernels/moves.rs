@@ -4,7 +4,8 @@
 //! positions into a list of leaves.
 
 use crate::col::{ColData, ColRef};
-use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, V};
+use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
+use crate::with_int_slice;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -117,7 +118,7 @@ impl<'a> Heap<'a> {
             }
             (out, ends)
         }
-        for &e in elems { if !matches!(self.hdrs[e].kind, NodeKind::Leaf { col, .. } if col != crate::heap::NONE) { return None; } }
+        for &e in elems { if !matches!(self.hdrs[e].kind, NodeKind::Leaf { col, .. } if col != NONE) { return None; } }
         let cols: Vec<ColRef> = elems.iter().map(|&e| { let NodeKind::Leaf { col, .. } = self.hdrs[e].kind else { unreachable!() }; self.col(col) }).collect();
         let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
         macro_rules! all { ($V:ident) => { cols.iter().map(|c| if let ColRef::$V(s) = c { Some(*s) } else { None }).collect::<Option<Vec<_>>>() } }
@@ -246,14 +247,14 @@ impl<'a> Heap<'a> {
                     // over the rows and their positions; no owner column for the elements.
                     let pspans = self.spans(p);
                     // Into a leaf: the values themselves, in the same loop, with no position column.
-                    if col != crate::heap::NONE {
+                    if col != NONE {
                         if let NodeKind::Leaf { col: ec, .. } = self.hdrs[e].kind {
-                            let picked = if ec == crate::heap::NONE { None } else {
+                            let picked = if ec == NONE { None } else {
                                 let pos = self.col(col);
                                 match self.col(ec) {
-                                    ColRef::I64(v) => Some(ColData::i64(crate::with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
-                                    ColRef::U8(v) => Some(ColData::u8(crate::with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
-                                    ColRef::F64(v) => Some(ColData::f64(crate::with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
+                                    ColRef::I64(v) => Some(ColData::i64(with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
+                                    ColRef::U8(v) => Some(ColData::u8(with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
+                                    ColRef::F64(v) => Some(ColData::f64(with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
                                     ColRef::Affine(_) => None,
                                 }
                             };
@@ -263,8 +264,8 @@ impl<'a> Heap<'a> {
                             }
                         }
                     }
-                    let abs: Vec<usize> = if col == crate::heap::NONE { Vec::new() } else {
-                        crate::with_int_slice!(self.col(col), |pos| {
+                    let abs: Vec<usize> = if col == NONE { Vec::new() } else {
+                        with_int_slice!(self.col(col), |pos| {
                             let mut abs = Vec::with_capacity(pos.len());
                             for (&(pa, pz), &r) in pspans.iter().zip(owner) {
                                 let (a, z) = spans[r];

@@ -12,7 +12,7 @@
 //! distinct keys shares a hash, the numbering is redone by sorting the keys, which is exact. Each
 //! field of the values then reduces into one slot per number, in one pass.
 
-use crate::col::{key, ColData, ColRef};
+use crate::col::{key, ColData, ColRef, Kind};
 use crate::heap::{Ends, Heap, NodeKind, NONE, V};
 use crate::kernels::rows::Red;
 use crate::with_int_slice;
@@ -89,7 +89,7 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Leaf { col, kind } => {
                 let slots = g.first.len();
-                if col == NONE { return self.leaf(empty_totals(kind == crate::col::Kind::F64, r, slots)); }
+                if col == NONE { return self.leaf(empty_totals(kind == Kind::F64, r, slots)); }
                 let data = match self.col(col) {
                     ColRef::F64(xs) => ColData::f64(totals(xs, g, |x| x, |p, q| match r {
                         Red::Add => p + q,
