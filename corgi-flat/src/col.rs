@@ -3,6 +3,18 @@
 //! A column the arena owns, or one that leaves it, is a `Vec` (behind an `Arc` once shared). A
 //! column read from an input buffer is a [`Lane`]: a `&mut` range of that buffer, borrowed for
 //! the life of the arena. Lanes never reach storage: `extract` copies the ones its output reaches.
+//!
+//! An integer column is stored as `i64`, as `u8`, or affine. The ways to read one, by how much of
+//! it a kernel reads:
+//! - [`with_int_slice!`](crate::with_int_slice): every element, as a slice at the column's own storage, in a loop
+//!   compiled per storage (an affine column is written out first).
+//! - [`with_ints!`](crate::with_ints): elements at rows the kernel names, through a reader compiled per storage.
+//! - [`ColRef::map_ints`]: every element through a function, collected.
+//! - [`ColRef::int`]: one element, matching the storage on each call.
+//! - `Heap::ints`: every element as `i64`, borrowed or widened into a copy.
+//!
+//! The order kernels read order words, which cover floats too, through `with_words!`
+//! (`kernels/order.rs`).
 
 use std::ops::Range;
 use std::sync::Arc;
