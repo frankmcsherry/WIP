@@ -6,7 +6,8 @@
 //! columns before it, by a merge of the two sides' keys within each class. The merge gallops: a
 //! run of rows from one side, or of equal rows, costs the logarithm of its length. So a class
 //! costs in proportion to the runs it splits into, not to its rows, and the work is bounded by
-//! the runs reported (at most about twice the smaller side, plus one) times the columns.
+//! the runs reported (at most about twice the smaller side, plus one) times a logarithm and the
+//! columns, plus the elements compared (DESIGN.md).
 //!
 //! A refined class's children are the runs and classes it split into, in order; the answer is
 //! the tree's leaves, left to right. A class is a range of top-level rows on each side, since

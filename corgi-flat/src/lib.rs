@@ -1,5 +1,5 @@
-//! A candidate flat header representation for corgi values. A design spike: see `REPORT` in the
-//! page this accompanies.
+//! A candidate flat header representation for corgi values. A design spike: `README.md` says what
+//! it is and how it measures, `DESIGN.md` the bounds its ordering ops meet.
 //!
 //! - [`col`]: columns, the only reference-counted data, including lanes parcelled from one slab;
 //!   and the macros that match a column's storage once (`with_ints`, `with_int_slice`).

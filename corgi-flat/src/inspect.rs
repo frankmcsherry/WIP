@@ -94,8 +94,13 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn show_node(&self, n: usize, i: usize, s: &mut String) {
         use std::fmt::Write;
+        // A miss (a route's -1, or a row past the node's) shows as its type's default.
+        if !matches!(self.hdrs[n].kind, NodeKind::Select { .. }) && i >= self.hdrs[n].rows { return self.show_default(n, s); }
         match self.hdrs[n].kind {
-            NodeKind::Select { base, positions } => self.show_node(base, self.positions_of(positions)[i], s),
+            NodeKind::Select { base, positions } => {
+                let at = self.positions_of(positions).get(i).copied().unwrap_or(crate::heap::MISS);
+                self.show_node(base, at, s)
+            }
             NodeKind::Leaf { col, .. } => match self.col(col) {
                 ColRef::I64(c) => write!(s, "{}", c[i]).unwrap(),
                 ColRef::U8(c) => write!(s, "b{}", c[i]).unwrap(),
@@ -120,6 +125,22 @@ impl<'a> Heap<'a> {
                 write!(s, "#{l} ").unwrap();
                 self.show_node(self.kids[start + l], w, s);
             }
+        }
+    }
+
+    /// The default of node `n`'s type, as [`Heap::show_node`] shows a row: zero, the empty list,
+    /// a product of defaults, a sum's lane 0 at its default.
+    fn show_default(&self, n: usize, s: &mut String) {
+        match self.hdrs[n].kind {
+            NodeKind::Select { base, .. } => self.show_default(base, s),
+            NodeKind::Leaf { kind, .. } => s.push_str(if kind == crate::col::Kind::F64 { "0.0" } else { "0" }),
+            NodeKind::Prod { start, n: k, .. } => {
+                s.push('(');
+                for (j, &c) in self.kids[start..start + k].iter().enumerate() { if j > 0 { s.push_str(", ") } self.show_default(c, s); }
+                s.push(')');
+            }
+            NodeKind::List { .. } => s.push_str("[]"),
+            NodeKind::Sum { start, .. } => { s.push_str("#0 "); self.show_default(self.kids[start], s); }
         }
     }
 }

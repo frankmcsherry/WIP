@@ -407,6 +407,29 @@ mod eval_tests {
     use crate::inspect::Plain;
     use crate::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
 
+    /// Row ends stored as bytes, as `Heap::list` accepts them, sort and group like any others.
+    #[test]
+    fn byte_row_ends_sort_and_group() {
+        let mut h = Heap::new();
+        let e = h.leaf(ColData::i64(vec![3, 1, 2, 2, 2, 2]));
+        let v = h.list(BoundsIn::Ends(ColData::u8(vec![2, 4, 6]).into()), e);
+        let (perm, _) = h.sort_rows(&v, crate::heap::Ends::Col(&[3]));
+        assert_eq!(perm, vec![1, 2, 0]);
+        let s = h.gather(&[&v], &[0, 0, 0], &perm);
+        assert_eq!(h.group_bounds(&s), vec![2, 3]);
+    }
+
+    /// A row a route misses shows as its type's default.
+    #[test]
+    fn show_row_reads_a_miss_as_default() {
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[3]]);
+        let at = h.leaf(ColData::i64(vec![-1, 1]));
+        let r = h.route_to(&v, &at);
+        assert_eq!(h.show_row(&r, 0), "[]");
+        assert_eq!(h.show_row(&r, 1), "[3]");
+    }
+
     fn list(h: &mut Heap, rows: &[&[i64]]) -> V {
         let (mut ends, mut xs) = (Vec::new(), Vec::new());
         for r in rows { xs.extend_from_slice(r); ends.push(xs.len() as i64); }

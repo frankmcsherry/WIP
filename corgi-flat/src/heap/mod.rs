@@ -326,7 +326,16 @@ impl<'a> Heap<'a> {
     pub fn list(&mut self, bounds: BoundsIn<'a>, elems: V) -> V {
         let (rows, ends) = match bounds {
             BoundsIn::Stride { k, rows } => (rows, self.push_affine(Affine::stride(k, rows))),
-            BoundsIn::Ends(d) => (d.len(), self.push_col(d.into())),
+            BoundsIn::Ends(d) => {
+                let (rows, c) = (d.len(), self.push_col(d.into()));
+                // Row ends are read as `i64` slices (or affine): ends stored as bytes are widened
+                // here, once, rather than at every read.
+                if let ColRef::U8(_) = self.col(c) {
+                    let wide = self.col(c).map_ints(|x| x);
+                    self.release_col(c);
+                    (rows, self.push_col(Slot::Local(ColData::i64(wide))))
+                } else { (rows, c) }
+            }
         };
         V(self.push(rows, NodeKind::List { ends, elems: elems.0 }))
     }

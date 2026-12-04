@@ -86,8 +86,8 @@ Sort reads every row at least once, so enumerating the tied positions is within 
 | list of anything else | rows that end first, then the elements at the next position, read through `start(row) + p` for the tied positions only | runs whose rows go on |
 | list of one element per row | the elements, as the rows | the same runs |
 
-Things to check under the rule: `sort_list` copies the node's ends, `sort_list` sizes `back` by the node's elements, and `sort_sum` reads `tag_columns(n)` and sizes `back` by each lane.
-Each is fine once at the top and a product of sizes when a list or sum sits under a list of non-leaves, which calls the level once per position.
+Below the top, a level is handed the rows its tied positions name (`at`), and reads the node's ends, tags and offsets only there; at the top, where the work set is every row, it reads them whole.
+A level called once per position under a list of non-leaves therefore costs in its positions, not in the node.
 
 ### Survey and find
 
@@ -99,7 +99,7 @@ A class the key does not split stays open with no children; one it splits gets i
 The question each case must answer is how it reads its node at a class's rows without listing them.
 The answer the design asks for is a path: a level reads its node at top-level row `j` through the row maps from the top down to it (a sum lane maps a row to its offset, a list position maps a row to `start(row) + p`), evaluated only where the merge probes.
 A probe then costs the depth of the path, and nothing is built per row.
-Position lists, as today, are allowed only for a work set that is already small (for example, after the class has been narrowed to its rows of one tag, if that is a fraction of the node), and the case must say why.
+Position lists (which survey once built for every open class) are allowed only for a work set that is already small (for example, after the class has been narrowed to its rows of one tag, if that is a fraction of the node), and the case must say why.
 
 | constructor | method | addressing |
 |---|---|---|

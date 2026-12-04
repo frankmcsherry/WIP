@@ -64,7 +64,7 @@ How the kernels are held to their shape:
 Known open items:
 
 - Survey refines one field at a time, where corgi merges up to four leaf fields as one tuple key: 1.5x corgi on `(Int, Int)` with sides 1000 to 1.
-- Sort, find and hash copy a route before reading it, where they could read through its positions.
+- Sort and hash copy a route before reading it, where they could read through its positions; survey, find, `signs` and gather read through.
 - Index columns are `usize`; `u32` would halve their bytes.
 - The sort's run bookkeeping costs about 6% in SortBy on short rows of integer pairs, against 10% faster text.
 - Some kernels that rarely run still widen integers to i64 first (`ints()`).

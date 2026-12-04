@@ -38,6 +38,17 @@ impl Rng {
         }
         Value::List(ends.into(), Box::new(Value::u8(bytes)))
     }
+    /// Words of `shared` equal bytes and then 3 to 12 random letters.
+    fn text_shared(&mut self, n: usize, shared: usize) -> Value {
+        let (mut ends, mut bytes) = (Vec::with_capacity(n), Vec::new());
+        for _ in 0..n {
+            bytes.extend(std::iter::repeat_n(b'a', shared));
+            let len = 3 + self.next() % 10;
+            for _ in 0..len { bytes.push(b'a' + (self.next() % 26) as u8); }
+            ends.push(bytes.len());
+        }
+        Value::List(ends.into(), Box::new(Value::u8(bytes)))
+    }
 }
 
 fn main() {
@@ -58,19 +69,30 @@ fn main() {
         ("(Text, Text)", Value::Prod(vec![rng.text(n), rng.text(n)])),
         ("(Int, Text, Text)", Value::Prod(vec![rng.ints(n, n as u64 / 8), rng.text(n), rng.text(n)])),
         ("List<Int>", rng.int_lists(n)),
+        // Text sharing a 48-byte prefix: a pass per shared window, where corgi #166 skips the span.
+        ("Text, 48 shared", rng.text_shared(n, 48)),
         ("(Int, Text)", Value::Prod(vec![rng.ints(n, 100), rng.text(n)])),
     ];
+    // The same keys already sorted, which a sort should notice in one pass per column.
+    let sorted: Vec<(String, Value)> = cases.iter().filter(|(k, _)| matches!(*k, "Int" | "(Int, Int)" | "Text" | "List<Int>"))
+        .map(|(k, v)| (format!("{k}, sorted input"), corgi::arrange::gather(v, &corgi::arrange::sort_blocks(&[], v).0))).collect();
+    let cases: Vec<(String, Value)> = cases.into_iter().map(|(k, v)| (k.to_string(), v)).chain(sorted).collect();
     let labels: Vec<u64> = if seg == 0 { Vec::new() } else {
         let mut l = 0;
         (0..n).map(|_| { if rng.next().is_multiple_of(seg) { l += 1; } l }).collect()
     };
-    let mut ends: Vec<i64> = (1..labels.len()).filter(|&i| labels[i] != labels[i - 1]).map(|i| i as i64).collect();
-    ends.push(n as i64);
-    println!("segments: {}", ends.len());
+    // Flat takes segment ends where corgi takes labels; each side's conversion from the labels
+    // DDIR passes is inside its timing.
+    let ends_of = |labels: &[u64]| -> Vec<i64> {
+        let mut e: Vec<i64> = (1..labels.len()).filter(|&i| labels[i] != labels[i - 1]).map(|i| i as i64).collect();
+        e.push(n as i64);
+        e
+    };
+    println!("segments: {}", ends_of(&labels).len());
     println!("| key | rows | corgi ns/row | flat ns/row | flat / corgi | same order |\n|---|---:|---:|---:|---:|---|");
     let only = std::env::args().nth(3);
     for (name, v) in cases {
-        if only.as_deref().is_some_and(|k| k != name) { continue; }
+        if only.as_deref().is_some_and(|k| k != name.as_str()) { continue; }
         let (mut tc, mut tf) = (f64::MAX, f64::MAX);
         let (mut pc, mut pf) = (Vec::new(), Vec::new());
         for _ in 0..5 {
@@ -80,6 +102,7 @@ fn main() {
             let mut h = Heap::new();
             let x = to_flat(&mut h, &v);
             let t = Instant::now();
+            let ends = ends_of(&labels);
             pf = h.sort_rows(&x, Ends::Col(&ends)).0;
             tf = tf.min(t.elapsed().as_secs_f64());
         }
