@@ -29,6 +29,26 @@ macro_rules! with_words {
 mod foldhash;
 mod survey;
 
+/// The pairs of rows [`Heap::pairs_differ`] compares: pair `k` is rows `(k, k + 1)` of the node
+/// (neighbours, for group bounds), or `(a[k], b[k])`.
+#[derive(Clone, Copy)]
+pub(crate) enum Pairs<'p> {
+    Adjacent,
+    Explicit(&'p [usize], &'p [usize]),
+}
+
+impl Pairs<'_> {
+    #[inline]
+    fn a(&self, k: usize) -> usize { match self { Pairs::Adjacent => k, Pairs::Explicit(a, _) => a[k] } }
+    #[inline]
+    fn b(&self, k: usize) -> usize { match self { Pairs::Adjacent => k + 1, Pairs::Explicit(_, b) => b[k] } }
+}
+
+/// Marks `d[k]` where element `k + 1` of `s` differs from element `k`: one pass, no branch per row.
+fn mark<T: PartialEq>(d: &mut [u8], s: &[T]) {
+    for (d, w) in d.iter_mut().zip(s.windows(2)) { *d |= (w[0] != w[1]) as u8; }
+}
+
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
 pub enum OrderOp {
@@ -108,70 +128,93 @@ impl<'a> Heap<'a> {
     /// host's run boundaries (corgi's `group_bounds`), on rows sorted, or grouped (as by hash),
     /// so that equal rows are next to each other.
     ///
-    /// It needs equality only, not order. Leaves, products of them and lists of leaves are
-    /// compared a column at a time, each pass marking where a row differs from the one before,
-    /// with no lists of row pairs; other shapes compare the pairs of neighbours with `signs`.
+    /// It needs equality only, not order: see [`Heap::pairs_differ`].
     pub fn group_bounds(&mut self, v: &V) -> Vec<usize> {
         let n = self.hdrs[v.0].rows;
         if n == 0 { return Vec::new(); }
-        let mut differs = vec![0u8; n];
-        if !self.neighbours_differ(v.0, &mut differs) {
-            let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|i| (i - 1, i)).unzip();
-            let s = self.signs(v.0, v.0, &prev, &cur);
-            for (d, s) in differs[1..].iter_mut().zip(s) { *d = (s != 0) as u8; }
-        }
-        let mut ends: Vec<usize> = (1..n).filter(|&i| differs[i] != 0).collect();
+        let mut differs = vec![0u8; n - 1];
+        self.pairs_differ(v.0, Pairs::Adjacent, &mut differs);
+        let mut ends: Vec<usize> = (0..n - 1).filter(|&k| differs[k] != 0).map(|k| k + 1).collect();
         ends.push(n);
         ends
     }
 
-    /// Marks `differs[i]` where row `i` of node `n` differs from row `i - 1`, for the shapes that
-    /// compare a column at a time; `false` (with `differs` partly written) for the others.
-    fn neighbours_differ(&self, n: usize, differs: &mut [u8]) -> bool {
-        // Each pass ORs in whether element `i` differs from element `i - 1`: no branch per row.
-        fn mark<T: PartialEq>(d: &mut [u8], s: &[T]) {
-            for (d, w) in d[1..].iter_mut().zip(s.windows(2)) { *d |= (w[0] != w[1]) as u8; }
-        }
+    /// Marks `d[k]` where the two rows of pair `k` of node `n` differ, leaving it as it was where
+    /// they are equal. Equality only, a column at a time: a leaf compares its pairs in one pass;
+    /// a product, field by field; a sum, its tags, then each lane at the offsets of the pairs
+    /// still equal and of that tag; a list, its lengths, then rows of leaves as slices, and other
+    /// rows position by position over the pairs still equal, so a pair is read only up to its
+    /// first difference. A route maps its pairs through its positions. A miss (a row that does
+    /// not exist) reads as its type's default.
+    pub(crate) fn pairs_differ(&self, n: usize, pairs: Pairs, d: &mut [u8]) {
+        let (a, b) = (|k: usize| pairs.a(k), |k: usize| pairs.b(k));
         match self.hdrs[n].kind {
-            NodeKind::Leaf { col, .. } if col == NONE => true,
-            NodeKind::Leaf { col, .. } => {
-                match self.col(col) {
-                    ColRef::I64(s) => mark(differs, s),
-                    ColRef::U8(s) => mark(differs, s),
-                    // Floats are equal when their order keys are (so -0.0 is not 0.0, as in sort).
-                    ColRef::F64(s) => { for (d, w) in differs[1..].iter_mut().zip(s.windows(2)) { *d |= (crate::col::key(w[0]) != crate::col::key(w[1])) as u8; } }
-                    ColRef::Affine(f) => if f.b != 0 { differs[1..].fill(1) },
-                }
-                true
+            NodeKind::Select { base, positions } => {
+                let pos = self.positions(positions);
+                let at = |r: usize| if r == MISS || r >= pos.len() { MISS } else { let x = pos.int(r); if x < 0 { MISS } else { x as usize } };
+                let (na, nb): (Vec<usize>, Vec<usize>) = (0..d.len()).map(|k| (at(a(k)), at(b(k)))).unzip();
+                self.pairs_differ(base, Pairs::Explicit(&na, &nb), d);
             }
-            NodeKind::Prod { start, n: k } => (0..k).all(|i| self.neighbours_differ(self.kids[start + i], differs)),
+            NodeKind::Leaf { col, .. } if col == NONE => {}
+            NodeKind::Leaf { col, kind } => {
+                let c = self.col(col);
+                if let (Pairs::Adjacent, ColRef::I64(s)) = (pairs, c) { mark(d, s); return; }
+                if let (Pairs::Adjacent, ColRef::U8(s)) = (pairs, c) { mark(d, s); return; }
+                let zero = if kind == crate::col::Kind::F64 { crate::col::key(0.0) } else { 1 << 63 };
+                let len = c.len();
+                with_words!(c, |w| {
+                    let word = |r: usize| if r == MISS || r >= len { zero } else { w(r) };
+                    for (k, dk) in d.iter_mut().enumerate() { *dk |= (word(a(k)) != word(b(k))) as u8; }
+                });
+            }
+            NodeKind::Prod { start, n: f } => {
+                for i in 0..f { self.pairs_differ(self.kids[start + i], pairs, d); }
+            }
+            NodeKind::Sum { start, n: lanes, .. } => {
+                for (k, dk) in d.iter_mut().enumerate() { *dk |= (self.tag_at(n, a(k)) != self.tag_at(n, b(k))) as u8; }
+                let NodeKind::Sum { offs, .. } = self.hdrs[n].kind else { unreachable!() };
+                let offs = self.col(offs);
+                let off = |r: usize| if r == MISS || r >= offs.len() { MISS } else { offs.int(r) as usize };
+                for l in 0..lanes {
+                    let live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && self.tag_at(n, a(k)) == l).collect();
+                    if live.is_empty() { continue; }
+                    let (la, lb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (off(a(k)), off(b(k)))).unzip();
+                    let mut sub = vec![0u8; live.len()];
+                    self.pairs_differ(self.kids[start + l], Pairs::Explicit(&la, &lb), &mut sub);
+                    for (&k, s) in live.iter().zip(sub) { d[k] |= s; }
+                }
+            }
             NodeKind::List { elems, .. } => {
                 let e = self.ends(n);
-                let len = |r: usize| e.end(r) - e.start(r);
-                match self.hdrs[elems].kind {
-                    NodeKind::Leaf { col, .. } if col == NONE => {
-                        for (i, d) in differs.iter_mut().enumerate().skip(1) { *d |= (len(i) != len(i - 1)) as u8; }
-                        true
+                let span = |r: usize| if r == MISS || r >= e.rows() { (0, 0) } else { (e.start(r), e.end(r)) };
+                let len = |r: usize| { let (s, z) = span(r); z - s };
+                for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
+                if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
+                    // Rows of leaves of equal length: compared as two slices, or word by word.
+                    if col == NONE { return; }
+                    let c = self.col(col);
+                    let same = |x: (usize, usize), y: (usize, usize)| match c {
+                        ColRef::I64(s) => s[x.0..x.1] == s[y.0..y.1],
+                        ColRef::U8(s) => s[x.0..x.1] == s[y.0..y.1],
+                        _ => with_words!(c, |w| (x.0..x.1).map(w).eq((y.0..y.1).map(w))),
+                    };
+                    for (k, dk) in d.iter_mut().enumerate() {
+                        if *dk == 0 && !same(span(a(k)), span(b(k))) { *dk = 1; }
                     }
-                    NodeKind::Leaf { col, .. } => {
-                        // Lengths first, then the two rows as slices.
-                        fn rows<T: PartialEq>(d: &mut [u8], e: Ends, s: &[T]) {
-                            for (i, d) in d.iter_mut().enumerate().skip(1) {
-                                let (a, b) = (&s[e.start(i - 1)..e.end(i - 1)], &s[e.start(i)..e.end(i)]);
-                                *d |= (a != b) as u8;
-                            }
-                        }
-                        match self.col(col) {
-                            ColRef::I64(s) => rows(differs, e, s),
-                            ColRef::U8(s) => rows(differs, e, s),
-                            _ => return false,
-                        }
-                        true
-                    }
-                    _ => false,
+                    return;
+                }
+                // Rows of anything else: position by position over the pairs still equal.
+                let mut live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && len(a(k)) > 0).collect();
+                let mut p = 0;
+                while !live.is_empty() {
+                    let (pa, pb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (span(a(k)).0 + p, span(b(k)).0 + p)).unzip();
+                    let mut sub = vec![0u8; live.len()];
+                    self.pairs_differ(elems, Pairs::Explicit(&pa, &pb), &mut sub);
+                    for (&k, s) in live.iter().zip(&sub) { d[k] |= s; }
+                    p += 1;
+                    live.retain(|&k| d[k] == 0 && len(a(k)) > p);
                 }
             }
-            _ => false,
         }
     }
 
