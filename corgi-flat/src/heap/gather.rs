@@ -1,5 +1,6 @@
 //! The arena's one way to move data: [`Heap::gather`]. Row `i` of the result is row `offs[i]` of
-//! source `srcs[tags[i]]`; [`Heap::gather_spans`] moves runs of rows at once. A gather from one
+//! source `srcs[tags[i]]`; [`Heap::gather_spans`] moves runs of rows at once, each run a start and
+//! a length, where one length for every run ([`Lens::All`]) costs no more than the rows alone. A gather from one
 //! source that is not a leaf makes a route rather than a copy. Resolving a route is a gather, so
 //! routes and gather depend on each other, and both live in the arena's module.
 
@@ -26,6 +27,16 @@ impl<'a> Heap<'a> {
             }
         }
         self.gather_copy(srcs, tags, offs)
+    }
+
+    /// Runs of rows, as a copy: run `i` is `lens.at(i)` rows of source `srcs[tags[i]]` from row
+    /// `starts[i]`, the runs appended in order. Every run lies within its source's rows. Runs of one
+    /// row each (`Lens::All(1)`) are a gather by rows; a caller that holds ranges passes them as
+    /// they are, and leaves copy each as one slice.
+    pub fn gather_spans(&mut self, srcs: &[&V], tags: &[usize], starts: &[usize], lens: Lens) -> V {
+        assert_eq!(tags.len(), starts.len());
+        lens.check(starts.len());
+        V(per_source(srcs.len(), 0, |i| srcs[i].0, |ids| self.gather_runs(ids, tags, starts, lens)))
     }
 
     /// Rows `rows` of `src`: [`Heap::gather`] from one source.
@@ -94,11 +105,7 @@ impl<'a> Heap<'a> {
                 // Each picked row is a span of one row; lists gather spans, so that a row's
                 // elements are copied as one range at every level below.
                 let misses = tags.iter().zip(offs).any(|(&t, &o)| o >= self.hdrs[ids[t]].rows);
-                if !misses {
-                    let sa = offs.to_vec();
-                    let sz: Vec<usize> = offs.iter().map(|o| o + 1).collect();
-                    return self.gather_spans(ids, tags, &sa, &sz);
-                }
+                if !misses { return self.gather_runs(ids, tags, offs, Lens::All(1)); }
                 // With misses: a missed row is an empty list. Each row's elements are gathered as
                 // one span, and the row ends are built here.
                 let eids = self.elems_of_each(ids);
@@ -110,7 +117,7 @@ impl<'a> Heap<'a> {
                     let rs: Vec<usize> = at.iter().map(|&i| offs[i]).collect();
                     for (&i, sp) in at.iter().zip(self.spans_of(id, &rs)) { spans[i] = sp; }
                 }
-                let (mut et, mut ea, mut ez) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut et, mut ea, mut el) = (Vec::new(), Vec::new(), Vec::new());
                 let mut ends = Vec::with_capacity(rows);
                 let mut acc = 0i64;
                 for (i, (&t, &o)) in tags.iter().zip(offs).enumerate() {
@@ -118,12 +125,12 @@ impl<'a> Heap<'a> {
                         let (a, z) = spans[i];
                         et.push(t);
                         ea.push(a);
-                        ez.push(z);
+                        el.push(z - a);
                         acc += (z - a) as i64;
                     }
                     ends.push(acc);
                 }
-                let elems = self.gather_spans(&eids, &et, &ea, &ez);
+                let elems = self.gather_runs(&eids, &et, &ea, Lens::Each(&el));
                 let ends = self.push_col(Slot::Local(ColData::i64(ends)));
                 self.push(rows, NodeKind::List { ends, elems })
             }
@@ -181,17 +188,19 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// [`Heap::gather`] by spans: the result is rows `sa[i] .. sz[i]` of source `tags[i]`, for each
-    /// `i` in order. Leaves copy each span as one range; lists turn a span of rows into one span of
-    /// elements; sums, which route rows one at a time, expand their spans into rows.
-    pub(crate) fn gather_spans(&mut self, ids: &[usize], tags: &[usize], sa: &[usize], sz: &[usize]) -> usize {
-        // A route names its rows one at a time: spans over routed sources become rows, read
+    /// [`Heap::gather`] by runs: the result is `lens.at(i)` rows of source `tags[i]` from row
+    /// `starts[i]`, for each `i` in order. Leaves copy each run as one range; lists turn a run of
+    /// rows into one run of elements; sums, which route rows one at a time, expand their runs into
+    /// rows.
+    pub(crate) fn gather_runs(&mut self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens) -> usize {
+        // A route names its rows one at a time: runs over routed sources become rows, read
         // through the routes.
         if ids.iter().any(|&id| self.is_route(id)) {
-            let (rt, ro) = spans_as_rows(tags, sa, sz);
+            if let Lens::All(1) = lens { return self.gather_nodes(ids, tags, starts); }
+            let (rt, ro) = runs_as_rows(tags, starts, lens);
             return self.gather_nodes(ids, &rt, &ro);
         }
-        let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
+        let rows = lens.total(starts.len());
         match self.hdrs[ids[0]].kind {
             NodeKind::Select { .. } => unreachable!("sources were read through their routes above"),
             NodeKind::Leaf { kind, .. } => {
@@ -200,14 +209,14 @@ impl<'a> Heap<'a> {
                     if let Some(k) = self.const_int(&V(*src)) { return self.affine_leaf(Affine::constant(k, rows)).0; }
                 }
                 let Some(kind) = self.slice_kind(ids) else {
-                    let out = self.int_spans(ids, tags, sa, sz, rows);
+                    let out = self.int_runs(ids, tags, starts, lens, rows);
                     let col = self.push_col(Slot::Local(ColData::i64(out)));
                     return self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 });
                 };
                 let d = by_kind!(kind, T => {
                     let mut out: Vec<T> = Vec::with_capacity(rows);
                     self.with_leaves(ids, |c| c.get::<T>(), |srcs| {
-                        copy_spans(&mut out, srcs, tags, sa, sz);
+                        copy_runs(&mut out, srcs, tags, starts, lens);
                     });
                     ColData::new(out)
                 });
@@ -219,7 +228,7 @@ impl<'a> Heap<'a> {
                 let mut fids = Vec::new();
                 for f in 0..n {
                     self.kid_of_each(ids, f, &mut fids);
-                    let g = self.gather_spans(&fids, tags, sa, sz);
+                    let g = self.gather_runs(&fids, tags, starts, lens);
                     out.push(g);
                 }
                 let (start, n) = self.push_kids(out);
@@ -237,13 +246,13 @@ impl<'a> Heap<'a> {
                         _ => uniform = false,
                     }
                 }
-                let (mut ea, mut ez) = (Vec::with_capacity(tags.len()), Vec::with_capacity(tags.len()));
+                let (mut ea, mut el) = (Vec::with_capacity(tags.len()), Vec::with_capacity(tags.len()));
                 let mut ends = Vec::with_capacity(if uniform { 0 } else { rows });
                 // Each source's row ends, read once.
                 per_source(ids.len(), Ends::Col(&[]), |i| self.ends(ids[i]), |views| {
                     let mut acc = 0i64;
                     for i in 0..tags.len() {
-                        let (a, z) = (sa[i], sz[i]);
+                        let (a, z) = (starts[i], starts[i] + lens.at(i));
                         let e = views[tags[i]];
                         let (ra, rz) = if a == z { (0, 0) } else { (e.start(a), e.end(z - 1)) };
                         if !uniform {
@@ -255,10 +264,10 @@ impl<'a> Heap<'a> {
                         }
                         acc += (rz - ra) as i64;
                         ea.push(ra);
-                        ez.push(rz);
+                        el.push(rz - ra);
                     }
                 });
-                let elems = self.gather_spans(&eids, tags, &ea, &ez);
+                let elems = self.gather_runs(&eids, tags, &ea, Lens::Each(&el));
                 let ends = match (uniform, stride) {
                     (true, k) => self.push_affine(Affine::stride(k.unwrap_or(0), rows)),
                     _ => self.push_col(Slot::Local(ColData::i64(ends))),
@@ -266,8 +275,9 @@ impl<'a> Heap<'a> {
                 self.push(rows, NodeKind::List { ends, elems })
             }
             NodeKind::Sum { .. } => {
-                // A sum routes rows one at a time: expand the spans into rows.
-                let (rt, ro) = spans_as_rows(tags, sa, sz);
+                // A sum routes rows one at a time: expand the runs into rows.
+                if let Lens::All(1) = lens { return self.gather_nodes(ids, tags, starts); }
+                let (rt, ro) = runs_as_rows(tags, starts, lens);
                 self.gather_nodes(ids, &rt, &ro)
             }
         }
@@ -399,14 +409,14 @@ impl<'a> Heap<'a> {
         tags.iter().zip(offs).map(|(&t, &o)| { let c = cols[t]; if o < c.len() { c.int(o) } else { 0 } }).collect()
     }
 
-    /// Integer leaves `ids` read at spans `sa[i] .. sz[i]` of source `tags[i]`, appended in order
-    /// as `i64` (`rows` in all), each span at its source's storage: a slice of `i64` copied as one,
-    /// bytes widened, an affine column as `a + b * i`.
-    fn int_spans(&self, ids: &[usize], tags: &[usize], sa: &[usize], sz: &[usize], rows: usize) -> Vec<i64> {
+    /// Integer leaves `ids` read at runs of `lens.at(i)` rows from `starts[i]` of source `tags[i]`,
+    /// appended in order as `i64` (`rows` in all), each run at its source's storage: a slice of
+    /// `i64` copied as one, bytes widened, an affine column as `a + b * i`.
+    fn int_runs(&self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens, rows: usize) -> Vec<i64> {
         let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
         let mut out = Vec::with_capacity(rows);
         for i in 0..tags.len() {
-            let (a, z) = (sa[i], sz[i]);
+            let (a, z) = (starts[i], starts[i] + lens.at(i));
             match cols[tags[i]] {
                 ColRef::I64(s) => out.extend_from_slice(&s[a..z]),
                 ColRef::U8(s) => out.extend(s[a..z].iter().map(|&x| x as i64)),
@@ -452,24 +462,54 @@ fn per_source<T: Copy, R>(n: usize, fill: T, item: impl Fn(usize) -> T, f: impl 
     }
 }
 
-/// Spans `sa[i] .. sz[i]` of source `tags[i]`, as one (source, row) pair per row.
-fn spans_as_rows(tags: &[usize], sa: &[usize], sz: &[usize]) -> (Vec<usize>, Vec<usize>) {
-    let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
+/// The lengths of a gather's runs: one length for every run, or a length each. One length is
+/// the affine case, and holds no buffer; `All(1)` is a gather by rows.
+#[derive(Clone, Copy, Debug)]
+pub enum Lens<'s> {
+    All(usize),
+    Each(&'s [usize]),
+}
+
+impl Lens<'_> {
+    /// The length of run `i`.
+    #[inline]
+    pub fn at(&self, i: usize) -> usize {
+        match self { Lens::All(k) => *k, Lens::Each(l) => l[i] }
+    }
+    /// The rows of `runs` runs.
+    pub fn total(&self, runs: usize) -> usize {
+        match self { Lens::All(k) => k * runs, Lens::Each(l) => l.iter().sum() }
+    }
+    fn check(&self, runs: usize) {
+        if let Lens::Each(l) = self { assert_eq!(l.len(), runs); }
+    }
+}
+
+/// Runs of `lens.at(i)` rows from `starts[i]` of source `tags[i]`, as one (source, row) pair per
+/// row.
+fn runs_as_rows(tags: &[usize], starts: &[usize], lens: Lens) -> (Vec<usize>, Vec<usize>) {
+    let rows = lens.total(starts.len());
     let (mut rt, mut ro) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
     for i in 0..tags.len() {
-        rt.extend(std::iter::repeat_n(tags[i], sz[i] - sa[i]));
-        ro.extend(sa[i]..sz[i]);
+        let k = lens.at(i);
+        rt.extend(std::iter::repeat_n(tags[i], k));
+        ro.extend(starts[i]..starts[i] + k);
     }
     (rt, ro)
 }
 
-/// Spans `sa[i] .. sz[i]` of source `tags[i]`, appended in order. A short span is copied element
-/// by element: a `memcpy` call per span costs more than the copy for the spans of a few elements
-/// that appending enlisted values makes.
-fn copy_spans<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: &[S], tags: &[usize], sa: &[usize], sz: &[usize]) {
-    for i in 0..tags.len() {
-        let src = &srcs[tags[i]][sa[i]..sz[i]];
-        if src.len() <= 8 { for &x in src { out.push(x); } } else { out.extend_from_slice(src); }
+/// Runs of `lens.at(i)` elements from `starts[i]` of source `tags[i]`, appended in order. Runs of
+/// one element are read by index, from one source without reading the tags. A short run is copied
+/// element by element: a `memcpy` call per run costs more than the copy for the runs of a few
+/// elements that appending enlisted values makes.
+fn copy_runs<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: &[S], tags: &[usize], starts: &[usize], lens: Lens) {
+    match (lens, srcs) {
+        (Lens::All(1), [src]) => out.extend(starts.iter().map(|&o| src[o])),
+        (Lens::All(1), _) => out.extend(tags.iter().zip(starts).map(|(&t, &o)| srcs[t][o])),
+        _ => for i in 0..tags.len() {
+            let src = &srcs[tags[i]][starts[i]..starts[i] + lens.at(i)];
+            if src.len() <= 8 { for &x in src { out.push(x); } } else { out.extend_from_slice(src); }
+        },
     }
 }
 

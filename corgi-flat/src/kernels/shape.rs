@@ -4,7 +4,7 @@
 
 use crate::col::ColData;
 use crate::col::Affine;
-use crate::heap::{BoundsIn, Ends, Heap, NodeKind, Shape, TagsIn, V};
+use crate::heap::{BoundsIn, Ends, Heap, Lens, NodeKind, Shape, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -96,11 +96,8 @@ impl<'a> Heap<'a> {
         };
         let mut fields = Vec::with_capacity(n);
         for (&l, &e) in lists.iter().zip(&elems) {
-            let (sa, sz): (Vec<usize>, Vec<usize>) = {
-                let ends = self.ends(l);
-                (0..rows).map(|r| { let a = ends.start(r); (a, a + keep[r]) }).unzip()
-            };
-            fields.push(V(self.gather_spans(&[e], &vec![0; rows], &sa, &sz)));
+            let sa: Vec<usize> = { let ends = self.ends(l); (0..rows).map(|r| ends.start(r)).collect() };
+            fields.push(V(self.gather_runs(&[e], &vec![0; rows], &sa, Lens::Each(&keep))));
         }
         self.release(x);
         let p = self.prod(fields);
@@ -145,8 +142,8 @@ impl<'a> Heap<'a> {
         let pieces: Vec<usize> = (0..rows).map(|r| (ends.end(r) - ends.start(r)).checked_div(k).unwrap_or(0)).collect();
         let exact = (0..rows).all(|r| pieces[r] * k == ends.end(r) - ends.start(r));
         let elems = if exact { self.handle(e) } else {
-            let (sa, sz): (Vec<usize>, Vec<usize>) = (0..rows).map(|r| { let a = ends.start(r); (a, a + pieces[r] * k) }).unzip();
-            V(self.gather_spans(&[e], &vec![0; rows], &sa, &sz))
+            let (sa, sl): (Vec<usize>, Vec<usize>) = (0..rows).map(|r| (ends.start(r), pieces[r] * k)).unzip();
+            V(self.gather_runs(&[e], &vec![0; rows], &sa, Lens::Each(&sl)))
         };
         self.release(x);
         let total: usize = pieces.iter().sum();

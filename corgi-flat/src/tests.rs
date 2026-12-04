@@ -51,6 +51,31 @@ fn gather_matches_picks_across_sources() {
 }
 
 #[test]
+fn gather_by_runs_matches_gather_by_rows() {
+    use crate::heap::Lens;
+    let mut h = Heap::new();
+    let s0 = sample(&mut h, 1);
+    let s1 = sample(&mut h, 7);
+    // A route over `s0`, read through by the runs.
+    let r0 = h.gather(&[&s0], &[0, 0, 0, 0, 0], &[4, 3, 2, 1, 0]);
+    for srcs in [[&s0, &s1], [&r0, &s1]] {
+        // Runs of several lengths, empty ones among them, and runs of one row each.
+        let (tags, starts, lens) = ([1usize, 0, 1, 0, 0], [0usize, 2, 4, 0, 5], [3usize, 3, 1, 0, 0]);
+        let (rt, ro): (Vec<usize>, Vec<usize>) = (0..5).flat_map(|i| (starts[i]..starts[i] + lens[i]).map(move |o| (tags[i], o))).unzip();
+        let want = h.gather_copy(&srcs, &rt, &ro);
+        let got = h.gather_spans(&srcs, &tags, &starts, Lens::Each(&lens));
+        assert_eq!(h.plain(&got), h.plain(&want));
+        let got = h.gather_spans(&srcs, &rt, &ro, Lens::All(1));
+        assert_eq!(h.plain(&got), h.plain(&want));
+        // One length for every run.
+        let (rt, ro): (Vec<usize>, Vec<usize>) = [(0usize, 0usize), (1, 3), (0, 1)].iter().flat_map(|&(t, a)| (a..a + 2).map(move |o| (t, o))).unzip();
+        let want = h.gather_copy(&srcs, &rt, &ro);
+        let got = h.gather_spans(&srcs, &[0, 1, 0], &[0, 3, 1], Lens::All(2));
+        assert_eq!(h.plain(&got), h.plain(&want));
+    }
+}
+
+#[test]
 fn gather_of_one_lane_keeps_constant_tags_and_strides() {
     let mut h = Heap::new();
     let e = ints(&mut h, &[1, 2, 3, 4, 5, 6]);

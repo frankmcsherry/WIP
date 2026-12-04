@@ -24,6 +24,7 @@
 //! `Arc::get_mut` on leaves, moved to the header counts.
 
 mod gather;
+pub use gather::Lens;
 mod routes;
 pub(crate) mod path;
 

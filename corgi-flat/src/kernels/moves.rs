@@ -4,7 +4,7 @@
 //! positions into a list of leaves.
 
 use crate::col::{ColData, ColRef};
-use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
+use crate::heap::{Ends, Heap, Lens, NodeKind, TagsIn, MISS, NONE, V};
 use crate::with_int_slice;
 
 /// The family's ops, as programs name them.
@@ -79,19 +79,19 @@ impl<'a> Heap<'a> {
         }
         let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
         let spans = rows * n;
-        let (mut tags, mut sa, mut sz, mut out) = (Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(rows));
+        let (mut tags, mut sa, mut sl, mut out) = (Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(spans), Vec::with_capacity(rows));
         let mut acc = 0;
         for r in 0..rows {
             for (f, e) in ends.iter().enumerate() {
                 let (a, z) = (e.start(r), e.end(r));
                 tags.push(f);
                 sa.push(a);
-                sz.push(z);
+                sl.push(z - a);
                 acc += z - a;
             }
             out.push(acc);
         }
-        let g = self.gather_spans(&elems, &tags, &sa, &sz);
+        let g = self.gather_runs(&elems, &tags, &sa, Lens::Each(&sl));
         self.release(x);
         self.list_with(out, V(g))
     }
@@ -199,8 +199,8 @@ impl<'a> Heap<'a> {
         let out: Vec<usize> = ranges.iter().map(|&(a, z)| { total += (z - a) as usize; total }).collect();
         let inside = ranges.iter().zip(&rows).all(|(&(a, z), &(s, t))| a >= 0 && z as usize <= t - s);
         let g = if inside {
-            let (sa, sz): (Vec<usize>, Vec<usize>) = ranges.iter().zip(&rows).map(|(&(a, z), &(s, _))| (s + a as usize, s + z as usize)).unzip();
-            V(self.gather_spans(&[e], &vec![0; sa.len()], &sa, &sz))
+            let (sa, sl): (Vec<usize>, Vec<usize>) = ranges.iter().zip(&rows).map(|(&(a, z), &(s, _))| (s + a as usize, (z - a) as usize)).unzip();
+            V(self.gather_runs(&[e], &vec![0; sa.len()], &sa, Lens::Each(&sl)))
         } else {
             let mut at = Vec::with_capacity(total);
             for (&(a, z), &(s, t)) in ranges.iter().zip(&rows) {
