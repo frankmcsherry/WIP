@@ -84,11 +84,7 @@ impl<'a> Heap<'a> {
                 let mut out = Vec::new();
                 let mut fids = Vec::new();
                 for f in 0..n {
-                    fids.clear();
-                    for &s in ids {
-                        let NodeKind::Prod { start, .. } = self.hdrs[s].kind else { panic!("gather: shape mismatch") };
-                        fids.push(self.kids[start + f]);
-                    }
+                    self.kid_of_each(ids, f, &mut fids);
                     let g = self.gather_nodes(&fids, tags, offs);
                     out.push(g);
                 }
@@ -106,10 +102,7 @@ impl<'a> Heap<'a> {
                 }
                 // With misses: a missed row is an empty list. Each row's elements are gathered as
                 // one span, and the row ends are built here.
-                let eids: Vec<usize> = ids.iter().map(|&s| match self.hdrs[s].kind {
-                    NodeKind::List { elems, .. } => elems,
-                    _ => panic!("gather: shape mismatch"),
-                }).collect();
+                let eids = self.elems_of_each(ids);
                 // Each source's picks demuxed, and their spans read with its ends matched once.
                 let mut spans = vec![(0, 0); rows];
                 for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
@@ -168,11 +161,7 @@ impl<'a> Heap<'a> {
                 let mut out = Vec::new();
                 let mut lids = Vec::new();
                 for l in 0..n {
-                    lids.clear();
-                    for &s in ids {
-                        let NodeKind::Sum { start, .. } = self.hdrs[s].kind else { panic!("gather: shape mismatch") };
-                        lids.push(self.kids[start + l]);
-                    }
+                    self.kid_of_each(ids, l, &mut lids);
                     let (a, z) = (starts[l], starts[l + 1]);
                     let g = self.gather_nodes(&lids, &ptags[a..z], &poffs[a..z]);
                     out.push(g);
@@ -230,11 +219,7 @@ impl<'a> Heap<'a> {
                 let mut out = Vec::new();
                 let mut fids = Vec::new();
                 for f in 0..n {
-                    fids.clear();
-                    for &s in ids {
-                        let NodeKind::Prod { start, .. } = self.hdrs[s].kind else { panic!("gather: shape mismatch") };
-                        fids.push(self.kids[start + f]);
-                    }
+                    self.kid_of_each(ids, f, &mut fids);
                     let g = self.gather_spans(&fids, tags, sa, sz);
                     out.push(g);
                 }
@@ -242,10 +227,7 @@ impl<'a> Heap<'a> {
                 self.push(rows, NodeKind::Prod { start, n })
             }
             NodeKind::List { .. } => {
-                let eids: Vec<usize> = ids.iter().map(|&s| match self.hdrs[s].kind {
-                    NodeKind::List { elems, .. } => elems,
-                    _ => panic!("gather: shape mismatch"),
-                }).collect();
+                let eids = self.elems_of_each(ids);
                 // Rows of one length `k` in every source (ignoring empty sources) stay so.
                 let mut stride: Option<i64> = None;
                 let mut uniform = true;
@@ -299,6 +281,26 @@ impl<'a> Heap<'a> {
                 self.gather_nodes(ids, &rt, &ro)
             }
         }
+    }
+
+    /// Child `i` of each source in `ids`, all products or all sums, into `out`.
+    fn kid_of_each(&self, ids: &[usize], i: usize, out: &mut Vec<usize>) {
+        out.clear();
+        for &s in ids {
+            let start = match (self.hdrs[ids[0]].kind, self.hdrs[s].kind) {
+                (NodeKind::Prod { .. }, NodeKind::Prod { start, .. }) | (NodeKind::Sum { .. }, NodeKind::Sum { start, .. }) => start,
+                _ => panic!("gather: shape mismatch"),
+            };
+            out.push(self.kids[start + i]);
+        }
+    }
+
+    /// The elements node of each source in `ids`, all lists.
+    fn elems_of_each(&self, ids: &[usize]) -> Vec<usize> {
+        ids.iter().map(|&s| match self.hdrs[s].kind {
+            NodeKind::List { elems, .. } => elems,
+            _ => panic!("gather: shape mismatch"),
+        }).collect()
     }
 
     /// Call `f` with the leaves of `ids` as slices: on the stack for up to 16 sources.
