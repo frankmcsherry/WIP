@@ -8,7 +8,7 @@
 //! - [`moves`]: moving rows.
 //! - [`wise`]: element by element, and structural comparison.
 //! - [`rows`]: per list row.
-//! - [`order`]: sorting, runs, search, the content hash.
+//! - [`order`]: sorting, runs, search, the content hash, keyed reductions (`scatter`).
 //! - [`bodies`]: running a program body: map, match, and the round engine for fold.
 
 pub mod shape;

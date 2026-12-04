@@ -28,6 +28,7 @@ macro_rules! with_words {
 }
 
 mod foldhash;
+mod scatter;
 mod survey;
 
 /// The pairs of rows [`Heap::pairs_differ`] compares: pair `k` is rows `(k, k + 1)` of the node
@@ -57,6 +58,8 @@ pub enum OrderOp {
     SortLimit(usize),
     Adjacent,
     Find,
+    /// `(keys, values)` → each row's `(key, total)` per distinct key (corgi's `scatter_<op>`).
+    Scatter(crate::kernels::rows::Red),
     Hash,
 }
 
@@ -79,6 +82,7 @@ impl<'a> Heap<'a> {
             OrderOp::SortLimit(k) => self.sort_limit(x, *k),
             OrderOp::Adjacent => self.adjacent(x),
             OrderOp::Find => self.find(x),
+            OrderOp::Scatter(r) => self.scatter(x, *r),
             OrderOp::Hash => self.hash_rows(x),
         }
     }
