@@ -36,15 +36,8 @@ impl<'a> Heap<'a> {
     /// [`Heap::gather`] as a copy, never a route: for a caller that will read every row it
     /// gathers, such as a fold's state, where a route would only be resolved at once.
     pub fn gather_copy(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
-        // The sources' header indices: on the stack for up to 16 sources.
-        if srcs.len() <= 16 {
-            let mut ids = [0usize; 16];
-            for (i, v) in srcs.iter().enumerate() { ids[i] = v.0; }
-            V(self.gather_nodes(&ids[..srcs.len()], tags, offs))
-        } else {
-            let ids: Vec<usize> = srcs.iter().map(|v| v.0).collect();
-            V(self.gather_nodes(&ids, tags, offs))
-        }
+        // The sources' header indices.
+        V(per_source(srcs.len(), 0, |i| srcs[i].0, |ids| self.gather_nodes(ids, tags, offs)))
     }
 
     pub(crate) fn gather_nodes(&mut self, ids: &[usize], tags: &[usize], offs: &[usize]) -> usize {
@@ -246,17 +239,8 @@ impl<'a> Heap<'a> {
                 }
                 let (mut ea, mut ez) = (Vec::with_capacity(tags.len()), Vec::with_capacity(tags.len()));
                 let mut ends = Vec::with_capacity(if uniform { 0 } else { rows });
-                {
-                    // Each source's row ends, read once.
-                    let mut views: [Ends; 16] = [Ends::Col(&[]); 16];
-                    let mut many = Vec::new();
-                    let views: &[Ends] = if ids.len() <= 16 {
-                        for (i, &s) in ids.iter().enumerate() { views[i] = self.ends(s); }
-                        &views[..ids.len()]
-                    } else {
-                        many.extend(ids.iter().map(|&s| self.ends(s)));
-                        &many
-                    };
+                // Each source's row ends, read once.
+                per_source(ids.len(), Ends::Col(&[]), |i| self.ends(ids[i]), |views| {
                     let mut acc = 0i64;
                     for i in 0..tags.len() {
                         let (a, z) = (sa[i], sz[i]);
@@ -273,7 +257,7 @@ impl<'a> Heap<'a> {
                         ea.push(ra);
                         ez.push(rz);
                     }
-                }
+                });
                 let elems = self.gather_spans(&eids, tags, &ea, &ez);
                 let ends = match (uniform, stride) {
                     (true, k) => self.push_affine(Affine::stride(k.unwrap_or(0) as usize, rows)),
@@ -309,7 +293,7 @@ impl<'a> Heap<'a> {
         }).collect()
     }
 
-    /// Call `f` with the leaves of `ids` as slices: on the stack for up to 16 sources.
+    /// Call `f` with the leaves of `ids` as slices.
     fn with_leaves<'s, T: 's>(&'s self, ids: &[usize], get: impl Fn(ColRef<'s>) -> &'s [T], f: impl FnOnce(&[&'s [T]])) {
         let slice = |id: usize| -> &'s [T] {
             match self.hdrs[id].kind {
@@ -317,14 +301,7 @@ impl<'a> Heap<'a> {
                 _ => panic!("gather: shape mismatch"),
             }
         };
-        if ids.len() <= 16 {
-            let mut arr: [&'s [T]; 16] = [&[]; 16];
-            for (i, &id) in ids.iter().enumerate() { arr[i] = slice(id); }
-            f(&arr[..ids.len()]);
-        } else {
-            let v: Vec<&'s [T]> = ids.iter().map(|&id| slice(id)).collect();
-            f(&v);
-        }
+        per_source::<&[T], _>(ids.len(), &[], |i| slice(ids[i]), f)
     }
 
     /// The first `n` rows of `v`, consuming it. In place where `v` is held alone, down to its
@@ -459,6 +436,19 @@ impl<'a> Heap<'a> {
             with_ints!(p, |q| for i in picks { let o = offs[i]; out[i] = if o < len { q(o) as usize } else { MISS }; });
         }
         (bases, out)
+    }
+}
+
+/// `f` of each source's `item(i)`, for `i < n`: on the stack for up to 16 sources, so that a
+/// gather from few sources allocates nothing for them.
+fn per_source<T: Copy, R>(n: usize, fill: T, item: impl Fn(usize) -> T, f: impl FnOnce(&[T]) -> R) -> R {
+    if n <= 16 {
+        let mut on_stack = [fill; 16];
+        for (i, slot) in on_stack[..n].iter_mut().enumerate() { *slot = item(i); }
+        f(&on_stack[..n])
+    } else {
+        let many: Vec<T> = (0..n).map(item).collect();
+        f(&many)
     }
 }
 
