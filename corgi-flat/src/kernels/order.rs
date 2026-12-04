@@ -11,6 +11,7 @@
 use crate::col::ColData;
 use crate::heap::path::Path;
 use crate::heap::{Ends, Heap, NodeKind, MISS, V};
+use sort::{Prune, Ties};
 
 /// Bind `$w` to the order word of a leaf column's element (integers at either width compare as
 /// integers), and evaluate `$body`: the storage is matched once, outside any loop.
@@ -73,6 +74,14 @@ impl<'a> Heap<'a> {
     /// where each run of equal rows starts (every segment starts one), and with `emit` the sorted
     /// rows themselves, as the sort produced them.
     pub(crate) fn sort_within(&mut self, n: usize, ends: &Ends, emit: bool) -> (Vec<usize>, Vec<bool>, Option<V>) {
+        self.sort_limited(n, ends, emit, None)
+    }
+
+    /// [`Heap::sort_within`], and with `limit` only each segment's first `limit` positions in
+    /// order: a run that starts at or past `limit` in its segment holds none of them, so it is
+    /// dropped from the work set as soon as a column forms it, and later columns never read it.
+    /// The positions past `limit` hold that segment's other rows in no particular order.
+    pub(crate) fn sort_limited(&mut self, n: usize, ends: &Ends, emit: bool, limit: Option<usize>) -> (Vec<usize>, Vec<bool>, Option<V>) {
         // A position's label is where its run starts: each segment holding rows is a run, and
         // those of more than one row are what the sort is given.
         let m = ends.total();
@@ -81,7 +90,16 @@ impl<'a> Heap<'a> {
         for z in ends.iter() { if z > a + 1 { ties.push((a, z)); } a = a.max(z); }
         let mut labels: Vec<u64> = (0..m as u64).collect();
         let mut index: Vec<usize> = (0..m).collect();
-        let (_, sorted) = self.sort_emit(n, &mut labels, &mut index, ties, emit, true);
+        // Each position's segment start, for the limit's test of where a run starts.
+        let seg: Vec<usize> = if limit.is_some() {
+            let (mut out, mut a) = (Vec::with_capacity(m), 0);
+            for z in ends.iter() { out.extend(std::iter::repeat_n(a, z.saturating_sub(a))); a = a.max(z); }
+            out
+        } else { Vec::new() };
+        let prune = |ties: Ties| -> Ties { let k = limit.unwrap(); ties.into_iter().filter(|&(lo, _)| lo - seg[lo] < k).collect() };
+        let keep: Prune = if limit.is_some() { Some(&prune) } else { None };
+        let ties = match keep { Some(f) => f(ties), None => ties };
+        let (_, sorted) = self.sort_at(n, None, keep, &mut labels, &mut index, ties, emit, true);
         let starts = (0..m).map(|q| labels[q] as usize == q).collect();
         (index, starts, sorted)
     }
@@ -138,19 +156,23 @@ impl<'a> Heap<'a> {
     /// Each row's first `k` elements in sorted order.
     pub fn sort_limit(&mut self, x: V, k: usize) -> V {
         let e = self.elems_of(x.0);
-        let (_, _, sorted) = self.sort_by_key(x.0, e);
-        // The sort keeps each row's elements in the row's place, so a row's first k sorted
-        // elements are the first k positions of its span of the sorted elements.
-        let ends = self.ends(x.0);
-        let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.rows()));
+        // Each row's elements sorted in place, only as far as its first k need: runs past them
+        // are dropped as the sort forms them (see `sort_limited`). The sort keeps each row's
+        // elements in the row's place, so a row's first k sorted elements are the first k
+        // positions of its span, and only those are gathered.
+        let ends: Vec<i64> = self.ends(x.0).iter().map(|z| z as i64).collect();
+        let (perm, _, _) = self.sort_limited(e, &Ends::Col(&ends), false, Some(k));
+        let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
         let mut a = 0;
-        for z in ends.iter() {
-            keep.extend(a..(a + k).min(z));
+        for &z in &ends {
+            let z = z as usize;
+            keep.extend(perm[a..(a + k).min(z)].iter().copied());
             out.push(keep.len());
             a = z;
         }
-        let g = self.gather(&[&sorted], &vec![0; keep.len()], &keep);
-        self.release(sorted);
+        let h = self.handle(e);
+        let g = self.gather(&[&h], &vec![0; keep.len()], &keep);
+        self.release(h);
         self.release(x);
         self.list_with(out, g)
     }
@@ -252,6 +274,10 @@ mod sort {
     /// each run sorts on its own, so nothing needs them ascending.
     pub(super) type Ties = Vec<(usize, usize)>;
 
+    /// Drops the runs that a sort limit makes moot (see [`Heap::sort_limited`]): applied to the
+    /// runs each column leaves, at the top only, where runs are in the positions the limit counts.
+    pub(crate) type Prune<'p> = Option<&'p dyn Fn(Ties) -> Ties>;
+
     /// The rows the entries of `index` name: entry `i` is row `at[i]` of the node, or with `None`
     /// row `i` itself (the top, where the positions are every row).
     type At<'r> = Option<&'r [usize]>;
@@ -266,23 +292,20 @@ mod sort {
         /// Sort the positions of node `n` within the runs `ties`, its entries naming rows through
         /// `at` (see the module).
         pub(super) fn sort_node(&mut self, n: usize, at: At, labels: &mut [u64], index: &mut [usize], ties: Ties) -> Ties {
-            self.sort_at(n, at, labels, index, ties, false, false).0
+            self.sort_at(n, at, None, labels, index, ties, false, false).0
         }
 
         /// [`Heap::sort_node`], and with `emit` the rows at the sorted positions as a new node
         /// (count 1). A leaf's column comes out of its sort, from the words it sorted by, and a
         /// product's fields out of theirs; a field the sort did not reach, and a sum or a list of
-        /// more than one element per row, are gathered by the final positions.
+        /// more than one element per row, are gathered by the final positions. Only the top
+        /// emits, where `at` is `None`.
         ///
         /// With `last`, no column follows: the runs left need not be found, and come back empty.
-        pub(super) fn sort_emit(&mut self, n: usize, labels: &mut [u64], index: &mut [usize], ties: Ties, emit: bool, last: bool) -> (Ties, Option<V>) {
-            self.sort_at(n, None, labels, index, ties, emit, last)
-        }
-
-        /// [`Heap::sort_emit`], the entries of `index` naming rows through `at`. Only the top
-        /// emits, where `at` is `None`.
+        /// With `keep`, the runs each column leaves pass through it first (a sort limit's
+        /// pruning; see [`Heap::sort_limited`]).
         #[allow(clippy::too_many_arguments)]
-        fn sort_at(&mut self, n: usize, at: At, labels: &mut [u64], index: &mut [usize], ties: Ties, emit: bool, last: bool) -> (Ties, Option<V>) {
+        pub(super) fn sort_at(&mut self, n: usize, at: At, keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, emit: bool, last: bool) -> (Ties, Option<V>) {
             debug_assert!(!emit || at.is_none());
             if ties.is_empty() { return (ties, emit.then(|| self.rows_at(n, index))); }
             self.flat_node(n);
@@ -297,18 +320,18 @@ mod sort {
                     // A product orders as the sequence of its fields with nested products spread out.
                     let mut kids = Vec::new();
                     self.fields(n, &mut kids);
-                    let (ties, fields) = self.sort_prod(&kids, at, labels, index, ties, emit, last);
+                    let (ties, fields) = self.sort_prod(&kids, at, keep, labels, index, ties, emit, last);
                     (ties, emit.then(|| self.rebuild(n, &mut fields.into_iter())))
                 }
-                NodeKind::Sum { .. } => { let ties = self.sort_sum(n, at, labels, index, ties); (ties, emit.then(|| self.rows_at(n, index))) }
+                NodeKind::Sum { .. } => { let ties = self.sort_sum(n, at, keep, labels, index, ties); (ties, emit.then(|| self.rows_at(n, index))) }
                 NodeKind::List { elems, .. } => {
                     if matches!(self.ends(n), Ends::Affine(f) if f.a == 1 && f.b == 1) {
                         // Row `r` is element `r`: the rows sort, and come out, as their elements.
                         let rows = index.len();
-                        let (ties, sorted) = self.sort_at(elems, at, labels, index, ties, emit, last);
+                        let (ties, sorted) = self.sort_at(elems, at, keep, labels, index, ties, emit, last);
                         return (ties, sorted.map(|e| self.list(BoundsIn::Stride { k: 1, rows }, e)));
                     }
-                    let ties = self.sort_list(n, elems, at, labels, index, ties, last);
+                    let ties = self.sort_list(n, elems, at, keep, labels, index, ties, last);
                     (ties, emit.then(|| self.rows_at(n, index)))
                 }
                 NodeKind::Select { .. } => unreachable!("resolved above"),
@@ -350,7 +373,7 @@ mod sort {
             let m = self.hdrs[n].rows;
             let (mut labels, mut index) = ((0..m as u64).collect::<Vec<_>>(), (0..m).collect::<Vec<_>>());
             let ties = if m > 1 { vec![(0, m)] } else { Vec::new() };
-            self.sort_emit(n, &mut labels, &mut index, ties, false, true);
+            self.sort_at(n, None, None, &mut labels, &mut index, ties, false, true);
             let (mut ranks, mut rank) = (vec![0; m], 0);
             for q in 0..m {
                 if q > 0 && labels[q] as usize == q { rank += 1; }
@@ -399,7 +422,7 @@ mod sort {
         /// sorted, since later fields move positions only among rows equal on it; fields left
         /// when nothing is tied are gathered by the final positions.
         #[allow(clippy::too_many_arguments)]
-        fn sort_prod(&mut self, kids: &[usize], at: At, labels: &mut [u64], index: &mut [usize], mut ties: Ties, emit: bool, last: bool) -> (Ties, Vec<V>) {
+        fn sort_prod(&mut self, kids: &[usize], at: At, keep: Prune, labels: &mut [u64], index: &mut [usize], mut ties: Ties, emit: bool, last: bool) -> (Ties, Vec<V>) {
             let mut out: Vec<V> = Vec::new();
             // A product of no fields (unit) has all its rows equal: each run stays whole.
             if kids.is_empty() { label_runs(labels, &ties); }
@@ -408,7 +431,7 @@ mod sort {
                 match self.packed(&kids[i..], at, index) {
                     Some((words, fields)) => {
                         let mut sorted = emit.then(Vec::new);
-                        ties = by_words(labels, index, &ties, last && i + fields.len() == kids.len(), |q, _| words[q], sorted.as_mut());
+                        ties = prune(keep, by_words(labels, index, &ties, last && i + fields.len() == kids.len(), |q, _| words[q], sorted.as_mut()));
                         if let Some(sorted) = sorted {
                             // Each field's words back out of the packed words, most significant first.
                             let mut shift = 64;
@@ -427,8 +450,8 @@ mod sort {
                         i += fields.len();
                     }
                     None => {
-                        let (t, v) = self.sort_at(kids[i], at, labels, index, ties, emit, last && i + 1 == kids.len());
-                        ties = t;
+                        let (t, v) = self.sort_at(kids[i], at, keep, labels, index, ties, emit, last && i + 1 == kids.len());
+                        ties = prune(keep, t);
                         out.extend(v);
                         i += 1;
                     }
@@ -479,12 +502,12 @@ mod sort {
 
         /// A sum: by tag, and then each lane within the runs whose rows carry its tag, through
         /// the rows' offsets into the lane.
-        fn sort_sum(&mut self, n: usize, at: At, labels: &mut [u64], index: &mut [usize], ties: Ties) -> Ties {
+        fn sort_sum(&mut self, n: usize, at: At, keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties) -> Ties {
             let NodeKind::Sum { start, n: k, .. } = self.hdrs[n].kind else { unreachable!() };
             // The tag and lane offset at each entry: at the top every row's, otherwise those of
             // the rows `at` names, read there only.
             let (tags, offs) = match at { None => self.tag_columns(n), Some(at) => self.lanes_of(n, at) };
-            let ties = by_words(labels, index, &ties, false, |_, i| tags[i] as u64, None);
+            let ties = prune(keep, by_words(labels, index, &ties, false, |_, i| tags[i] as u64, None));
             // Every run now holds one tag: each lane sorts the runs of its tag.
             let mut lanes: Vec<Ties> = vec![Vec::new(); k];
             for &(lo, hi) in &ties { lanes[tags[index[lo]]].push((lo, hi)); }
@@ -498,26 +521,27 @@ mod sort {
         }
 
         /// A list, lexicographically, a row that is a prefix of another first (rows of one element
-        /// sort as their elements; see [`Heap::sort_emit`]). Rows of leaves compare as slices; other
+        /// sort as their elements; see [`Heap::sort_at`]). Rows of leaves compare as slices; other
         /// rows one element position at a time.
         #[allow(clippy::too_many_arguments)]
-        fn sort_list(&mut self, n: usize, elems: usize, at: At, labels: &mut [u64], index: &mut [usize], ties: Ties, last: bool) -> Ties {
+        fn sort_list(&mut self, n: usize, elems: usize, at: At, keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, last: bool) -> Ties {
             // Each entry's span of elements: at the top every row's, from the ends, otherwise those
             // of the rows `at` names, read there only.
             match at {
                 None => {
                     let ends = self.ends(n).to_vec();
-                    self.sort_spans(elems, |r| (if r == 0 { 0 } else { ends[r - 1] }, ends[r]), labels, index, ties, last)
+                    self.sort_spans(elems, |r| (if r == 0 { 0 } else { ends[r - 1] }, ends[r]), keep, labels, index, ties, last)
                 }
                 Some(at) => {
                     let spans = self.spans_of(n, at);
-                    self.sort_spans(elems, |i| spans[i], labels, index, ties, last)
+                    self.sort_spans(elems, |i| spans[i], keep, labels, index, ties, last)
                 }
             }
         }
 
         /// [`Heap::sort_list`], with `span(i)` the elements of node `elems` in the row entry `i` names.
-        fn sort_spans(&mut self, elems: usize, span: impl Fn(usize) -> (usize, usize), labels: &mut [u64], index: &mut [usize], ties: Ties, last: bool) -> Ties {
+        #[allow(clippy::too_many_arguments)]
+        fn sort_spans(&mut self, elems: usize, span: impl Fn(usize) -> (usize, usize), keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, last: bool) -> Ties {
             let len = |i: usize| { let (a, z) = span(i); z - a };
             // Elements of one value decide nothing: rows order by their lengths.
             if self.one_value(elems) { return by_words(labels, index, &ties, last, |_, i| len(i) as u64, None); }
@@ -528,7 +552,7 @@ mod sort {
                     ColRef::U8(s) => {
                         let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
                         while !active.is_empty() {
-                            active = by_words(labels, index, &active, false, |_, i| { let (a, z) = span(i); window_key(&s[(a + p).min(z)..z]) }, None);
+                            active = prune(keep, by_words(labels, index, &active, false, |_, i| { let (a, z) = span(i); window_key(&s[(a + p).min(z)..z]) }, None));
                             p += WINDOW;
                             // A run's rows agree on everything so far: they all go on, or all end here.
                             let (go, end): (Ties, Ties) = active.into_iter().partition(|&(lo, _)| len(index[lo]) > p);
@@ -537,9 +561,9 @@ mod sort {
                         }
                         done
                     }
-                    ColRef::I64(s) => by_elements(labels, index, ties, &len, &span, |e| s[e] as u64 ^ SIGN),
-                    ColRef::F64(s) => by_elements(labels, index, ties, &len, &span, |e| key(s[e])),
-                    ColRef::Affine(f) => by_elements(labels, index, ties, &len, &span, |e| f.at(e) as u64 ^ SIGN),
+                    ColRef::I64(s) => by_elements(keep, labels, index, ties, &len, &span, |e| s[e] as u64 ^ SIGN),
+                    ColRef::F64(s) => by_elements(keep, labels, index, ties, &len, &span, |e| key(s[e])),
+                    ColRef::Affine(f) => by_elements(keep, labels, index, ties, &len, &span, |e| f.at(e) as u64 ^ SIGN),
                 },
                 _ => {
                     let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
@@ -548,7 +572,7 @@ mod sort {
                         let runs = by_words(labels, index, &active, false, |_, i| (len(i) > p) as u64, None);
                         let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(index[lo]) > p);
                         done.extend(end);
-                        active = if go.is_empty() { go } else { self.sort_runs(elems, &go, |i| span(i).0 + p, labels, index) };
+                        active = if go.is_empty() { go } else { prune(keep, self.sort_runs(elems, &go, |i| span(i).0 + p, labels, index)) };
                         p += 1;
                     }
                     done
@@ -609,16 +633,22 @@ mod sort {
     /// Rows of leaves, lexicographically, one element position at a time over the runs still
     /// tied: rows that end at the position first, then the others by their element there,
     /// `word(e)` for element `e`.
-    fn by_elements(labels: &mut [u64], index: &mut [usize], ties: Ties, len: &impl Fn(usize) -> usize, span: &impl Fn(usize) -> (usize, usize), word: impl Fn(usize) -> u64) -> Ties {
+    #[allow(clippy::too_many_arguments)]
+    fn by_elements(keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, len: &impl Fn(usize) -> usize, span: &impl Fn(usize) -> (usize, usize), word: impl Fn(usize) -> u64) -> Ties {
         let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
         while !active.is_empty() {
             let runs = by_words(labels, index, &active, false, |_, r| (len(r) > p) as u64, None);
             let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(index[lo]) > p);
             done.extend(end);
-            active = by_words(labels, index, &go, false, |_, r| word(span(r).0 + p), None);
+            active = prune(keep, by_words(labels, index, &go, false, |_, r| word(span(r).0 + p), None));
             p += 1;
         }
         done
+    }
+
+    /// The runs `ties` less those `keep` drops.
+    fn prune(keep: Prune, ties: Ties) -> Ties {
+        match keep { Some(f) => f(ties), None => ties }
     }
 
     /// Label each of `runs` as one run: each position's label its run's start.

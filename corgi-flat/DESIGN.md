@@ -37,7 +37,7 @@ Consequences:
 | op | bound | notes |
 |---|---|---|
 | sort within segments | `O(n + D)` word operations | Already-sorted input should cost one pass per level, which is a constant-factor goal, not part of the bound. |
-| sort limit, `k` per row | as sort, over the rows still in play | A level reads only the rows it has not yet settled. |
+| sort limit, `k` per row | as sort, over the rows still in play | A run that starts at or past `k` in its segment leaves the work set as soon as a column forms it; only the kept positions are gathered. |
 | group bounds | `O(n + C)`, `C` the elements compared between neighbours | One batched comparison of neighbours. |
 | survey | `O(R log(n + m) + C)` per level, `C` the elements compared | Never in the larger side. A side of one row against `n` rows costs `O(log n)` per level. |
 | find, `k` needles in `h` rows | sort of the needles, plus `O(k log h + C)`, plus a constant per call | The constant per call is a goal of a few allocations, not one per level per field. |
@@ -144,7 +144,6 @@ Constant-factor gaps (sorted input, group bounds on products, gather of text, ha
   Reading through was up to about 2x faster for lists of leaves, where the sort reads little of each row; copying first was about 1.3-1.5x faster for nested lists tied over many positions, where every pass would go through the positions.
   Neither is worse than about 2x in any case measured; copying first is kept, as the one code path whose cost is bounded by the move.
   A caller that wants only the permutation and never moves the rows pays the copy as extra.
-- `sort_limit` sorts every element of each row in full and copies every element before keeping `k`, so it reads and moves rows that cannot be among the first `k`; this breaks its bound (December 3 review). The fix is to drop a tied run that starts at or past `k` in its segment, and gather only the kept positions.
 - At the top level, `sort_list`, `sort_sum` and `packed` read the whole node once per field even when few rows are still tied; within `O(n + D)`, but against the locality rule's spirit, about 3-6% on 1M rows.
 - Gather of integer sources where one is affine reads every row through a per-row match (`ints_at`); `run_length_encode_scan` is about 11% slower than before 705da09 for this reason. Gathering the slice sources at their storage and then filling the affine source's picks would recover it.
 - One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.
