@@ -1,0 +1,176 @@
+//! Whether pairs of rows are equal, a column at a time: the batched comparison behind group bounds
+//! and scatter's check of its hash numbering. Equality only, not order (for order, see `wise`'s
+//! `signs`).
+
+use crate::col::ColRef;
+use crate::with_ints;
+use crate::heap::{Ends, Heap, NodeKind, MISS, NONE};
+
+/// The pairs of rows [`Heap::pairs_differ`] compares: pair `k` is rows `(k, k + 1)` of the node
+/// (neighbours, for group bounds), or `(a[k], b[k])`.
+#[derive(Clone, Copy)]
+pub(crate) enum Pairs<'p> {
+    Adjacent,
+    Explicit(&'p [usize], &'p [usize]),
+}
+
+impl Pairs<'_> {
+    #[inline]
+    fn a(&self, k: usize) -> usize { match self { Pairs::Adjacent => k, Pairs::Explicit(a, _) => a[k] } }
+    #[inline]
+    fn b(&self, k: usize) -> usize { match self { Pairs::Adjacent => k + 1, Pairs::Explicit(_, b) => b[k] } }
+}
+
+/// Marks `d[k]` where element `k + 1` of `s` differs from element `k`: one pass, no branch per row.
+fn mark<T: PartialEq>(d: &mut [u8], s: &[T]) {
+    for (d, w) in d.iter_mut().zip(s.windows(2)) { *d |= (w[0] != w[1]) as u8; }
+}
+
+impl<'a> Heap<'a> {
+    /// Marks `d[k]` where the two rows of pair `k` of node `n` differ, leaving it as it was where
+    /// they are equal. Equality only, a column at a time: a leaf compares its pairs in one pass;
+    /// a product, field by field; a sum, its tags, then each lane at the offsets of the pairs
+    /// still equal and of that tag; a list, its lengths, then rows of leaves as slices, and other
+    /// rows position by position over the pairs still equal, so a pair is read only up to its
+    /// first difference. A route maps its pairs through its positions. A miss (a row that does
+    /// not exist) reads as its type's default.
+    pub(crate) fn pairs_differ(&self, n: usize, pairs: Pairs, d: &mut [u8]) {
+        let (a, b) = (|k: usize| pairs.a(k), |k: usize| pairs.b(k));
+        match self.hdrs[n].kind {
+            NodeKind::Select { base, positions } => {
+                let pos = self.positions(positions);
+                let at = |r: usize| if r == MISS || r >= pos.len() { MISS } else { let x = pos.int(r); if x < 0 { MISS } else { x as usize } };
+                let (na, nb): (Vec<usize>, Vec<usize>) = (0..d.len()).map(|k| (at(a(k)), at(b(k)))).unzip();
+                self.pairs_differ(base, Pairs::Explicit(&na, &nb), d);
+            }
+            NodeKind::Leaf { col, .. } if col == NONE => {}
+            NodeKind::Leaf { col, kind } => {
+                let c = self.col(col);
+                if let Pairs::Adjacent = pairs {
+                    match c {
+                        ColRef::I64(s) => mark(d, s),
+                        ColRef::U8(s) => mark(d, s),
+                        // Floats are equal when their order keys are (-0.0 is not 0.0, as in sort).
+                        ColRef::F64(s) => for (dk, w) in d.iter_mut().zip(s.windows(2)) { *dk |= (crate::col::key(w[0]) != crate::col::key(w[1])) as u8; },
+                        ColRef::Affine(f) => if f.b != 0 { d.fill(1) },
+                    }
+                    return;
+                }
+                let zero = if kind == crate::col::Kind::F64 { crate::col::key(0.0) } else { 1 << 63 };
+                let len = c.len();
+                with_words!(c, |w| {
+                    let word = |r: usize| if r == MISS || r >= len { zero } else { w(r) };
+                    for (k, dk) in d.iter_mut().enumerate() { *dk |= (word(a(k)) != word(b(k))) as u8; }
+                });
+            }
+            NodeKind::Prod { start, n: f } => {
+                for i in 0..f { self.pairs_differ(self.kids[start + i], pairs, d); }
+            }
+            NodeKind::Sum { start, n: lanes, tags, offs } if matches!(pairs, Pairs::Adjacent) && self.lanes_adjacent(n) => {
+                // Neighbours of one tag sit next to each other in their lane (offsets rise by one
+                // within each tag, and each lane holds exactly its tag's rows): a pair of
+                // neighbours of tag `l` at offsets `o, o + 1` is lane `l`'s neighbour pair `o`,
+                // so each lane compares its own neighbours in one pass, and the sum reads them off.
+                let (t, o) = (self.col(tags), self.col(offs));
+                let mut lane_d: Vec<Vec<u8>> = Vec::with_capacity(lanes);
+                for l in 0..lanes {
+                    let kid = self.kids[start + l];
+                    let mut ld = vec![0u8; self.hdrs[kid].rows.saturating_sub(1)];
+                    if !ld.is_empty() { self.pairs_differ(kid, Pairs::Adjacent, &mut ld); }
+                    lane_d.push(ld);
+                }
+                with_ints!(t, |tf| with_ints!(o, |of| for (k, dk) in d.iter_mut().enumerate() {
+                    let (x, y) = (tf(k), tf(k + 1));
+                    *dk |= if x != y { 1 } else { lane_d[x as usize][of(k) as usize] };
+                }));
+            }
+            NodeKind::Sum { start, n: lanes, tags, offs } => {
+                // Each pair's two tags and offsets, read once at each storage (a miss: lane 0, at
+                // its default).
+                let rows = self.hdrs[n].rows;
+                let read = |c: usize| { let c = self.col(c); with_ints!(c, |f| (0..d.len()).map(|k| {
+                    let at = |r: usize| if r == MISS || r >= rows { None } else { Some(f(r) as usize) };
+                    (at(a(k)), at(b(k)))
+                }).collect::<Vec<_>>()) };
+                let (tg, of) = (read(tags), read(offs));
+                let tag = |x: Option<usize>| x.unwrap_or(0);
+                for (dk, &(x, y)) in d.iter_mut().zip(&tg) { *dk |= (tag(x) != tag(y)) as u8; }
+                for l in 0..lanes {
+                    let live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && tag(tg[k].0) == l).collect();
+                    if live.is_empty() { continue; }
+                    let (la, lb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (of[k].0.unwrap_or(MISS), of[k].1.unwrap_or(MISS))).unzip();
+                    let mut sub = vec![0u8; live.len()];
+                    self.pairs_differ(self.kids[start + l], Pairs::Explicit(&la, &lb), &mut sub);
+                    for (&k, s) in live.iter().zip(sub) { d[k] |= s; }
+                }
+            }
+            NodeKind::List { elems, .. } => {
+                let e = self.ends(n);
+                let span = |r: usize| if r == MISS || r >= e.rows() { (0, 0) } else { (e.start(r), e.end(r)) };
+                let len = |r: usize| { let (s, z) = span(r); z - s };
+                if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
+                    // Rows of leaves: compared as two slices, or word by word, which compares
+                    // their lengths too; rows of a leaf with no column, by length alone.
+                    if col == NONE {
+                        for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
+                        return;
+                    }
+                    // Neighbours: each row against the one before, with no pairs or misses to read.
+                    if let Pairs::Adjacent = pairs {
+                        fn neighbours<T: PartialEq>(d: &mut [u8], e: Ends, s: &[T]) {
+                            for (k, dk) in d.iter_mut().enumerate() { *dk |= (s[e.start(k)..e.end(k)] != s[e.start(k + 1)..e.end(k + 1)]) as u8; }
+                        }
+                        match self.col(col) {
+                            ColRef::I64(s) => return neighbours(d, e, s),
+                            ColRef::U8(s) => return neighbours(d, e, s),
+                            _ => {}
+                        }
+                    }
+                    // The storage matched once, outside the loop over pairs.
+                    fn slices<T: PartialEq>(d: &mut [u8], s: &[T], ab: impl Fn(usize) -> ((usize, usize), (usize, usize))) {
+                        for (k, dk) in d.iter_mut().enumerate() {
+                            if *dk == 0 { let (x, y) = ab(k); *dk = (s[x.0..x.1] != s[y.0..y.1]) as u8; }
+                        }
+                    }
+                    let ab = |k: usize| (span(a(k)), span(b(k)));
+                    match self.col(col) {
+                        ColRef::I64(s) => slices(d, s, ab),
+                        ColRef::U8(s) => slices(d, s, ab),
+                        c => with_words!(c, |w| for (k, dk) in d.iter_mut().enumerate() {
+                            if *dk == 0 { let (x, y) = ab(k); *dk = !(x.0..x.1).map(w).eq((y.0..y.1).map(w)) as u8; }
+                        }),
+                    }
+                    return;
+                }
+                // Rows of anything else: lengths, then position by position over the pairs still
+                // equal.
+                for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
+                let mut live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && len(a(k)) > 0).collect();
+                let mut p = 0;
+                while !live.is_empty() {
+                    let (pa, pb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (span(a(k)).0 + p, span(b(k)).0 + p)).unzip();
+                    let mut sub = vec![0u8; live.len()];
+                    self.pairs_differ(elems, Pairs::Explicit(&pa, &pb), &mut sub);
+                    for (&k, s) in live.iter().zip(&sub) { d[k] |= s; }
+                    p += 1;
+                    live.retain(|&k| d[k] == 0 && len(a(k)) > p);
+                }
+            }
+        }
+    }
+
+    /// Whether sum `n`'s lanes hold exactly its rows of each tag, in row order: each row's
+    /// offset is the number of rows before it with its tag. Gather and the other builders make
+    /// sums this way; a check over the sum's rows, which group bounds reads anyway.
+    fn lanes_adjacent(&self, n: usize) -> bool {
+        let NodeKind::Sum { start, n: lanes, tags, offs } = self.hdrs[n].kind else { return false };
+        let mut next = vec![0usize; lanes];
+        let ok = with_ints!(self.col(tags), |tf| with_ints!(self.col(offs), |of| (0..self.hdrs[n].rows).all(|r| {
+            let l = tf(r) as usize;
+            let fits = l < lanes && of(r) as usize == next[l];
+            if fits { next[l] += 1; }
+            fits
+        })));
+        ok && (0..lanes).all(|l| self.hdrs[self.kids[start + l]].rows == next[l])
+    }
+}
