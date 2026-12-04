@@ -158,12 +158,10 @@ The whole-program corpus is at a geometric mean of 1.03 flat / corgi.
 
 ## Open items
 
-- Sort copies a route (a gathered value not yet copied) in full when it first reaches it, through `flat_node`, and sorts the copy.
-  The copy costs every element under the route, but the sorted rows are moved into place anyway, by sort's own emit or by the caller's gather of the permutation, so the total stays within the cost of that move.
-  Reading through the route's positions instead was measured on December 3 (branch `sort-through-experiment`, probe `routesort`), sorting about 4M routed elements and then moving the rows.
-  Reading through was up to about 2x faster for lists of leaves, where the sort reads little of each row; copying first was about 1.3-1.5x faster for nested lists tied over many positions, where every pass would go through the positions.
-  Neither is worse than about 2x in any case measured; copying first is kept, as the one code path whose cost is bounded by the move.
-  A caller that wants only the permutation and never moves the rows pays the copy as extra.
+- Sort reads a route through its positions, as survey, find and `signs` do, rather than copying it (since December 3, after the contrary review).
+  Copying was first kept on the argument that the sorted rows are moved into place anyway; in flat they are not, since a gather of a non-leaf by the permutation makes a route again, so the copy read every element under the route (135 MB for 4096 routed rows of 4096 elements, against 0.43 MB now) and stayed attached to the input.
+  A route that misses a row is still copied, since the copy holds the defaults the misses read as.
+  Watch: every pass now goes through the route's positions to the base. On nested lists tied over many positions this measured up to about 1.5x slower than copying first, and other shapes where repeated indirection costs more may exist; none is known yet.
 - At the top level, `sort_list`, `sort_sum` and `packed` read the whole node once per field even when few rows are still tied; within `O(n + D)`, but against the locality rule's spirit, about 3-6% on 1M rows.
 - Gather of integer sources where one is affine reads every row through a per-row match (`ints_at`); `run_length_encode_scan` is about 11% slower than before 705da09 for this reason. Gathering the slice sources at their storage and then filling the affine source's picks would recover it.
 - One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.

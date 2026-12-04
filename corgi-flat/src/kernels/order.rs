@@ -266,7 +266,7 @@ impl<'a> Heap<'a> {
 /// are equal on the column, still to be told apart by whatever follows.
 mod sort {
     use crate::col::{key, Affine, ColData, ColRef};
-    use crate::heap::{BoundsIn, Ends, Heap, NodeKind, NONE, V};
+    use crate::heap::{BoundsIn, Ends, Heap, NodeKind, MISS, NONE, V};
 
     const SIGN: u64 = 1 << 63;
 
@@ -308,6 +308,19 @@ mod sort {
         pub(super) fn sort_at(&mut self, n: usize, at: At, keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, emit: bool, last: bool) -> (Ties, Option<V>) {
             debug_assert!(!emit || at.is_none());
             if ties.is_empty() { return (ties, emit.then(|| self.rows_at(n, index))); }
+            // A route is read through its positions, not copied: each entry names the base row
+            // the route's row does, and the base sorts at those rows. Copying it first would
+            // read every element under it, where the sort reads only what tells rows apart; a
+            // gather by the permutation makes a route again, so nothing later pays for the copy
+            // either. A route that misses a row is copied (the copy holds the defaults).
+            if let NodeKind::Select { base, positions } = self.hdrs[n].kind {
+                let p = self.positions_of(positions);
+                if !p.contains(&MISS) {
+                    let rows: Vec<usize> = match at { None => p, Some(a) => a.iter().map(|&i| p[i]).collect() };
+                    let (ties, _) = self.sort_at(base, Some(&rows), keep, labels, index, ties, false, last);
+                    return (ties, emit.then(|| self.rows_at(n, index)));
+                }
+            }
             self.flat_node(n);
             match self.hdrs[n].kind {
                 NodeKind::Leaf { col, .. } if col != NONE => {
@@ -409,8 +422,14 @@ mod sort {
         pub(super) fn fields(&mut self, n: usize, out: &mut Vec<usize>) {
             let NodeKind::Prod { start, n: k } = self.hdrs[n].kind else { unreachable!() };
             for i in 0..k {
+                // A routed field stays one field, read through its route by `sort_at`; a routed
+                // product orders as its fields do, so not spreading it changes no order. A route
+                // that misses a row is resolved here, as `sort_at` would resolve it, so that the
+                // fields listed are the fields `rebuild` finds.
                 let kid = self.kids[start + i];
-                self.flat_node(kid);
+                if let NodeKind::Select { positions, .. } = self.hdrs[kid].kind {
+                    if self.positions_of(positions).contains(&MISS) { self.flat_node(kid); }
+                }
                 if matches!(self.hdrs[kid].kind, NodeKind::Prod { .. }) { self.fields(kid, out) } else { out.push(kid) }
             }
         }
@@ -468,7 +487,8 @@ mod sort {
             let mut fields: Vec<(Vec<u64>, u64, u32)> = Vec::new();
             let mut used = 0;
             for &kid in kids {
-                self.flat_node(kid);
+                // (A leaf is never a route: routing a leaf copies it. A route here is a field
+                // that does not pack.)
                 let NodeKind::Leaf { col, .. } = self.hdrs[kid].kind else { break };
                 if col == NONE { fields.push((Vec::new(), 0, 0)); continue; }
                 // `$w` the word at a row of the leaf, read at the row each entry names.
@@ -583,8 +603,9 @@ mod sort {
         /// Whether node `n` holds one value only, so its rows are all equal: a leaf with no
         /// column, a unit, or a product of such fields.
         fn one_value(&mut self, n: usize) -> bool {
-            self.flat_node(n);
             match self.hdrs[n].kind {
+                // A route's rows, and its misses (the defaults), are values of its base's type.
+                NodeKind::Select { base, .. } => self.one_value(base),
                 NodeKind::Leaf { col, .. } => col == NONE,
                 NodeKind::Prod { start, n: k } => (start..start + k).all(|j| { let kid = self.kids[j]; self.one_value(kid) }),
                 _ => false,
