@@ -56,7 +56,7 @@ impl<'a> Heap<'a> {
                     }
                     return;
                 }
-                let zero = if kind == crate::col::Kind::F64 { crate::col::key(0.0) } else { 1 << 63 };
+                let zero = super::zero_word(kind);
                 let len = c.len();
                 with_words!(c, |w| {
                     let word = |r: usize| if r == MISS || r >= len { zero } else { w(r) };

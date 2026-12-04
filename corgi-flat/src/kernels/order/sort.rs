@@ -14,10 +14,9 @@
 //! runs of more than one position left: positions whose rows are equal on the column, still to be
 //! told apart by whatever follows.
 
-use crate::col::{key, Affine, ColData, ColRef};
+use crate::col::{Affine, ColData, ColRef};
 use crate::heap::{BoundsIn, Ends, Heap, NodeKind, MISS, NONE, V};
-
-const SIGN: u64 = 1 << 63;
+use super::SIGN;
 
 /// Runs of more than one position, as `(start, end)` position ranges, in no particular order:
 /// each run sorts on its own, so nothing needs them ascending.
@@ -148,23 +147,20 @@ impl<'a> Heap<'a> {
     /// the entries name. With `out`, also each position's word after the sort.
     #[allow(clippy::too_many_arguments)]
     fn sort_leaf(&self, col: usize, at: At, labels: &mut [u64], index: &mut [usize], ties: &[(usize, usize)], last: bool, out: Option<&mut Vec<u64>>) -> Ties {
-        // `$w` the word at a row of the leaf, read at the row entry `i` names.
-        macro_rules! go { ($w:expr) => { match at {
-            None => by_words(labels, index, ties, last, |_, i| ($w)(i), out),
-            Some(at) => by_words(labels, index, ties, last, |_, i| ($w)(at[i]), out),
-        } } }
-        match self.col(col) {
-            ColRef::I64(s) => go!(|r: usize| s[r] as u64 ^ SIGN),
-            ColRef::U8(s) => go!(|r: usize| s[r] as u64),
-            ColRef::F64(s) => go!(|r: usize| key(s[r])),
-            // A constant orders nothing; otherwise `a + b * r` orders as `r` does, or reversed.
-            ColRef::Affine(f) if f.b == 0 => {
+        let c = self.col(col);
+        // A constant orders nothing; otherwise `a + b * r` orders as `r` does, or reversed.
+        if let ColRef::Affine(f) = c {
+            if f.b == 0 {
                 label_runs(labels, ties);
                 if let Some(out) = out { out.clear(); out.resize(index.len(), f.a as u64 ^ SIGN); }
-                ties.to_vec()
+                return ties.to_vec();
             }
-            ColRef::Affine(f) => go!(|r: usize| f.at(r) as u64 ^ SIGN),
         }
+        // `w` the word at a row of the leaf, read at the row entry `i` names.
+        with_words!(c, |w| match at {
+            None => by_words(labels, index, ties, last, |_, i| w(i), out),
+            Some(at) => by_words(labels, index, ties, last, |_, i| w(at[i]), out),
+        })
     }
 
     /// The fields of product `n`, nested products spread out, in order.
@@ -240,17 +236,11 @@ impl<'a> Heap<'a> {
             // that does not pack.)
             let NodeKind::Leaf { col, .. } = self.hdrs[kid].kind else { break };
             if col == NONE { fields.push((Vec::new(), 0, 0)); continue; }
-            // `$w` the word at a row of the leaf, read at the row each entry names.
-            macro_rules! go { ($w:expr) => { match at {
-                None => index.iter().map(|&i| ($w)(i)).collect(),
-                Some(at) => index.iter().map(|&i| ($w)(at[i])).collect(),
-            } } }
-            let words: Vec<u64> = match self.col(col) {
-                ColRef::I64(s) => go!(|r: usize| s[r] as u64 ^ SIGN),
-                ColRef::U8(s) => go!(|r: usize| s[r] as u64),
-                ColRef::F64(s) => go!(|r: usize| key(s[r])),
-                ColRef::Affine(f) => go!(|r: usize| f.at(r) as u64 ^ SIGN),
-            };
+            // `w` the word at a row of the leaf, read at the row each entry names.
+            let words: Vec<u64> = with_words!(self.col(col), |w| match at {
+                None => index.iter().map(|&i| w(i)).collect(),
+                Some(at) => index.iter().map(|&i| w(at[i])).collect(),
+            });
             let (lo, hi) = words.iter().fold((u64::MAX, 0), |(a, b), &w| (a.min(w), b.max(w)));
             let bits = if words.is_empty() { 0 } else { 64 - (hi - lo).leading_zeros() };
             if used + bits > 64 { break; }
@@ -330,9 +320,7 @@ impl<'a> Heap<'a> {
                     }
                     done
                 }
-                ColRef::I64(s) => by_elements(keep, labels, index, ties, &len, &span, |e| s[e] as u64 ^ SIGN),
-                ColRef::F64(s) => by_elements(keep, labels, index, ties, &len, &span, |e| key(s[e])),
-                ColRef::Affine(f) => by_elements(keep, labels, index, ties, &len, &span, |e| f.at(e) as u64 ^ SIGN),
+                c => with_words!(c, |w| by_elements(keep, labels, index, ties, &len, &span, w)),
             },
             _ => {
                 let (mut active, mut done, mut p) = (ties, Vec::new(), 0);

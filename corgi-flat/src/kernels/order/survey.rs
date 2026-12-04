@@ -16,8 +16,8 @@
 //! rows a merge probes. Nothing is built per row, and nothing is resolved or widened whole
 //! (DESIGN.md, the locality rule).
 
-use super::Run;
-use crate::col::{ColRef, Kind};
+use super::{zero_word, Run};
+use crate::col::ColRef;
 use crate::heap::path::Path;
 use crate::heap::{Ends, Heap, NodeKind, MISS, NONE};
 use std::cmp::Ordering;
@@ -141,9 +141,8 @@ impl<'a> Heap<'a> {
                 // A leaf with no column holds no rows: every row read there is a miss, the
                 // default. Two such sides decide nothing; one is a constant against the other.
                 if a == NONE && b == NONE { return; }
-                let zero = |k: Kind| if k == Kind::F64 { crate::col::key(0.0) } else { 1 << 63 };
+                let (za, zb) = (zero_word(ka), zero_word(kb));
                 if a == NONE || b == NONE {
-                    let (za, zb) = (zero(ka), zero(kb));
                     return if a == NONE {
                         with_words!(self.col(b), |wb| merge(|_| za, |j| { let r = pb.at(j); if r == MISS { zb } else { wb(r) } }, open, t))
                     } else {
@@ -155,7 +154,6 @@ impl<'a> Heap<'a> {
                     with_words!(ca, |wa| with_words!(cb, |wb| merge(wa, wb, open, t)))
                 } else {
                     // A miss reads as the leaf's default, zero.
-                    let (za, zb) = (zero_word(ca), zero_word(cb));
                     with_words!(ca, |wa| with_words!(cb, |wb| merge(
                         |j| { let r = pa.at(j); if r == MISS { za } else { wa(r) } },
                         |j| { let r = pb.at(j); if r == MISS { zb } else { wb(r) } },
@@ -245,11 +243,6 @@ impl<'a> Heap<'a> {
             p += 1;
         }
     }
-}
-
-/// A leaf's order word for the value zero, which a miss reads as.
-fn zero_word(c: ColRef) -> u64 {
-    match c { ColRef::F64(_) => crate::col::key(0.0), _ => 1 << 63 }
 }
 
 /// Elements `s .. e` of a leaf: one row of a list of leaves, ordered as the row is.

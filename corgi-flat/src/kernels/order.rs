@@ -13,22 +13,31 @@
 //! - [`hash`] is the content hash, through [`foldhash`];
 //! - [`scatter`] is the keyed reductions, on the hash and `differ`.
 
-use crate::col::ColData;
+use crate::col::{key, ColData, Kind};
 use crate::heap::path::Path;
 use crate::heap::{Ends, Heap, NodeKind, MISS, V};
 use sort::{Prune, Ties};
+
+/// The sign bit. An integer's order word is its bits with the sign bit flipped, so that unsigned
+/// order on words is signed order on integers; a float's is its key ([`key`]).
+const SIGN: u64 = 1 << 63;
 
 /// Bind `$w` to the order word of a leaf column's element (integers at either width compare as
 /// integers), and evaluate `$body`: the storage is matched once, outside any loop.
 macro_rules! with_words {
     ($c:expr, |$w:ident| $body:expr) => {
         match $c {
-            $crate::col::ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ (1 << 63); $body }
-            $crate::col::ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ (1 << 63); $body }
+            $crate::col::ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::kernels::order::SIGN; $body }
+            $crate::col::ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::kernels::order::SIGN; $body }
             $crate::col::ColRef::F64(s) => { let $w = |i: usize| $crate::col::key(s[i]); $body }
-            $crate::col::ColRef::Affine(f) => { let $w = |i: usize| f.at(i) as u64 ^ (1 << 63); $body }
+            $crate::col::ColRef::Affine(f) => { let $w = |i: usize| f.at(i) as u64 ^ $crate::kernels::order::SIGN; $body }
         }
     };
+}
+
+/// The order word of zero in a leaf of `kind`: what a miss reads as.
+fn zero_word(kind: Kind) -> u64 {
+    if kind == Kind::F64 { key(0.0) } else { SIGN }
 }
 
 mod differ;
