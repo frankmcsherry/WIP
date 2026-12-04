@@ -22,7 +22,7 @@ A node owns nothing; every field is an index.
 
 - `col`, `heap`: columns and the arena, with routes and gather.
 - `term`: values outside the arena (extract and import).
-- `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison.
+- `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison and `rows`'s monoids.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
 - `bridge`: corgi graphs and values into the flat engine; the only module besides `shadow` that depends on corgi.
