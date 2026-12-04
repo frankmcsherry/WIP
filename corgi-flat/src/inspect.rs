@@ -73,7 +73,7 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { start, n: k, .. } => {
                 // Canonical form: each row's tag, and each lane's payload rows in row order.
-                let (ts, os) = self.lanes_of(n, &(0..h.rows).collect::<Vec<_>>());
+                let (ts, os) = self.tag_columns(n);
                 let at: Vec<(usize, usize)> = ts.into_iter().zip(os).collect();
                 let lanes = (0..k).map(|l| {
                     let offs: Vec<usize> = at.iter().filter(|(t, _)| *t == l).map(|&(_, o)| o).collect();

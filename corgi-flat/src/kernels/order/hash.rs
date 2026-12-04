@@ -22,7 +22,7 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { start, n: k, .. } => {
                 let lanes: Vec<Vec<u64>> = (0..k).map(|l| self.hash_node(self.kids[start + l])).collect();
-                let (ts, os) = self.lanes_of(n, &(0..rows).collect::<Vec<_>>());
+                let (ts, os) = self.tag_columns(n);
                 ts.iter().zip(&os).map(|(&t, &o)| combine(combine(SUM, t as u64), lanes[t][o])).collect()
             }
             NodeKind::List { elems, .. } => {
