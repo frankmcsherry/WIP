@@ -9,6 +9,7 @@
 //! two sorted values and finds rows in sorted rows, and [`hash`] is the content hash. The ops and the host entry points, at the top, compose them.
 
 use crate::col::{ColData, ColRef};
+use crate::with_ints;
 use crate::heap::path::Path;
 use crate::heap::{Ends, Heap, NodeKind, MISS, NONE, V};
 use sort::{Prune, Ties};
@@ -158,8 +159,16 @@ impl<'a> Heap<'a> {
             NodeKind::Leaf { col, .. } if col == NONE => {}
             NodeKind::Leaf { col, kind } => {
                 let c = self.col(col);
-                if let (Pairs::Adjacent, ColRef::I64(s)) = (pairs, c) { mark(d, s); return; }
-                if let (Pairs::Adjacent, ColRef::U8(s)) = (pairs, c) { mark(d, s); return; }
+                if let Pairs::Adjacent = pairs {
+                    match c {
+                        ColRef::I64(s) => mark(d, s),
+                        ColRef::U8(s) => mark(d, s),
+                        // Floats are equal when their order keys are (-0.0 is not 0.0, as in sort).
+                        ColRef::F64(s) => for (dk, w) in d.iter_mut().zip(s.windows(2)) { *dk |= (crate::col::key(w[0]) != crate::col::key(w[1])) as u8; },
+                        ColRef::Affine(f) => if f.b != 0 { d.fill(1) },
+                    }
+                    return;
+                }
                 let zero = if kind == crate::col::Kind::F64 { crate::col::key(0.0) } else { 1 << 63 };
                 let len = c.len();
                 with_words!(c, |w| {
@@ -170,15 +179,21 @@ impl<'a> Heap<'a> {
             NodeKind::Prod { start, n: f } => {
                 for i in 0..f { self.pairs_differ(self.kids[start + i], pairs, d); }
             }
-            NodeKind::Sum { start, n: lanes, .. } => {
-                for (k, dk) in d.iter_mut().enumerate() { *dk |= (self.tag_at(n, a(k)) != self.tag_at(n, b(k))) as u8; }
-                let NodeKind::Sum { offs, .. } = self.hdrs[n].kind else { unreachable!() };
-                let offs = self.col(offs);
-                let off = |r: usize| if r == MISS || r >= offs.len() { MISS } else { offs.int(r) as usize };
+            NodeKind::Sum { start, n: lanes, tags, offs } => {
+                // Each pair's two tags and offsets, read once at each storage (a miss: lane 0, at
+                // its default).
+                let rows = self.hdrs[n].rows;
+                let read = |c: usize| { let c = self.col(c); with_ints!(c, |f| (0..d.len()).map(|k| {
+                    let at = |r: usize| if r == MISS || r >= rows { None } else { Some(f(r) as usize) };
+                    (at(a(k)), at(b(k)))
+                }).collect::<Vec<_>>()) };
+                let (tg, of) = (read(tags), read(offs));
+                let tag = |x: Option<usize>| x.unwrap_or(0);
+                for (dk, &(x, y)) in d.iter_mut().zip(&tg) { *dk |= (tag(x) != tag(y)) as u8; }
                 for l in 0..lanes {
-                    let live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && self.tag_at(n, a(k)) == l).collect();
+                    let live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && tag(tg[k].0) == l).collect();
                     if live.is_empty() { continue; }
-                    let (la, lb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (off(a(k)), off(b(k)))).unzip();
+                    let (la, lb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (of[k].0.unwrap_or(MISS), of[k].1.unwrap_or(MISS))).unzip();
                     let mut sub = vec![0u8; live.len()];
                     self.pairs_differ(self.kids[start + l], Pairs::Explicit(&la, &lb), &mut sub);
                     for (&k, s) in live.iter().zip(sub) { d[k] |= s; }
@@ -192,14 +207,19 @@ impl<'a> Heap<'a> {
                 if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
                     // Rows of leaves of equal length: compared as two slices, or word by word.
                     if col == NONE { return; }
-                    let c = self.col(col);
-                    let same = |x: (usize, usize), y: (usize, usize)| match c {
-                        ColRef::I64(s) => s[x.0..x.1] == s[y.0..y.1],
-                        ColRef::U8(s) => s[x.0..x.1] == s[y.0..y.1],
-                        _ => with_words!(c, |w| (x.0..x.1).map(w).eq((y.0..y.1).map(w))),
-                    };
-                    for (k, dk) in d.iter_mut().enumerate() {
-                        if *dk == 0 && !same(span(a(k)), span(b(k))) { *dk = 1; }
+                    // The storage matched once, outside the loop over pairs.
+                    fn slices<T: PartialEq>(d: &mut [u8], s: &[T], ab: impl Fn(usize) -> ((usize, usize), (usize, usize))) {
+                        for (k, dk) in d.iter_mut().enumerate() {
+                            if *dk == 0 { let (x, y) = ab(k); *dk = (s[x.0..x.1] != s[y.0..y.1]) as u8; }
+                        }
+                    }
+                    let ab = |k: usize| (span(a(k)), span(b(k)));
+                    match self.col(col) {
+                        ColRef::I64(s) => slices(d, s, ab),
+                        ColRef::U8(s) => slices(d, s, ab),
+                        c => with_words!(c, |w| for (k, dk) in d.iter_mut().enumerate() {
+                            if *dk == 0 { let (x, y) = ab(k); *dk = !(x.0..x.1).map(w).eq((y.0..y.1).map(w)) as u8; }
+                        }),
                     }
                     return;
                 }
