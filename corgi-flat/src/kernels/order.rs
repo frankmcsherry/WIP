@@ -179,6 +179,24 @@ impl<'a> Heap<'a> {
             NodeKind::Prod { start, n: f } => {
                 for i in 0..f { self.pairs_differ(self.kids[start + i], pairs, d); }
             }
+            NodeKind::Sum { start, n: lanes, tags, offs } if matches!(pairs, Pairs::Adjacent) && self.lanes_adjacent(n) => {
+                // Neighbours of one tag sit next to each other in their lane (offsets rise by one
+                // within each tag, and each lane holds exactly its tag's rows): a pair of
+                // neighbours of tag `l` at offsets `o, o + 1` is lane `l`'s neighbour pair `o`,
+                // so each lane compares its own neighbours in one pass, and the sum reads them off.
+                let (t, o) = (self.col(tags), self.col(offs));
+                let mut lane_d: Vec<Vec<u8>> = Vec::with_capacity(lanes);
+                for l in 0..lanes {
+                    let kid = self.kids[start + l];
+                    let mut ld = vec![0u8; self.hdrs[kid].rows.saturating_sub(1)];
+                    if !ld.is_empty() { self.pairs_differ(kid, Pairs::Adjacent, &mut ld); }
+                    lane_d.push(ld);
+                }
+                with_ints!(t, |tf| with_ints!(o, |of| for (k, dk) in d.iter_mut().enumerate() {
+                    let (x, y) = (tf(k), tf(k + 1));
+                    *dk |= if x != y { 1 } else { lane_d[x as usize][of(k) as usize] };
+                }));
+            }
             NodeKind::Sum { start, n: lanes, tags, offs } => {
                 // Each pair's two tags and offsets, read once at each storage (a miss: lane 0, at
                 // its default).
@@ -252,6 +270,21 @@ impl<'a> Heap<'a> {
                 }
             }
         }
+    }
+
+    /// Whether sum `n`'s lanes hold exactly its rows of each tag, in row order: each row's
+    /// offset is the number of rows before it with its tag. Gather and the other builders make
+    /// sums this way; a check over the sum's rows, which group bounds reads anyway.
+    fn lanes_adjacent(&self, n: usize) -> bool {
+        let NodeKind::Sum { start, n: lanes, tags, offs } = self.hdrs[n].kind else { return false };
+        let mut next = vec![0usize; lanes];
+        let ok = with_ints!(self.col(tags), |tf| with_ints!(self.col(offs), |of| (0..self.hdrs[n].rows).all(|r| {
+            let l = tf(r) as usize;
+            let fits = l < lanes && of(r) as usize == next[l];
+            if fits { next[l] += 1; }
+            fits
+        })));
+        ok && (0..lanes).all(|l| self.hdrs[self.kids[start + l]].rows == next[l])
     }
 
     /// How two sorted values interleave, as maximal runs (corgi's `survey_groups`): rows of one
