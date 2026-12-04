@@ -5,7 +5,7 @@
 
 use corgi::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
 use crate::col::{ColData, Kind};
-use crate::eval::{Builder, Op, Program};
+use crate::eval::{Builder, Call, Op, Program};
 use crate::heap::{BoundsIn, Const, Heap, Shape as FShape, TagsIn, V};
 use crate::inspect::Plain;
 use crate::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
@@ -13,13 +13,23 @@ use crate::kernels::wise::{Bin, Num, Pred as P, Shift};
 
 // ---- translation ---------------------------------------------------------------------------
 
+/// A corgi graph as a flat program. A graph with host ops (`call`) needs [`translate_with`].
 pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
+    translate_with(g, &|_| None)
+}
+
+/// Flat's kernel for a corgi host op, found by the host op's name: flat runs its own
+/// implementations of host functions, not corgi's.
+pub type Kernels<'k> = &'k dyn Fn(&str) -> Option<Call>;
+
+/// [`translate`], with `kernels` giving flat's kernel for each host op the graph calls.
+pub fn translate_with(g: &Graph<NumOp>, kernels: Kernels) -> Result<Program, String> {
     let mut b = Builder::default();
     for node in g.nodes() {
         match node {
             NodeRef::Input => { b.input(); }
             NodeRef::Tuple(xs) => { b.tuple(xs); }
-            NodeRef::Op(op, x) => { let o = op_of(op)?; b.op(o, x); }
+            NodeRef::Op(op, x) => { let o = op_of(op, kernels)?; b.op(o, x); }
         }
     }
     Ok(b.finish(g.output()))
@@ -87,7 +97,7 @@ fn shape_of_plain(p: &Plain) -> FShape {
     }
 }
 
-pub fn op_of(op: &NumOp) -> Result<Op, String> {
+pub fn op_of(op: &NumOp, kernels: Kernels) -> Result<Op, String> {
     Ok(match op {
         NumOp::Core(c) => match c {
             COp::Field(i) => Op::Field(*i),
@@ -118,10 +128,10 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Ref => Op::Ref,
             COp::Clone => Op::Clone,
             COp::Len => ShapeOp::Len.into(),
-            COp::MapList(g) => Op::Map(translate(g)?),
-            COp::Fold(g) => Op::Fold(translate(g)?),
-            COp::FoldScan(g) => Op::FoldScan(translate(g)?),
-            COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| translate(g).map(|p| (*k, p))).collect::<Result<_, _>>()?),
+            COp::MapList(g) => Op::Map(translate_with(g, kernels)?),
+            COp::Fold(g) => Op::Fold(translate_with(g, kernels)?),
+            COp::FoldScan(g) => Op::FoldScan(translate_with(g, kernels)?),
+            COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| translate_with(g, kernels).map(|p| (*k, p))).collect::<Result<_, _>>()?),
         },
         NumOp::Arith(a) => match a {
             ArithOp::Bin(b) => WiseOp::Bin(bin(b)).into(),
@@ -156,7 +166,10 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             TextOp::Split(d) => RowsOp::Split(*d).into(),
             TextOp::ParseInt => RowsOp::ParseInt.into(),
         },
-        NumOp::Host(_) => return Err("Host".into()),
+        NumOp::Host(k) => match kernels(k.0.name()) {
+            Some(c) => Op::Call(c),
+            None => return Err(format!("Host({})", k.0.name())),
+        },
     })
 }
 

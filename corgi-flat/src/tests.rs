@@ -407,6 +407,81 @@ mod eval_tests {
     use crate::inspect::Plain;
     use crate::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
 
+    /// Host kernels for the tests: a float function, an integer one, and one over a pair.
+    struct Sqrt;
+    impl crate::eval::Kernel for Sqrt {
+        fn name(&self) -> &str { "f64:sqrt" }
+        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+            let out: Vec<f64> = h.floats(&x).iter().map(|f| f.sqrt()).collect();
+            h.release(x);
+            h.leaf(ColData::f64(out))
+        }
+    }
+    struct BitLength;
+    impl crate::eval::Kernel for BitLength {
+        fn name(&self) -> &str { "bit_length" }
+        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+            let out: Vec<i64> = h.ints(&x).iter().map(|&v| 64 - (v as u64).leading_zeros() as i64).collect();
+            h.release(x);
+            h.leaf(ColData::i64(out))
+        }
+    }
+    struct Pow;
+    impl crate::eval::Kernel for Pow {
+        fn name(&self) -> &str { "f64:pow" }
+        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+            let (a, b) = h.unpair(x);
+            let out: Vec<f64> = h.floats(&a).iter().zip(h.floats(&b)).map(|(a, b)| a.powf(*b)).collect();
+            h.release(a);
+            h.release(b);
+            h.leaf(ColData::f64(out))
+        }
+    }
+
+    /// A program calls host kernels on whole columns, through a route, and on no rows.
+    #[test]
+    fn call_runs_host_kernels() {
+        use crate::eval::Call;
+        use std::sync::Arc;
+        let one = |k: Arc<dyn crate::eval::Kernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
+        let mut h = Heap::new();
+        let x = h.leaf(ColData::f64(vec![4.0, 9.0, 2.25]));
+        let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
+        assert_eq!(h.floats(&out), &[2.0, 3.0, 1.5]);
+        let x = h.leaf(ColData::i64(vec![0, 1, 255, 256]));
+        let out = eval(&mut h, &one(Arc::new(BitLength)), x);
+        assert_eq!(&*h.ints(&out), &[0, 1, 8, 9]);
+        // A pair, gathered (so a route), its rows reordered.
+        let (a, b) = (h.leaf(ColData::f64(vec![2.0, 3.0])), h.leaf(ColData::f64(vec![3.0, 2.0])));
+        let pair = h.prod([a, b]);
+        let routed = h.gather(&[&pair], &[0, 0, 0], &[1, 0, 1]);
+        h.release(pair);
+        let out = eval(&mut h, &one(Arc::new(Pow)), routed);
+        assert_eq!(h.floats(&out), &[9.0, 8.0, 9.0]);
+        let x = h.leaf(ColData::f64(Vec::new()));
+        let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
+        assert_eq!(h.rows(&out), 0);
+    }
+
+    /// The bridge turns corgi's host op into flat's kernel of the same name, and refuses one it
+    /// has no kernel for.
+    #[test]
+    fn bridge_finds_flat_kernels_by_name() {
+        use crate::eval::Call;
+        use std::sync::Arc;
+        struct Corgi;
+        impl corgi::HostKernel for Corgi {
+            fn name(&self) -> &str { "bit_length" }
+            fn input(&self) -> &corgi::Shape { &corgi::Shape::Int }
+            fn output(&self) -> &corgi::Shape { &corgi::Shape::Int }
+            fn eval(&self, v: corgi::Value) -> Result<corgi::Value, String> { Ok(v) }
+        }
+        let op = corgi::NumOp::Host(corgi::HostOp(Arc::new(Corgi)));
+        let kernels = |name: &str| (name == "bit_length").then(|| Call(Arc::new(BitLength)));
+        assert!(matches!(crate::bridge::op_of(&op, &kernels), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
+        assert_eq!(crate::bridge::op_of(&op, &|_| None).err().as_deref(), Some("Host(bit_length)"));
+    }
+
     /// Row ends stored as bytes, as `Heap::list` accepts them, sort and group like any others.
     #[test]
     fn byte_row_ends_sort_and_group() {

@@ -6,6 +6,7 @@
 
 use crate::col::{Affine, ColData};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::heap::{Const, Heap, V};
 use crate::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
@@ -40,6 +41,32 @@ pub enum Op {
     FoldScan(Program),
     /// On a sum: a body for each listed lane; the other lanes are kept.
     MapSum(Vec<(usize, Program)>),
+    /// A host kernel, supplied from outside flat (DDIR's `call`).
+    Call(Call),
+}
+
+/// A host kernel: a function on columns supplied from outside flat, written against the arena's
+/// own interface (`Heap::ints`, `floats`, `field`, `unpair`, `elems`, `ends`, and the builders
+/// `leaf`, `prod`, `list`, `sum`), not against corgi's types.
+///
+/// The contract, which the evaluator relies on and checks only in part:
+/// - Deterministic, with no side effects: a program may merge equal calls or drop unused ones.
+/// - Row-local: output row `i` depends only on input row `i`, since batches are split and joined
+///   differently with worker count and inside bodies.
+/// - `eval` takes its input (routes resolved, so its columns read as plain slices) and returns a
+///   value with as many rows, possibly zero; the evaluator checks the row count.
+/// - Failure on data is a value (a sum), not a panic.
+pub trait Kernel: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    fn eval(&self, h: &mut Heap<'_>, x: V) -> V;
+}
+
+/// A host kernel as an op: equal only to itself (the same `Arc`).
+#[derive(Clone)]
+pub struct Call(pub Arc<dyn Kernel>);
+
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Call({})", self.0.name()) }
 }
 
 impl Op {
@@ -51,6 +78,7 @@ impl Op {
             Op::FoldScan(_) => "FoldScan".into(),
             Op::MapSum(_) => "MapSum".into(),
             Op::Lit(_) => "Lit".into(),
+            Op::Call(c) => format!("{c:?}"),
             Op::Shape(ShapeOp::Inject(t, _)) => format!("Shape(Inject({t}))"),
             op => format!("{op:?}"),
         }
@@ -217,6 +245,13 @@ impl Eval {
             Op::Wise(op) => h.apply_wise(op, x),
             Op::Rows(op) => h.apply_rows(op, x),
             Op::Order(op) => h.apply_order(op, x),
+            Op::Call(c) => {
+                let rows = h.rows(&x);
+                h.flat(&x);
+                let out = c.0.eval(h, x);
+                assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", c.0.name(), h.rows(&out));
+                out
+            }
             Op::Map(body) => h.map_elems(x, |h, e| self.run(h, body, e)),
             Op::FoldScan(body) => {
                 let (seed, list) = h.unpair(x);

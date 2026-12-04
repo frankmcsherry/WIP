@@ -42,7 +42,7 @@ All from this directory, `cargo build --release --bins` first.
 ## Status
 
 Every check passes against corgi: the tests, `conform`, the corpus, and corgi's programs.
-In DDIR (a local branch that routes DDIR's corgi calls through `shadow`), every shadowed call agreed with corgi on the AoC suite, nine example programs and the 41 LDBC SF0.1 reads; DDIR's host functions (`call ...`) are the one gap.
+In DDIR (a local branch that routes DDIR's corgi calls through `shadow`), every shadowed call agreed with corgi on the AoC suite, nine example programs and the 41 LDBC SF0.1 reads; DDIR's host functions (`call ...`) were the one gap: flat now has a `call` op (`eval::Kernel`, `Op::Call`) that runs flat's own implementation of a host function, found by name through `bridge::translate_with`; DDIR's kernels are not yet written for it.
 
 Measured time, flat over corgi (lower is better; under 1 is faster than corgi), on one laptop:
 
