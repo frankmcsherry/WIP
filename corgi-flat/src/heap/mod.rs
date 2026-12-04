@@ -133,8 +133,6 @@ pub enum Ends<'s> {
 }
 
 impl Ends<'_> {
-    /// `rows` rows of `k` elements each.
-    pub fn stride(k: usize, rows: usize) -> Self { Ends::Affine(Affine::stride(k, rows)) }
     pub fn rows(&self) -> usize { match self { Ends::Affine(f) => f.len, Ends::Col(e) => e.len() } }
     #[inline]
     pub fn end(&self, r: usize) -> usize { match self { Ends::Affine(f) => f.at(r) as usize, Ends::Col(e) => e[r] as usize } }
@@ -187,7 +185,6 @@ impl<'a> Heap<'a> {
     // ---- reading -------------------------------------------------------------------------------
 
     pub fn header(&self, v: &V) -> Header { self.hdrs[v.0] }
-    pub fn refs(&self, v: &V) -> usize { self.hdrs[v.0].refs }
     pub fn headers(&self) -> usize { self.hdrs.len() }
     pub fn rows(&self, v: &V) -> usize { self.hdrs[v.0].rows }
 
@@ -391,7 +388,7 @@ impl<'a> Heap<'a> {
         V(self.empty_of(shape))
     }
 
-    pub(crate) fn empty_of(&mut self, shape: &Shape) -> usize {
+    fn empty_of(&mut self, shape: &Shape) -> usize {
         match shape {
             Shape::Leaf(kind) => self.push(0, NodeKind::Leaf { col: NONE, kind: *kind }),
             Shape::List(s) => {

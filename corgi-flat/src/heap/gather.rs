@@ -305,7 +305,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Call `f` with the leaves of `ids` as slices: on the stack for up to 16 sources.
-    pub(crate) fn with_leaves<'s, T: 's>(&'s self, ids: &[usize], get: impl Fn(ColRef<'s>) -> &'s [T], f: impl FnOnce(&[&'s [T]])) {
+    fn with_leaves<'s, T: 's>(&'s self, ids: &[usize], get: impl Fn(ColRef<'s>) -> &'s [T], f: impl FnOnce(&[&'s [T]])) {
         let slice = |id: usize| -> &'s [T] {
             match self.hdrs[id].kind {
                 NodeKind::Leaf { col, .. } => if col == NONE { &[] } else { get(self.col(col)) },
@@ -364,7 +364,7 @@ impl<'a> Heap<'a> {
     /// Keep a column's first `n` elements, returning the column that holds them: in place,
     /// unless another header or another `Arc` holds it too, in which case a new column takes a
     /// copy of the prefix.
-    pub(crate) fn truncate_col(&mut self, col: usize, n: usize) -> usize {
+    fn truncate_col(&mut self, col: usize, n: usize) -> usize {
         if self.crefs[col] > 1 {
             let d = self.col(col).prefix(n);
             self.release_col(col);

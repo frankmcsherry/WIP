@@ -66,7 +66,7 @@ impl<'a> Heap<'a> {
         self.prod([state, outs])
     }
 
-    pub(crate) fn fold_core(&mut self, seed: V, list: V, emit: bool, mut body: impl FnMut(&mut Self, V) -> V) -> (V, Option<V>) {
+    fn fold_core(&mut self, seed: V, list: V, emit: bool, mut body: impl FnMut(&mut Self, V) -> V) -> (V, Option<V>) {
         self.flat(&list);
         let NodeKind::List { elems, .. } = self.hdrs[list.0].kind else { panic!("fold of a non-list") };
         let rows = self.hdrs[list.0].rows;

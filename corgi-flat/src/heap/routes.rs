@@ -78,7 +78,7 @@ impl<'a> Heap<'a> {
         V(self.route(base.0, positions.0))
     }
 
-    pub(crate) fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {
+    fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {
         let rows = xs.len();
         let col = self.push_col(Slot::Local(ColData::i64(xs)));
         self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 })

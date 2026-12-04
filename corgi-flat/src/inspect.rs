@@ -54,7 +54,7 @@ impl<'a> Heap<'a> {
     /// The whole value as plain vectors, for comparing results.
     pub fn plain(&self, v: &V) -> Plain { self.plain_of(v.0) }
 
-    pub(crate) fn plain_of(&self, n: usize) -> Plain {
+    fn plain_of(&self, n: usize) -> Plain {
         let h = self.hdrs[n];
         match h.kind {
             NodeKind::Leaf { col, kind } => match (col == NONE, kind) {
@@ -92,7 +92,7 @@ impl<'a> Heap<'a> {
         s
     }
 
-    pub(crate) fn show_node(&self, n: usize, i: usize, s: &mut String) {
+    fn show_node(&self, n: usize, i: usize, s: &mut String) {
         use std::fmt::Write;
         // A miss (a route's -1, or a row past the node's) shows as its type's default.
         if !matches!(self.hdrs[n].kind, NodeKind::Select { .. }) && i >= self.hdrs[n].rows { return self.show_default(n, s); }

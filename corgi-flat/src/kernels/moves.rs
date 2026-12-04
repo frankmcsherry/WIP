@@ -328,7 +328,7 @@ impl<'a> Heap<'a> {
 }
 
 /// Each element's row.
-pub(crate) fn owners(ends: Ends) -> Vec<usize> {
+fn owners(ends: Ends) -> Vec<usize> {
     let mut out = Vec::with_capacity(ends.total());
     let mut a = 0;
     for (r, z) in ends.iter().enumerate() { out.extend(std::iter::repeat_n(r, z - a)); a = z; }

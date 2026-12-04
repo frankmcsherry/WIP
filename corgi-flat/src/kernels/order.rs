@@ -106,7 +106,7 @@ impl<'a> Heap<'a> {
     /// order: a run that starts at or past `limit` in its segment holds none of them, so it is
     /// dropped from the work set as soon as a column forms it, and later columns never read it.
     /// The positions past `limit` hold that segment's other rows in no particular order.
-    pub(crate) fn sort_limited(&mut self, n: usize, ends: &Ends, emit: bool, limit: Option<usize>) -> (Vec<usize>, Vec<bool>, Option<V>) {
+    fn sort_limited(&mut self, n: usize, ends: &Ends, emit: bool, limit: Option<usize>) -> (Vec<usize>, Vec<bool>, Option<V>) {
         // A position's label is where its run starts: each segment holding rows is a run, and
         // those of more than one row are what the sort is given.
         let m = ends.total();

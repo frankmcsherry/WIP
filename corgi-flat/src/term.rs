@@ -20,7 +20,7 @@ pub struct Term {
 /// What `extract` has already copied out: headers and columns, each by its arena index. A shared
 /// header or column leaves once.
 #[derive(Default)]
-pub(crate) struct Memo {
+struct Memo {
     nodes: HashMap<usize, usize>,
     cols: HashMap<usize, usize>,
 }
@@ -42,7 +42,7 @@ impl<'a> Heap<'a> {
         term
     }
 
-    pub(crate) fn extract_col(&mut self, c: usize, term: &mut Term, memo: &mut Memo) -> usize {
+    fn extract_col(&mut self, c: usize, term: &mut Term, memo: &mut Memo) -> usize {
         if c == NONE { return NONE; }
         if let Some(&m) = memo.cols.get(&c) { return m; }
         let arc = match std::mem::replace(&mut self.cols[c], Slot::Dead) {
@@ -58,7 +58,7 @@ impl<'a> Heap<'a> {
         term.cols.len() - 1
     }
 
-    pub(crate) fn extract_node(&mut self, n: usize, term: &mut Term, memo: &mut Memo) -> usize {
+    fn extract_node(&mut self, n: usize, term: &mut Term, memo: &mut Memo) -> usize {
         if let Some(&m) = memo.nodes.get(&n) { return m; }
         // A term holds plain data: a route leaves as the rows it names.
         self.flat_node(n);
@@ -96,7 +96,7 @@ impl<'a> Heap<'a> {
     /// Bring a term in by reference: its headers are appended (renumbered), its columns cloned
     /// as `Arc`s. No allocation in a warm arena beyond the `Arc` increments.
     pub fn import(&mut self, t: &Term) -> V {
-        self.import_with(t, |c| c.clone())
+        self.import_inner(t, t.cols.len(), |i| t.cols[i].clone())
     }
 
     /// Bring a term in by value: its columns move in, so a column the term held alone stays
@@ -108,11 +108,7 @@ impl<'a> Heap<'a> {
         self.import_inner(&t, ncols, |_| cols.next().expect("a term's columns, in order"))
     }
 
-    pub(crate) fn import_with(&mut self, t: &Term, col: impl Fn(&Col) -> Col) -> V {
-        self.import_inner(t, t.cols.len(), |i| col(&t.cols[i]))
-    }
-
-    pub(crate) fn import_inner(&mut self, t: &Term, ncols: usize, mut col: impl FnMut(usize) -> Col) -> V {
+    fn import_inner(&mut self, t: &Term, ncols: usize, mut col: impl FnMut(usize) -> Col) -> V {
         let (nbase, kbase, cbase) = (self.hdrs.len(), self.kids.len(), self.cols.len());
         for i in 0..ncols { let c = col(i); self.cols.push(Slot::Shared(c)); self.crefs.push(0); }
         let cmap = |c: usize| if c == NONE { NONE } else { c + cbase };

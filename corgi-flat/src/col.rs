@@ -159,7 +159,6 @@ impl<'s> ColRef<'s> {
     /// The elements, as type `T`; panics if the column holds another type, or is affine.
     pub fn get<T: Elem>(self) -> &'s [T] { T::of_ref(self).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND)) }
     pub fn i64s(self) -> &'s [i64] { self.get() }
-    pub fn u8s(self) -> &'s [u8] { self.get() }
     pub fn kind(self) -> Kind {
         match self { ColRef::I64(_) | ColRef::Affine(_) => Kind::I64, ColRef::U8(_) => Kind::U8, ColRef::F64(_) => Kind::F64 }
     }
@@ -257,8 +256,6 @@ impl ColData {
     }
 
     pub fn get<T: Elem>(&self) -> &[T] { self.view().get() }
-    pub fn i64s(&self) -> &[i64] { self.get() }
-    pub fn u8s(&self) -> &[u8] { self.get() }
 
     /// The elements, writable. The caller has `&mut`, so it holds the only reference.
     pub fn get_mut<T: Elem>(&mut self) -> &mut [T] {
