@@ -45,6 +45,23 @@ Consequences:
 
 The 2x-of-Rust bound in `rustbench` is the constant-factor target for each cell; this note is about the bounds those constants multiply.
 
+## Allocation
+
+Two rules, a start to be refined (December 3).
+
+- Count: a call allocates `O(t + p)` times, `t` the number of nodes in the value's type and `p` the passes the op makes (a column, a list position, a window, a gallop round of find's needle sort).
+  The count never grows with rows, classes, runs or tied positions.
+  A bounded number of buffers per pass leaves the cost bound as it is, since passes are already in it; a buffer per class or per tied position does not.
+- Bytes: peak bytes beyond the output are `O(work set)` at each level, and no buffer is sized by a node outside the work set (the locality rule, for memory).
+
+`allocbench` measures both, per op and shape, at 2^12, 2^16 and 2^20 rows. Its first run (December 3, at the commit that adds it):
+- Find with 1 or 64 needles, gather of 64 rows and `signs` of 64 pairs make the same count at every size (1 to 172, growing with the type) and fixed bytes.
+- Sort, group bounds and survey make counts that grow by a few per doubling of the rows: buffers grown by pushing, each regrowth a reallocation. Sizing them up front would make the counts constant.
+- Sort of `List<List<Int>>` makes 322 to 810 allocations, the most of any op: about 25 per tied position (`sort_runs`), times the positions, plus regrowth.
+- Peak bytes per row: sort 48 (`Int`) to 120 (`List<List<Int>>`); group bounds 25 to 82, 16 of them two index lists of neighbours that the comparison could read as ranges instead; survey of even sides about 100 to 155, most of it the reported runs.
+
+Open: whether `t` is the right allowance, or whether a call should allocate a fixed number of times by reusing buffers (index lists, labels, scratch) across levels and passes.
+
 ## The recursion
 
 Each op walks the value's type, one case per constructor, and hands a work set to the next level.
