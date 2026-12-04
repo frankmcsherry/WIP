@@ -33,8 +33,8 @@ type At<'r> = Option<&'r [usize]>;
 /// A field packed into a sort word: its node, its least word, and its bits.
 type Packed = (usize, u64, u32);
 
-/// Order words travelling with their rows.
-type Pairs = Vec<(u64, usize)>;
+/// Order words travelling with their rows, as `(word, row)`.
+type Keyed = Vec<(u64, usize)>;
 
 impl<'a> Heap<'a> {
     /// Sort the positions of node `n` within the runs `ties`, its entries naming rows through
@@ -395,10 +395,10 @@ fn window_key(rest: &[u8]) -> u64 {
 fn by_elements(keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, len: &impl Fn(usize) -> usize, span: &impl Fn(usize) -> (usize, usize), word: impl Fn(usize) -> u64) -> Ties {
     let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
     while !active.is_empty() {
-        let runs = by_words(labels, index, &active, false, |_, r| (len(r) > p) as u64, None);
+        let runs = by_words(labels, index, &active, false, |_, i| (len(i) > p) as u64, None);
         let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(index[lo]) > p);
         done.extend(end);
-        active = prune(keep, by_words(labels, index, &go, false, |_, r| word(span(r).0 + p), None));
+        active = prune(keep, by_words(labels, index, &go, false, |_, i| word(span(i).0 + p), None));
         p += 1;
     }
     done
@@ -427,7 +427,7 @@ fn label_runs(labels: &mut [u64], runs: &[(usize, usize)]) {
 fn by_words(labels: &mut [u64], index: &mut [usize], ties: &[(usize, usize)], last: bool, word: impl Fn(usize, usize) -> u64, mut out: Option<&mut Vec<u64>>) -> Ties {
     if let Some(out) = out.as_deref_mut() { out.clear(); out.extend((0..index.len()).map(|q| word(q, index[q]))); }
     // `(word, row)` pairs: rows travel with their words, so nothing is read back through positions.
-    let (mut pairs, mut scratch): (Pairs, Pairs) = (Vec::new(), Vec::new());
+    let (mut pairs, mut scratch): (Keyed, Keyed) = (Vec::new(), Vec::new());
     let (mut left, mut buf) = (Vec::new(), Vec::new());
     for &(lo, hi) in ties {
         pairs.clear();
@@ -472,7 +472,7 @@ fn by_words(labels: &mut [u64], index: &mut [usize], ties: &[(usize, usize)], la
 
 /// Sort `(word, row)` pairs by word, stably: a least significant digit radix sort over the
 /// bytes that vary. The rows travel with their words, so each pass reads in order.
-fn radix(pairs: &mut Vec<(u64, usize)>, next: &mut Vec<(u64, usize)>) {
+fn radix(pairs: &mut Keyed, next: &mut Keyed) {
     let n = pairs.len();
     let mut counts = [[0usize; 256]; 8];
     for &(k, _) in pairs.iter() { for (b, c) in counts.iter_mut().enumerate() { c[((k >> (8 * b)) & 0xff) as usize] += 1; } }

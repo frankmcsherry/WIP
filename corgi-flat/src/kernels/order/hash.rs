@@ -9,7 +9,7 @@ impl<'a> Heap<'a> {
         self.flat_node(n);
         let rows = self.hdrs[n].rows;
         match self.hdrs[n].kind {
-            NodeKind::Leaf { .. } => self.leaf_words(n).into_iter().map(mix64).collect(),
+            NodeKind::Leaf { .. } => self.hash_words(n).into_iter().map(mix64).collect(),
             NodeKind::Prod { n: 0, .. } => vec![UNIT; rows],
             NodeKind::Prod { start, n: k } => {
                 let mut acc = vec![PROD; rows];
@@ -56,7 +56,7 @@ impl<'a> Heap<'a> {
                         _ => {}
                     }
                     // Floats (by their keys), affine and empty columns, as words.
-                    let words = self.leaf_words(elems);
+                    let words = self.hash_words(elems);
                     let mut buf = Vec::new();
                     ends.iter().map(|z| {
                         let row = &words[a..z];
@@ -78,7 +78,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A leaf's elements as the words corgi hashes: integers as their bits, floats by their keys.
-    fn leaf_words(&self, n: usize) -> Vec<u64> {
+    fn hash_words(&self, n: usize) -> Vec<u64> {
         match self.hdrs[n].kind {
             NodeKind::Leaf { col, .. } if col == NONE => Vec::new(),
             NodeKind::Leaf { col, .. } => match self.col(col) {
