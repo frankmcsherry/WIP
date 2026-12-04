@@ -320,20 +320,16 @@ impl<'a> Heap<'a> {
                     }
                     done
                 }
-                c => with_words!(c, |w| by_elements(keep, labels, index, ties, &len, &span, w)),
+                // Other leaves: the rows go on by the order word of their element at each position.
+                c => with_words!(c, |w| by_positions(keep, labels, index, ties, len, |labels, index, go, p| {
+                    by_words(labels, index, go, false, |_, i| w(span(i).0 + p), None)
+                })),
             },
-            _ => {
-                let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
-                while !active.is_empty() {
-                    // Rows that end here come first in their runs, and are equal to each other.
-                    let runs = by_words(labels, index, &active, false, |_, i| (len(i) > p) as u64, None);
-                    let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(index[lo]) > p);
-                    done.extend(end);
-                    active = if go.is_empty() { go } else { prune(keep, self.sort_runs(elems, &go, |i| span(i).0 + p, labels, index)) };
-                    p += 1;
-                }
-                done
-            }
+            // Rows of anything else: the rows go on by their elements at each position, which the
+            // elements' node sorts at those positions only.
+            _ => by_positions(keep, labels, index, ties, len, |labels, index, go, p| {
+                self.sort_runs(elems, go, |i| span(i).0 + p, labels, index)
+            }),
         }
     }
 
@@ -388,17 +384,18 @@ fn window_key(rest: &[u8]) -> u64 {
     u64::from_be_bytes(word) | rest.len().min(WINDOW + 1) as u64
 }
 
-/// Rows of leaves, lexicographically, one element position at a time over the runs still
-/// tied: rows that end at the position first, then the others by their element there,
-/// `word(e)` for element `e`.
-#[allow(clippy::too_many_arguments)]
-fn by_elements(keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, len: &impl Fn(usize) -> usize, span: &impl Fn(usize) -> (usize, usize), word: impl Fn(usize) -> u64) -> Ties {
+/// Rows of a list, lexicographically, one element position `p` at a time over the runs still
+/// tied, entry `i`'s row being `len(i)` elements long: rows that end at `p` first, then the
+/// others by `refine(labels, index, runs, p)`, which sorts the runs that go on by their element
+/// at `p` and returns the runs it leaves tied.
+fn by_positions(keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, len: impl Fn(usize) -> usize, mut refine: impl FnMut(&mut [u64], &mut [usize], &Ties, usize) -> Ties) -> Ties {
     let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
     while !active.is_empty() {
+        // Rows that end here come first in their runs, and are equal to each other.
         let runs = by_words(labels, index, &active, false, |_, i| (len(i) > p) as u64, None);
         let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(index[lo]) > p);
         done.extend(end);
-        active = prune(keep, by_words(labels, index, &go, false, |_, i| word(span(i).0 + p), None));
+        active = if go.is_empty() { go } else { prune(keep, refine(labels, index, &go, p)) };
         p += 1;
     }
     done
