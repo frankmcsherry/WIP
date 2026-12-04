@@ -62,6 +62,27 @@ Two rules, a start to be refined (December 3).
 
 Open: whether `t` is the right allowance, or whether a call should allocate a fixed number of times by reusing buffers (index lists, labels, scratch) across levels and passes.
 
+## Contiguous spans (a weaker rule)
+
+A caller that holds a range of rows passes the range, and leaves copy it as one slice, not one position per row.
+
+This is not a bound.
+Gathering `X` rows costs `O(X)` either way, and writing `X` positions is also `O(X)`.
+What it saves is a constant: a position written per row, read back, and each element read at its position, against one `memcpy` per range.
+
+The kernel is a gather by runs, `Heap::gather_spans(srcs, tags, starts, lens)`: run `i` is `lens` rows of source `tags[i]` from row `starts[i]`.
+`Lens::All(k)` holds one length for every run as a constant, so a gather of single rows (`Lens::All(1)`) costs what it did, and is the special case rather than a second kernel.
+
+Ranges are passed where the code that makes the gather already holds them: a list's rows become one range of elements each, at every level, and `append`, `zip`, `chunk`, `gather_range` (corgi's `GatherRange`), `prefix` and fold's finished tail pass ranges.
+Ranges that depend on the data (a sort's permutation, a filter's mask, a select's mask, the rows of a sum's lanes) are not looked for; finding them is a scan with a branch per row, and is decided by measurement, not by this rule.
+
+Routes are not ranges.
+A route holds a position per row, so a route over a slice costs its rows, which is within gather's bound.
+A slice that shares its columns without a copy would need a start offset in the header; flat has none, and it is deferred.
+
+What supports the rule: corgi #130 fused a range feeding a gather into one span copy, and ClickBench (1M rows) went to 0.898 of its time, with 76% of gathers taking their positions from a range.
+What does not yet: in DDIR's arrangement gathers, long runs are common (on LDBC SF0.1, 65% of the rows `gather` moved were in runs of 16 or more), but passing the merge's runs as ranges measured 0.90 of corgi's indexed gather on those rows, and the gap in DDIR's `gather` (1.25 to 1.38 of corgi) has not been traced to per-row positions.
+
 ## The recursion
 
 Each op walks the value's type, one case per constructor, and hands a work set to the next level.
