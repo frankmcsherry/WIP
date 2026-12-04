@@ -211,7 +211,7 @@ impl<'a> Heap<'a> {
         let mut out = vec![self.list_like(x.0, tag_leaf)];
         for ((&l, at), ends) in lanes.iter().zip(&at).zip(lane_ends) {
             let in_order = at.len() == self.hdrs[l].rows && at.iter().enumerate().all(|(i, &p)| i == p);
-            let lane = if in_order { self.handle(l) } else { self.gather(&[&V(l)], &vec![0; at.len()], at) };
+            let lane = if in_order { self.handle(l) } else { self.gather_rows(&V(l), at) };
             out.push(self.list_with(ends, lane));
         }
         self.release(x);

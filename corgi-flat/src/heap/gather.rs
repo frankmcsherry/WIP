@@ -28,6 +28,11 @@ impl<'a> Heap<'a> {
         self.gather_copy(srcs, tags, offs)
     }
 
+    /// Rows `rows` of `src`: [`Heap::gather`] from one source.
+    pub fn gather_rows(&mut self, src: &V, rows: &[usize]) -> V {
+        self.gather(&[src], &vec![0; rows.len()], rows)
+    }
+
     /// [`Heap::gather`] as a copy, never a route: for a caller that will read every row it
     /// gathers, such as a fold's state, where a route would only be resolved at once.
     pub fn gather_copy(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {

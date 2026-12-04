@@ -32,7 +32,7 @@ impl<'a> Heap<'a> {
         let g = self.number_keys(ke, &ends);
         let totals = self.reduce_groups(ve, &g, r);
         let kh = self.handle(ke);
-        let keys = self.gather(&[&kh], &vec![0; g.first.len()], &g.first);
+        let keys = self.gather_rows(&kh, &g.first);
         self.release(kh);
         let pair = self.prod([keys, totals]);
         self.release(ks);

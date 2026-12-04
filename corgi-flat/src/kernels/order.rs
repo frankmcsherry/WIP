@@ -169,7 +169,7 @@ impl<'a> Heap<'a> {
         let (perm, starts, sk) = self.sort_by_key(x.0, k.0);
         let mut run = -1i64;
         let runs: Vec<i64> = starts.iter().map(|&s| { if s { run += 1; } run }).collect();
-        let sv = self.gather(&[&v], &vec![0; perm.len()], &perm);
+        let sv = self.gather_rows(&v, &perm);
         self.release(k);
         self.release(v);
         let r = self.leaf(ColData::i64(runs));
@@ -197,7 +197,7 @@ impl<'a> Heap<'a> {
             a = z;
         }
         let h = self.handle(e);
-        let g = self.gather(&[&h], &vec![0; keep.len()], &keep);
+        let g = self.gather_rows(&h, &keep);
         self.release(h);
         self.release(x);
         self.list_with(out, g)

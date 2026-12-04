@@ -57,7 +57,7 @@ impl<'a> Heap<'a> {
             (keep, out)
         };
         self.release(mask);
-        let g = self.gather(&[&vals], &vec![0; keep.len()], &keep);
+        let g = self.gather_rows(&vals, &keep);
         self.release(vals);
         self.release(x);
         self.list_with(out, g)
@@ -133,7 +133,7 @@ impl<'a> Heap<'a> {
         let (ctx, list) = self.unpair(x);
         let e = self.elems_of(list.0);
         let owner = owners(self.ends(list.0));
-        let c = self.gather(&[&ctx], &vec![0; owner.len()], &owner);
+        let c = self.gather_rows(&ctx, &owner);
         self.release(ctx);
         let e = self.handle(e);
         let p = self.prod([c, e]);
@@ -155,7 +155,7 @@ impl<'a> Heap<'a> {
         for (i, (&t, &o)) in tags.iter().zip(&offs).enumerate() { at[t][o] = i; }
         let mut out = Vec::with_capacity(n);
         for (&l, at) in lanes.iter().zip(&at) {
-            let c = self.gather(&[&ctx], &vec![0; at.len()], at);
+            let c = self.gather_rows(&ctx, at);
             let lane = self.handle(l);
             out.push(self.prod([c, lane]));
         }
@@ -211,7 +211,7 @@ impl<'a> Heap<'a> {
                 let mut at = Vec::with_capacity(*out.last().unwrap_or(&0));
                 for (a, z, _, s, t) in spans { at.extend((a..z).map(|p| if p >= s as i64 && p < t as i64 { p as usize } else { MISS })); }
                 let eh = self.handle(e);
-                let g = self.gather(&[&eh], &vec![0; at.len()], &at);
+                let g = self.gather_rows(&eh, &at);
                 self.release(eh);
                 g
             }
@@ -231,7 +231,7 @@ impl<'a> Heap<'a> {
                     let (a, z) = spans[r];
                     if q >= 0 && (q as usize) < z - a { a + q as usize } else { MISS }
                 }).collect();
-                let g = self.gather(&[&V(e)], &vec![0; abs.len()], &abs);
+                let g = self.gather_rows(&V(e), &abs);
                 g.0
             }
             NodeKind::Prod { start, n } => {
@@ -273,7 +273,7 @@ impl<'a> Heap<'a> {
                             abs
                         })
                     };
-                    let g = self.gather(&[&V(e)], &vec![0; abs.len()], &abs);
+                    let g = self.gather_rows(&V(e), &abs);
                     return self.list_like(p, g).0;
                 }
                 let inner: Vec<usize> = owners(self.ends(p)).into_iter().map(|i| owner[i]).collect();
@@ -306,7 +306,7 @@ impl<'a> Heap<'a> {
         let mut rows_of: Vec<Vec<usize>> = vec![Vec::new(); n];
         let offs: Vec<i64> = t.iter().enumerate().map(|(i, &l)| { rows_of[l].push(i); (rows_of[l].len() - 1) as i64 }).collect();
         let mut lanes = Vec::with_capacity(n);
-        for rows in &rows_of { lanes.push(self.gather(&[&data], &vec![0; rows.len()], rows)); }
+        for rows in &rows_of { lanes.push(self.gather_rows(&data, rows)); }
         self.release(data);
         self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs }, lanes)
     }
