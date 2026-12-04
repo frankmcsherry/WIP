@@ -22,8 +22,9 @@ pub(crate) enum Step<'h> {
 }
 
 impl Step<'_> {
+    /// The row that named row `r` maps to, or [`MISS`].
     #[inline]
-    fn apply(&self, r: usize) -> usize {
+    pub(crate) fn apply(&self, r: usize) -> usize {
         if r == MISS { return MISS; }
         match *self {
             Step::At(c) => {

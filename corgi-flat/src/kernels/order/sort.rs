@@ -402,7 +402,7 @@ fn by_positions(keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties
 }
 
 /// The runs `ties` less those `keep` drops.
-fn prune(keep: Prune, ties: Ties) -> Ties {
+pub(super) fn prune(keep: Prune, ties: Ties) -> Ties {
     match keep { Some(f) => f(ties), None => ties }
 }
 

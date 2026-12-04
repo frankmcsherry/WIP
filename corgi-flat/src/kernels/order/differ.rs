@@ -4,6 +4,7 @@
 
 use crate::col::{key, ColRef, Kind};
 use crate::with_ints;
+use crate::heap::path::Step;
 use crate::heap::{Ends, Heap, NodeKind, MISS, NONE};
 
 /// The pairs of rows [`Heap::pairs_differ`] compares: pair `k` is rows `(k, k + 1)` of the node
@@ -51,9 +52,8 @@ impl<'a> Heap<'a> {
     pub(crate) fn pairs_differ(&self, n: usize, pairs: Pairs, d: &mut [u8]) {
         match self.hdrs[n].kind {
             NodeKind::Select { base, positions } => {
-                let pos = self.positions(positions);
-                let at = |r: usize| if r == MISS || r >= pos.len() { MISS } else { let x = pos.int(r); if x < 0 { MISS } else { x as usize } };
-                let (na, nb): (Vec<usize>, Vec<usize>) = (0..d.len()).map(|k| (at(pairs.a(k)), at(pairs.b(k)))).unzip();
+                let at = Step::At(self.positions(positions));
+                let (na, nb): (Vec<usize>, Vec<usize>) = (0..d.len()).map(|k| (at.apply(pairs.a(k)), at.apply(pairs.b(k)))).unzip();
                 self.pairs_differ(base, Pairs::Explicit(&na, &nb), d);
             }
             NodeKind::Leaf { col, .. } if col == NONE => {}
