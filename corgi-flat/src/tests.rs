@@ -1,0 +1,789 @@
+use crate::col::{parcel, ColData, Kind};
+use crate::heap::{BoundsIn, Heap, Shape, TagsIn, V};
+use std::sync::Arc;
+
+/// `v + k` on an `i64` leaf, and whether it was written in place.
+fn add_scalar(h: &mut Heap<'_>, v: V, k: i64) -> (V, bool) {
+    let wrote = h.leaf_i64s_mut(&v).is_some();
+    (h.map_i64(v, |x| x + k), wrote)
+}
+
+fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
+
+fn text(h: &mut Heap, rows: &[&str]) -> V {
+    let mut ends = Vec::new();
+    let mut bytes = Vec::new();
+    for r in rows { bytes.extend_from_slice(r.as_bytes()); ends.push(bytes.len() as i64); }
+    let b = h.leaf(ColData::u8(bytes));
+    h.list(BoundsIn::Ends(ColData::i64(ends).into()), b)
+}
+
+/// rows of `(Int, Text, Sum[Unit, Int, (Int, Text)])`; `seed` varies the content.
+fn sample(h: &mut Heap, seed: i64) -> V {
+    let a = ints(h, &[seed, seed + 1, seed + 2, seed + 3, seed + 4]);
+    let t = text(h, &["alpha", "", "be", "gamma-delta", "e"]);
+    // lanes: row 0 -> lane 1 (offset 0), row 1 -> lane 0, row 2 -> lane 2 (0), row 3 -> lane 1 (1), row 4 -> lane 2 (1)
+    let unit = h.unit(1);
+    let l1 = ints(h, &[seed * 10, seed * 10 + 1]);
+    let pi = ints(h, &[seed * 100, seed * 100 + 1]);
+    let pt = text(h, &["x", "yz"]);
+    let l2 = h.prod([pi, pt]);
+    let s = h.sum(TagsIn::Column { tags: vec![1, 0, 2, 1, 2], offs: vec![0, 0, 0, 1, 1] }, [unit, l1, l2]);
+    h.prod([a, t, s])
+}
+
+#[test]
+fn gather_matches_picks_across_sources() {
+    let mut h = Heap::new();
+    let s0 = sample(&mut h, 1);
+    let s1 = sample(&mut h, 7);
+    let tags = [1usize, 0, 0, 1, 1, 0, 1, 0];
+    let offs = [4usize, 0, 3, 1, 2, 2, 0, 4];
+    let g = h.gather(&[&s0, &s1], &tags, &offs);
+    assert_eq!(h.rows(&g), tags.len());
+    for i in 0..tags.len() {
+        let src = if tags[i] == 0 { &s0 } else { &s1 };
+        assert_eq!(h.show_row(&g, i), h.show_row(src, offs[i]), "row {i}");
+    }
+    // Gather again from the gathered value (its sum now has a column of tags, its lists ends).
+    let g2 = h.gather(&[&g], &[0, 0, 0], &[7, 3, 5]);
+    for (i, &o) in [7usize, 3, 5].iter().enumerate() { assert_eq!(h.show_row(&g2, i), h.show_row(&g, o)); }
+}
+
+#[test]
+fn gather_of_one_lane_keeps_constant_tags_and_strides() {
+    let mut h = Heap::new();
+    let e = ints(&mut h, &[1, 2, 3, 4, 5, 6]);
+    let l = h.list(BoundsIn::Stride { k: 2, rows: 3 }, e);
+    let g = h.gather(&[&l], &[0, 0], &[2, 0]);
+    h.flat(&g);
+    assert!(matches!(h.ends(g.id()), crate::heap::Ends::Affine(f) if (f.a, f.b) == (2, 2)));
+    assert_eq!(h.show_row(&g, 0), "[5, 6]");
+    assert_eq!(h.show_row(&g, 1), "[1, 2]");
+}
+
+#[test]
+fn a_gather_from_one_source_is_a_route_with_the_same_rows() {
+    let rows = [4usize, 0, 3, 3];
+    let mut h = Heap::new();
+    let s = sample(&mut h, 2);
+    let g = h.gather(&[&s], &[0; 4], &rows);
+    assert!(h.peek(&g).is_some(), "a route, not a copy");
+    for (i, &r) in rows.iter().enumerate() { assert_eq!(h.show_row(&g, i), h.show_row(&s, r)); }
+
+    // The same rows as a copy.
+    let mut c = Heap::without_routes();
+    let s2 = sample(&mut c, 2);
+    let g2 = c.gather(&[&s2], &[0; 4], &rows);
+    assert!(c.peek(&g2).is_none());
+    for i in 0..4 { assert_eq!(h.show_row(&g, i), c.show_row(&g2, i)); }
+}
+
+#[test]
+fn fields_of_a_route_share_its_positions_and_leaves_are_copied() {
+    let mut h = Heap::new();
+    let a = ints(&mut h, &[10, 20, 30]);
+    let t = text(&mut h, &["x", "yy", "zzz"]);
+    let u = text(&mut h, &["p", "", "q"]);
+    let inner = h.prod([t, u]);
+    let p = h.prod([a, inner]);
+    let g = h.gather(&[&p], &[0; 2], &[2, 0]);
+    let (_, positions) = h.peek(&g).unwrap();
+    let g1 = h.share(&g);
+    let f0 = h.field(g, 0);
+    assert!(h.peek(&f0).is_none(), "a leaf field is copied");
+    assert_eq!(&*h.ints(&f0), &[30, 10]);
+    let f1 = h.field(g1, 1);
+    let (_, pos1) = h.peek(&f1).expect("a product field stays a route");
+    assert_eq!(pos1, positions, "the field's route shares the positions");
+    assert_eq!(h.show_row(&f1, 0), "([b122, b122, b122], [b113])");
+}
+
+#[test]
+fn a_route_of_a_route_composes_and_resolving_rewrites_in_place() {
+    let mut h = Heap::new();
+    let s = sample(&mut h, 3);
+    let (base, _) = { let g = h.gather(&[&s], &[0; 3], &[4, 2, 0]); let b = h.peek(&g).unwrap(); h.release(g); b };
+    let g = h.gather(&[&s], &[0; 3], &[4, 2, 0]);
+    let gg = h.gather(&[&g], &[0; 2], &[2, 0]);
+    assert_eq!(h.peek(&gg).unwrap().0, base, "no route over a route");
+    assert_eq!(h.show_row(&gg, 0), h.show_row(&s, 0));
+    assert_eq!(h.show_row(&gg, 1), h.show_row(&s, 4));
+    let keep = h.share(&gg);
+    let before = h.show_row(&gg, 1);
+    h.flat(&gg);
+    assert!(h.peek(&keep).is_none(), "every holder sees the resolved node");
+    assert_eq!(h.show_row(&keep, 1), before);
+    let term = h.extract(gg);
+    let mut j = Heap::new();
+    let v = j.import(&term);
+    assert_eq!(j.show_row(&v, 1), before);
+}
+
+#[test]
+fn a_gather_miss_reads_as_the_default() {
+    // Positions 9 and 99 name no row of a five-row value: they read as (0, [], lane 0's ()).
+    for routes in [false, true] {
+        let mut h = if routes { Heap::new() } else { Heap::without_routes() };
+        let s = sample(&mut h, 1);
+        let g = h.gather(&[&s], &[0; 4], &[9, 0, 99, 3]);
+        h.flat(&g);
+        assert_eq!(h.show_row(&g, 0), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&g, 1), h.show_row(&s, 0));
+        assert_eq!(h.show_row(&g, 2), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&g, 3), h.show_row(&s, 3));
+        // Through two sources, and through a route of a route.
+        let s2 = sample(&mut h, 5);
+        let g2 = h.gather(&[&s, &s2], &[1, 0], &[7, 2]);
+        assert_eq!(h.show_row(&g2, 0), "(0, [], #0 ())");
+        let r = h.gather(&[&s], &[0; 2], &[42, 1]);
+        let rr = h.gather(&[&r], &[0; 3], &[1, 0, 5]);
+        h.flat(&rr);
+        assert_eq!(h.show_row(&rr, 1), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&rr, 2), "(0, [], #0 ())");
+        assert_eq!(h.show_row(&rr, 0), h.show_row(&s, 1));
+    }
+}
+
+#[test]
+fn floats_gather_and_travel() {
+    let mut words = vec![0i64; 3];
+    bytemuck::cast_slice_mut::<i64, f64>(&mut words).copy_from_slice(&[1.5, -0.0, f64::NAN]);
+    let mut lanes = parcel(&mut words, &[(Kind::F64, 0..3, 3)]).into_iter();
+    let mut h = Heap::new();
+    let f = h.leaf(lanes.next().unwrap());
+    let g = h.gather(&[&f], &[0; 4], &[2, 0, 1, 7]);
+    let term = h.extract(g);
+    let mut j = Heap::new();
+    let v = j.import(&term);
+    assert_eq!(j.plain(&v), crate::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
+}
+
+/// The column holding a list's row ends.
+fn ends_col(h: &Heap, v: &V) -> usize {
+    match h.header(v).kind {
+        crate::heap::NodeKind::List { ends, .. } => ends,
+        k => panic!("a list with row ends expected, found {k:?}"),
+    }
+}
+
+/// `[(1, 10), (2, 20), (3, 30)]` and `[(4, 40)]`, as a list of pairs.
+fn pairs(h: &mut Heap) -> V {
+    let a = ints(h, &[1, 2, 3, 4]);
+    let b = ints(h, &[10, 20, 30, 40]);
+    let p = h.prod([a, b]);
+    h.list(BoundsIn::Ends(ColData::i64(vec![3, 4]).into()), p)
+}
+
+#[test]
+fn transpose_shares_row_ends_and_a_prefix_of_one_leaves_the_other() {
+    let mut h = Heap::new();
+    let l = pairs(&mut h);
+    let t = h.transpose(l);
+    let (a, b) = h.unpair(t);
+    assert_eq!(ends_col(&h, &a), ends_col(&h, &b), "both lists hold one row-ends column");
+    // `a` is held alone, but its row ends are not: shortening it copies them.
+    let a = h.prefix(a, 1);
+    assert_ne!(ends_col(&h, &a), ends_col(&h, &b));
+    assert_eq!(h.show_row(&a, 0), "[1, 2, 3]");
+    assert_eq!(h.show_row(&b, 1), "[40]", "the other list keeps both rows");
+}
+
+#[test]
+fn a_shared_column_leaves_once_and_comes_back_shared() {
+    let mut h = Heap::new();
+    let l = pairs(&mut h);
+    let t = h.transpose(l);
+    let term = h.extract(t);
+    assert_eq!(term.cols.len(), 3, "two leaves and one row-ends column");
+    let v = h.import_owned(term);
+    let (a, b) = h.unpair(v);
+    assert_eq!(ends_col(&h, &a), ends_col(&h, &b));
+    assert_eq!(h.show_row(&b, 0), "[10, 20, 30]");
+}
+
+#[test]
+fn gather_range_reads_through_a_route_without_resolving_it() {
+    let mut h = Heap::new();
+    // Rows [10, 11, 12] and [20, 21]; a route picks row 1, row 0, row 1.
+    let e = ints(&mut h, &[10, 11, 12, 20, 21]);
+    let l = h.list(BoundsIn::Ends(ColData::i64(vec![3, 5]).into()), e);
+    let r = h.gather(&[&l], &[0, 0, 0], &[1, 0, 1]);
+    assert!(h.peek(&r).is_some(), "a gather of a list from one source is a route");
+    let keep = h.share(&r);
+    let lo = ints(&mut h, &[1, 0, -1]);
+    let hi = ints(&mut h, &[2, 2, 1]);
+    let range = h.prod([lo, hi]);
+    let x = h.prod([range, r]);
+    let g = h.apply_move(&crate::kernels::moves::MoveOp::GatherRange, x);
+    assert!(h.peek(&keep).is_some(), "the route was read through, not resolved");
+    assert_eq!(h.show_row(&g, 0), "[21]");
+    assert_eq!(h.show_row(&g, 1), "[10, 11]");
+    assert_eq!(h.show_row(&g, 2), "[0, 20]", "position -1 is a miss and reads as zero");
+}
+
+#[test]
+fn weave_inverts_unweave() {
+    use crate::kernels::shape::ShapeOp;
+    let mut h = Heap::new();
+    // Rows [#1 7, #0 1, #0 2] and [#1 8]: lane 0 holds 1, 2; lane 1 holds 8, 7 (out of element order).
+    let a = ints(&mut h, &[1, 2]);
+    let b = ints(&mut h, &[8, 7]);
+    let s = h.sum(TagsIn::Column { tags: vec![1, 0, 0, 1], offs: vec![1, 0, 1, 0] }, [a, b]);
+    let l = h.list(BoundsIn::Ends(ColData::i64(vec![3, 4]).into()), s);
+    let before = (h.show_row(&l, 0), h.show_row(&l, 1));
+    let u = h.apply_shape(&ShapeOp::Unweave, l);
+    assert_eq!(h.show_row(&u, 0), "([b1, b0, b0], [1, 2], [7])");
+    assert_eq!(h.show_row(&u, 1), "([b1], [], [8])");
+    let w = h.apply_shape(&ShapeOp::Weave, u);
+    assert_eq!((h.show_row(&w, 0), h.show_row(&w, 1)), before);
+}
+
+#[test]
+fn an_empty_list_constant_keeps_its_element_shape() {
+    use crate::heap::Const;
+    use crate::inspect::Plain;
+    let mut h = Heap::new();
+    let text = Shape::List(Box::new(Shape::Leaf(Kind::I64)));
+    let c = h.constant(&Const::List(text, Vec::new()));
+    assert_eq!(h.plain(&c), Plain::List(vec![0], Box::new(Plain::List(vec![], Box::new(Plain::Ints(vec![]))))));
+}
+
+#[test]
+fn in_place_only_when_unique() {
+    let mut h = Heap::new();
+    let a = ints(&mut h, &[1, 2, 3]);
+    let (a, wrote) = add_scalar(&mut h, a, 1);
+    assert!(wrote, "a unique leaf is written in place");
+    let b = h.share(&a);
+    let (c, wrote) = add_scalar(&mut h, a, 1);
+    assert!(!wrote, "a shared leaf is copied");
+    assert_eq!(&*h.ints(&b), &[2, 3, 4]);
+    assert_eq!(&*h.ints(&c), &[3, 4, 5]);
+    // Once the other handle is gone, `b` is unique again.
+    h.release(c);
+    let (_b, wrote) = add_scalar(&mut h, b, 1);
+    assert!(wrote);
+}
+
+#[test]
+fn field_of_unique_product_stays_writable() {
+    let mut h = Heap::new();
+    let a = ints(&mut h, &[1, 2]);
+    let b = ints(&mut h, &[3, 4]);
+    let p = h.prod([a, b]);
+    let f = h.field(p, 0);
+    let (_, wrote) = add_scalar(&mut h, f, 1);
+    assert!(wrote, "the product was consumed, so its field is unique");
+
+    let a = ints(&mut h, &[1, 2]);
+    let b = ints(&mut h, &[3, 4]);
+    let p = h.prod([a, b]);
+    let keep = h.share(&p);
+    let f = h.field(p, 0);
+    let (_, wrote) = add_scalar(&mut h, f, 1);
+    assert!(!wrote, "the product is still held, so its field is shared");
+    assert_eq!(h.show_row(&keep, 0), "(1, 3)", "the held product did not change");
+}
+
+#[test]
+fn extract_then_import_round_trips_and_keeps_uniqueness() {
+    let mut h = Heap::new();
+    let s = sample(&mut h, 3);
+    let rows: Vec<String> = (0..5).map(|i| h.show_row(&s, i)).collect();
+    let term = h.extract(s);
+    h.reset();
+    for c in &term.cols { assert_eq!(Arc::strong_count(c), 1, "after the arena lets go, the term holds its columns alone"); }
+
+    // By reference: the term keeps its columns, so they are shared.
+    let v = h.import(&term);
+    for (i, r) in rows.iter().enumerate() { assert_eq!(&h.show_row(&v, i), r); }
+    let f = h.field(v, 0);
+    let (_, wrote) = add_scalar(&mut h, f, 1);
+    assert!(!wrote, "an imported-by-reference column is shared with the term");
+    h.reset();
+
+    // By value: the columns move in, and stay writable.
+    let v = h.import_owned(term);
+    let f = h.field(v, 0);
+    let (f, wrote) = add_scalar(&mut h, f, 1);
+    assert!(wrote, "an imported-by-value column the term held alone is writable");
+    assert_eq!(&*h.ints(&f), &[4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn extract_copies_a_shared_header_once() {
+    let mut h = Heap::new();
+    let a = ints(&mut h, &[1, 2]);
+    let a2 = h.share(&a);
+    let p = h.prod([a, a2]);
+    let term = h.extract(p);
+    assert_eq!(term.hdrs.len(), 2, "one leaf and one product");
+    assert_eq!(term.cols.len(), 1);
+    let v = h.import(&term);
+    assert_eq!(h.show_row(&v, 1), "(2, 2)");
+}
+
+#[test]
+fn empty_values_have_zero_rows_and_gather() {
+    let mut h = Heap::new();
+    let text = Shape::List(Box::new(Shape::Leaf(Kind::U8)));
+    let shape = Shape::Sum(vec![Shape::Prod(vec![]), Shape::Prod(vec![Shape::Leaf(Kind::I64), text.clone()]), text]);
+    let e = h.empty(&shape);
+    assert_eq!(h.rows(&e), 0);
+    assert_eq!(h.headers(), shape.headers());
+    let g = h.gather(&[&e], &[], &[]);
+    assert_eq!(h.rows(&g), 0);
+}
+
+#[test]
+fn lanes_hydrate_a_value_without_copying() {
+    // One buffer of words: an Int column of 3, then Text row ends (3), then 11 bytes of text.
+    let mut words = vec![0i64; 3 + 3 + 2];
+    words[0..3].copy_from_slice(&[10, 20, 30]);
+    words[3..6].copy_from_slice(&[5, 5, 11]);
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words[6..8]);
+    bytes[..11].copy_from_slice(b"helloworld!");
+    let ptr = words.as_ptr();
+    let term = {
+        let mut lanes = parcel(&mut words, &[(Kind::I64, 0..3, 3), (Kind::I64, 3..6, 3), (Kind::U8, 6..8, 11)]).into_iter();
+        let (ints_l, ends_l, bytes_l) = (lanes.next().unwrap(), lanes.next().unwrap(), lanes.next().unwrap());
+
+        let mut h = Heap::new();
+        let n = h.leaf(ints_l);
+        let b = h.leaf(bytes_l);
+        let t = h.list(BoundsIn::Ends(ends_l.into()), b);
+        let v = h.prod([n, t]);
+        let x = h.share(&v);
+        let f = h.field(x, 0);
+        assert_eq!(h.ints(&f).as_ptr(), ptr, "the leaf reads the input buffer itself");
+        h.release(f);
+        assert_eq!(h.show_row(&v, 0), "(10, [b104, b101, b108, b108, b111])");
+        assert_eq!(h.show_row(&v, 1), "(20, [])");
+        assert_eq!(h.show_row(&v, 2), "(30, [b119, b111, b114, b108, b100, b33])");
+
+        // Extract copies the borrowed lanes it reaches, so the term outlives the buffer's borrow.
+        let keep = h.share(&v);
+        let term = h.extract(keep);
+        h.release(v);
+        term
+    };
+    let mut h = Heap::new();
+    let v = h.import(&term);
+    assert_eq!(h.show_row(&v, 2), "(30, [b119, b111, b114, b108, b100, b33])");
+}
+
+#[test]
+fn a_borrowed_lane_held_alone_is_written_in_the_input_buffer() {
+    let mut words = vec![1i64, 2, 3, 4];
+    {
+        let mut lanes = parcel(&mut words, &[(Kind::I64, 0..2, 2), (Kind::I64, 2..4, 2)]).into_iter();
+        let (a, b) = (lanes.next().unwrap(), lanes.next().unwrap());
+        let mut h = Heap::new();
+        let a = h.leaf(a);
+        let b = h.leaf(b);
+        let (a, wrote) = add_scalar(&mut h, a, 10);
+        assert!(wrote, "a lane held alone is written in place");
+        let b2 = h.share(&b);
+        let (_, wrote) = add_scalar(&mut h, b, 10);
+        assert!(!wrote, "a shared lane is copied, and the input is left alone");
+        h.release(a);
+        h.release(b2);
+    }
+    assert_eq!(words, vec![11, 12, 3, 4]);
+}
+
+#[test]
+#[should_panic(expected = "overlap")]
+fn lanes_must_not_overlap() {
+    let mut words = vec![0i64; 4];
+    let _ = parcel(&mut words, &[(Kind::I64, 0..3, 3), (Kind::I64, 2..4, 2)]);
+}
+
+mod eval_tests {
+    use crate::col::ColData;
+    use crate::eval::{eval, Builder, Op, Program};
+    use crate::heap::{BoundsIn, Heap, V};
+    use crate::inspect::Plain;
+    use crate::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
+
+    fn list(h: &mut Heap, rows: &[&[i64]]) -> V {
+        let (mut ends, mut xs) = (Vec::new(), Vec::new());
+        for r in rows { xs.extend_from_slice(r); ends.push(xs.len() as i64); }
+        let e = h.leaf(ColData::i64(xs));
+        h.list(BoundsIn::Ends(ColData::i64(ends).into()), e)
+    }
+
+    /// `input map (x -> ((x, 3) mul, 1) add)`
+    fn map_affine() -> Program {
+        let mut body = Builder::default();
+        let x = body.input();
+        let m = body.op(WiseOp::BinK(Bin::Mul, Num::I(3), false), x);
+        let a = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), m);
+        let body = body.finish(a);
+        let mut b = Builder::default();
+        let i = b.input();
+        let o = b.op(Op::Map(body), i);
+        b.finish(o)
+    }
+
+    #[test]
+    fn map_writes_a_unique_list_in_place() {
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[], &[3]]);
+        let before = { let s = h.share(&v); let e = h.elems(s); let p = h.ints(&e).as_ptr(); h.release(e); p };
+        let out = eval(&mut h, &map_affine(), v);
+        assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
+        let e = h.elems(out);
+        assert_eq!(h.ints(&e).as_ptr(), before, "the elements were written where they were");
+    }
+
+    #[test]
+    fn map_leaves_a_shared_list_alone() {
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[], &[3]]);
+        let keep = h.share(&v);
+        let out = eval(&mut h, &map_affine(), v);
+        assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
+        assert_eq!(h.plain(&keep), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![1, 2, 3]))));
+    }
+
+    #[test]
+    fn a_pair_read_twice() {
+        // let (a, b) = input in ((a, b) add, (a, b) mul)
+        let mut b = Builder::default();
+        let i = b.input();
+        let x = b.op(Op::Field(0), i);
+        let y = b.op(Op::Field(1), i);
+        let p = b.tuple(&[x, y]);
+        let s = b.op(WiseOp::Bin(Bin::Add), p);
+        let q = b.tuple(&[x, y]);
+        let m = b.op(WiseOp::Bin(Bin::Mul), q);
+        let o = b.tuple(&[s, m]);
+        let prog = b.finish(o);
+        let mut h = Heap::new();
+        let a = h.leaf(ColData::i64(vec![1, 2, 3]));
+        let c = h.leaf(ColData::i64(vec![10, 20, 30]));
+        let v = h.prod([a, c]);
+        let out = eval(&mut h, &prog, v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![11, 22, 33]), Plain::Ints(vec![10, 40, 90])]));
+    }
+
+    #[test]
+    fn fold_add_and_len() {
+        // (input fold_add, input len)
+        let mut b = Builder::default();
+        let i = b.input();
+        let f = b.op(RowsOp::Reduce(Red::Add), i);
+        let l = b.op(ShapeOp::Len, i);
+        let o = b.tuple(&[f, l]);
+        let prog = b.finish(o);
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[], &[3, 4, 5]]);
+        let out = eval(&mut h, &prog, v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![3, 0, 12]), Plain::Ints(vec![2, 0, 3])]));
+    }
+
+    /// `let (s, xs) = input in (s, xs) fold ((acc, x) -> (acc, x) add)`
+    fn fold_sum() -> Program {
+        let mut body = Builder::default();
+        let p = body.input();
+        let o = body.op(WiseOp::Bin(Bin::Add), p);
+        let body = body.finish(o);
+        let mut b = Builder::default();
+        let i = b.input();
+        let o = b.op(Op::Fold(body), i);
+        b.finish(o)
+    }
+
+    /// `(s, xs) fold ((acc, x) -> ((acc.0, x) add, (acc.1, 1) add))`: a sum and a count.
+    fn fold_sum_count() -> Program {
+        let mut body = Builder::default();
+        let p = body.input();
+        let acc = body.op(Op::Field(0), p);
+        let x = body.op(Op::Field(1), p);
+        let a0 = body.op(Op::Field(0), acc);
+        let a1 = body.op(Op::Field(1), acc);
+        let t = body.tuple(&[a0, x]);
+        let s = body.op(WiseOp::Bin(Bin::Add), t);
+        let c = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), a1);
+        let o = body.tuple(&[s, c]);
+        let body = body.finish(o);
+        let mut b = Builder::default();
+        let i = b.input();
+        let o = b.op(Op::Fold(body), i);
+        b.finish(o)
+    }
+
+    #[test]
+    fn fold_rows_of_different_lengths() {
+        let mut h = Heap::new();
+        let seed = h.leaf(ColData::i64(vec![10, 20, 30, 40]));
+        let xs = list(&mut h, &[&[1, 2], &[], &[3, 4, 5], &[7]]);
+        let v = h.prod([seed, xs]);
+        let out = eval(&mut h, &fold_sum(), v);
+        assert_eq!(h.plain(&out), Plain::Ints(vec![13, 20, 42, 47]));
+    }
+
+    #[test]
+    fn fold_with_a_pair_state() {
+        let mut h = Heap::new();
+        let s0 = h.leaf(ColData::i64(vec![0, 0, 0]));
+        let s1 = h.leaf(ColData::i64(vec![100, 200, 300]));
+        let seed = h.prod([s0, s1]);
+        let xs = list(&mut h, &[&[5], &[1, 2, 3, 4], &[]]);
+        let v = h.prod([seed, xs]);
+        let out = eval(&mut h, &fold_sum_count(), v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![5, 10, 0]), Plain::Ints(vec![101, 204, 300])]));
+    }
+
+    #[test]
+    fn fold_rows_all_one_length() {
+        let mut h = Heap::new();
+        let seed = h.leaf(ColData::i64(vec![1, 2]));
+        let xs = list(&mut h, &[&[1, 1], &[2, 2]]);
+        let v = h.prod([seed, xs]);
+        let out = eval(&mut h, &fold_sum(), v);
+        assert_eq!(h.plain(&out), Plain::Ints(vec![3, 6]));
+    }
+
+    #[test]
+    fn a_map_body_inside_a_longer_program() {
+        // (input map (x -> (x, x) mul), input len): the body reads its input twice, and runs
+        // while the outer program still has steps left to count.
+        let mut body = Builder::default();
+        let x = body.input();
+        let p = body.tuple(&[x, x]);
+        let m = body.op(WiseOp::Bin(Bin::Mul), p);
+        let body = body.finish(m);
+        let mut b = Builder::default();
+        let i = b.input();
+        let sq = b.op(Op::Map(body), i);
+        let l = b.op(ShapeOp::Len, i);
+        let o = b.tuple(&[sq, l]);
+        let prog = b.finish(o);
+        let mut h = Heap::new();
+        let v = list(&mut h, &[&[1, 2], &[3]]);
+        let out = eval(&mut h, &prog, v);
+        assert_eq!(h.plain(&out), Plain::Tuple(vec![
+            Plain::List(vec![2, 3], Box::new(Plain::Ints(vec![1, 4, 9]))),
+            Plain::Ints(vec![2, 1]),
+        ]));
+    }
+}
+
+/// Densifying a leaf for a gather leaves a column it shares affine: a sum's constant tags, read
+/// as a leaf (as `unweave` does), keep the sum's one-lane fast path.
+#[test]
+fn densify_leaves_shared_affine_columns_alone() {
+    let mut h = Heap::new();
+    let lane = h.leaf(crate::col::ColData::i64(vec![7, 8, 9]));
+    let s = h.sum(TagsIn::Const { tag: 0, rows: 3 }, [lane]);
+    let crate::heap::NodeKind::Sum { tags, .. } = h.header(&s).kind else { panic!() };
+    let t = h.leaf_on(tags);
+    let other = h.leaf(crate::col::ColData::i64(vec![5]));
+    // Two sources, so the constant fast path does not apply and the tag leaf is made dense.
+    let g = h.gather(&[&t, &other], &[0, 1, 0], &[2, 0, 1]);
+    assert_eq!(&*h.ints(&g), &[0, 5, 0]);
+    assert_eq!(h.const_tag(s.id()), Some(0), "the sum's tags stay affine");
+}
+
+/// Random values of random shapes for the sort: leaves at each storage, products, sums, lists of
+/// leaves and lists of anything, empty rows and repeats included.
+mod sort_random {
+    use crate::col::ColData;
+    use crate::heap::{Ends, Heap, TagsIn, V};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
+        fn below(&mut self, k: u64) -> u64 { self.next() % k }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Sh { Int, Byte, Float, Const, Prod(Vec<Sh>), Sum(Vec<Sh>), List(Box<Sh>) }
+
+    fn shape(r: &mut Rng, depth: u32) -> Sh {
+        let leaf = |r: &mut Rng| match r.below(4) { 0 => Sh::Int, 1 => Sh::Byte, 2 => Sh::Float, _ => Sh::Const };
+        if depth == 0 { return leaf(r); }
+        match r.below(6) {
+            0 | 1 => leaf(r),
+            2 => Sh::Prod((0..r.below(4)).map(|_| shape(r, depth - 1)).collect()),
+            3 => Sh::Sum((0..2 + r.below(2)).map(|_| shape(r, depth - 1)).collect()),
+            _ => Sh::List(Box::new(shape(r, depth - 1))),
+        }
+    }
+
+    fn value(h: &mut Heap, r: &mut Rng, sh: &Sh, n: usize) -> V {
+        match sh {
+            Sh::Int => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
+            Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
+            Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.5, 0.0, 1.5, f64::INFINITY][r.below(4) as usize]).collect())),
+            Sh::Const => h.leaf(ColData::i64(vec![7; n])),
+            Sh::Prod(fs) if fs.is_empty() => h.unit(n),
+            Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
+            Sh::Sum(ls) => {
+                let tags: Vec<u8> = (0..n).map(|_| r.below(ls.len() as u64) as u8).collect();
+                let mut count = vec![0i64; ls.len()];
+                let offs: Vec<i64> = tags.iter().map(|&t| { count[t as usize] += 1; count[t as usize] - 1 }).collect();
+                let lanes: Vec<V> = ls.iter().zip(&count).map(|(l, &c)| value(h, r, l, c as usize)).collect();
+                h.sum(TagsIn::Column { tags, offs }, lanes)
+            }
+            Sh::List(e) => {
+                let mut ends = Vec::with_capacity(n);
+                let mut total = 0;
+                for _ in 0..n { total += if r.below(8) == 0 { r.below(20) } else { r.below(4) } as usize; ends.push(total); }
+                let elems = value(h, r, e, total);
+                h.list_with(ends, elems)
+            }
+        }
+    }
+
+    /// Find against `signs`: each needle's bounds in a sorted haystack are the counts of rows
+    /// below it and at or below it, for leaves (searched directly) and anything else (in lockstep).
+    #[test]
+    fn find_agrees_with_structural_comparison() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..200 {
+            let sh = shape(&mut r, 2);
+            let (n, k) = (1 + r.below(30) as usize, 1 + r.below(10) as usize);
+            let mut h = Heap::new();
+            let hay = value(&mut h, &mut r, &sh, n);
+            let (perm, _) = h.sort_rows(&hay, Ends::Col(&[n as i64]));
+            let sorted = h.gather(&[&hay], &vec![0; n], &perm);
+            let picks: Vec<usize> = (0..k).map(|_| r.below(n as u64) as usize).collect();
+            let fresh = value(&mut h, &mut r, &sh, k);
+            // Needles: some rows of the haystack, some fresh rows.
+            let needles = h.gather(&[&hay, &fresh], &(0..k).map(|i| i % 2).collect::<Vec<_>>(), &(0..k).map(|i| if i % 2 == 0 { picks[i] } else { i }).collect::<Vec<_>>());
+            let expect: Vec<(i64, i64)> = (0..k).map(|i| {
+                let s = h.signs(needles.id(), sorted.id(), &vec![i; n], &(0..n).collect::<Vec<_>>());
+                (s.iter().filter(|&&x| x > 0).count() as i64, s.iter().filter(|&&x| x >= 0).count() as i64)
+            }).collect();
+            let (nl, hl) = (h.list_with(vec![k], needles), h.list_with(vec![n], sorted));
+            let x = h.prod([nl, hl]);
+            let out = h.find(x);
+            let crate::inspect::Plain::List(_, pair) = h.plain(&out) else { panic!() };
+            let crate::inspect::Plain::Tuple(fields) = *pair else { panic!() };
+            let (crate::inspect::Plain::Ints(lo), crate::inspect::Plain::Ints(hi)) = (&fields[0], &fields[1]) else { panic!() };
+            let got: Vec<(i64, i64)> = lo.iter().copied().zip(hi.iter().copied()).collect();
+            assert_eq!(got, expect, "case {case} {sh:?}");
+        }
+    }
+
+    /// The survey against a merge by `signs`, one pair at a time: the same maximal runs, for
+    /// sides of different sizes, some rows shared and some not.
+    #[test]
+    fn survey_agrees_with_structural_comparison() {
+        use crate::kernels::order::Run;
+        let mut r = Rng(0x1234_5678_9abc_def1);
+        for case in 0..400 {
+            let sh = shape(&mut r, 3);
+            let (n, m) = (r.below(40) as usize, r.below(40) as usize);
+            let mut h = Heap::new();
+            let sorted = |h: &mut Heap, v: V, n: usize| { let (perm, _) = h.sort_rows(&v, Ends::Col(&[n as i64])); h.gather(&[&v], &vec![0; n], &perm) };
+            let x = value(&mut h, &mut r, &sh, n);
+            let fresh = value(&mut h, &mut r, &sh, m);
+            // The second side: some rows of the first, some fresh.
+            let y = h.gather(&[&x, &fresh], &(0..m).map(|i| if n > 0 && i % 2 == 0 { 0 } else { 1 }).collect::<Vec<_>>(), &(0..m).map(|i| if n > 0 && i % 2 == 0 { r.below(n as u64) as usize } else { i }).collect::<Vec<_>>());
+            let (a, b) = (sorted(&mut h, x, n), sorted(&mut h, y, m));
+            let cmp = |h: &mut Heap, p: &V, i: usize, q: &V, j: usize| h.signs(p.id(), q.id(), &[i], &[j])[0];
+            let (mut i, mut j, mut expect) = (0, 0, Vec::new());
+            while i < n || j < m {
+                if j == m { expect.push(Run::A(i, n)); break; }
+                if i == n { expect.push(Run::B(j, m)); break; }
+                let s = cmp(&mut h, &a, i, &b, j);
+                let (si, sj) = (i, j);
+                if s < 0 { while i < n && cmp(&mut h, &a, i, &b, j) < 0 { i += 1; } expect.push(Run::A(si, i)); }
+                else if s > 0 { while j < m && cmp(&mut h, &a, i, &b, j) > 0 { j += 1; } expect.push(Run::B(sj, j)); }
+                else {
+                    while i < n && cmp(&mut h, &a, i, &a, si) == 0 { i += 1; }
+                    while j < m && cmp(&mut h, &b, j, &a, si) == 0 { j += 1; }
+                    expect.push(Run::Both(si, i, sj, j));
+                }
+            }
+            assert_eq!(h.survey(&a, &b), expect, "case {case} {sh:?} ({n} against {m})");
+        }
+    }
+
+    /// The sort against `signs`, the flat engine's structural comparison: each segment in order,
+    /// runs starting exactly where neighbours differ, equal rows in their input order, and the
+    /// ranks ordered as the rows.
+    #[test]
+    fn sort_agrees_with_structural_comparison() {
+        let mut r = Rng(0x2545_f491_4f6c_dd1d);
+        for case in 0..400 {
+            let sh = shape(&mut r, 3);
+            let n = 1 + r.below(60) as usize;
+            let mut h = Heap::new();
+            let v = value(&mut h, &mut r, &sh, n);
+            let mut ends: Vec<i64> = (1..n).filter(|_| r.below(8) == 0).map(|i| i as i64).collect();
+            ends.push(n as i64);
+            let (perm, starts) = h.sort_rows(&v, Ends::Col(&ends));
+            let mut sorted = perm.clone();
+            sorted.sort();
+            assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "case {case} {sh:?}: a permutation");
+            let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|q| (perm[q - 1], perm[q])).unzip();
+            let signs = h.signs(v.id(), v.id(), &prev, &cur);
+            let seg_of = |row: usize| ends.partition_point(|&e| e as usize <= row);
+            for (q, &row) in perm.iter().enumerate() { assert_eq!(seg_of(row), seg_of(q), "case {case}: rows stay in their segment"); }
+            for q in 1..n {
+                let boundary = seg_of(q) != seg_of(q - 1);
+                if !boundary {
+                    assert!(signs[q - 1] <= 0, "case {case} {sh:?}: positions {} and {q} out of order", q - 1);
+                    if signs[q - 1] == 0 { assert!(perm[q - 1] < perm[q], "case {case} {sh:?}: not stable"); }
+                }
+                assert_eq!(starts[q], boundary || signs[q - 1] != 0, "case {case} {sh:?}: run start at {q}");
+            }
+            // The rows the sort emits are the rows at the sorted positions.
+            let (perm2, _, sorted) = h.sort_within(v.id(), &Ends::Col(&ends), true);
+            assert_eq!(perm2, perm, "case {case}: the same order with and without emitting");
+            let sorted = sorted.unwrap();
+            let gathered = h.gather_copy(&[&v], &vec![0; n], &perm);
+            assert_eq!(h.plain(&sorted), h.plain(&gathered), "case {case} {sh:?}: emitted rows");
+            let ranks = h.ranks(v.id());
+            let all: Vec<usize> = (0..n).collect();
+            for (i, j) in all.iter().flat_map(|&i| all.iter().map(move |&j| (i, j))) {
+                let s = h.signs(v.id(), v.id(), &[i], &[j])[0];
+                assert_eq!(ranks[i].cmp(&ranks[j]) as i8, s.signum(), "case {case} {sh:?}: ranks of rows {i} and {j}");
+            }
+        }
+    }
+}
+
+/// Select blends into a side held only by the select, and leaves a side held elsewhere as it was.
+#[test]
+fn select_writes_in_place_only_into_an_unshared_side() {
+    let blend = |h: &mut Heap, share_then: bool, share_other: bool| {
+        let mask = h.leaf(ColData::u8(vec![1, 0, 1, 0]));
+        let then = h.leaf(ColData::i64(vec![10, 11, 12, 13]));
+        let other = h.leaf(ColData::i64(vec![20, 21, 22, 23]));
+        let keep_t = share_then.then(|| h.handle(then.id()));
+        let keep_o = share_other.then(|| h.handle(other.id()));
+        let out = h.select(mask, then, other);
+        assert_eq!(&*h.ints(&out), &[10, 21, 12, 23]);
+        if let Some(t) = keep_t { assert_eq!(&*h.ints(&t), &[10, 11, 12, 13], "a shared then is untouched"); }
+        if let Some(o) = keep_o { assert_eq!(&*h.ints(&o), &[20, 21, 22, 23], "a shared other is untouched"); }
+    };
+    let mut h = Heap::new();
+    for (t, o) in [(false, false), (true, false), (false, true), (true, true)] { blend(&mut h, t, o); }
+    // A side that is affine (row numbers) is read, not written.
+    let mask = h.leaf(ColData::u8(vec![1, 0, 1]));
+    let then = h.leaf(ColData::i64(vec![7, 7, 7]));
+    let rows = h.affine_leaf(crate::col::Affine::iota(3));
+    let out = h.select(mask, then, rows);
+    assert_eq!(&*h.ints(&out), &[7, 1, 7]);
+    // Bytes against words, and a constant against words: written into the words.
+    let mask = h.leaf(ColData::u8(vec![1, 0]));
+    let (bytes, words) = (h.leaf(ColData::u8(vec![1, 2])), h.leaf(ColData::i64(vec![300, 400])));
+    let out = h.select(mask, bytes, words);
+    assert_eq!(&*h.ints(&out), &[1, 400]);
+    let mask = h.leaf(ColData::u8(vec![1, 0]));
+    let (k, words) = (h.affine_leaf(crate::col::Affine::constant(5, 2)), h.leaf(ColData::i64(vec![300, 400])));
+    let out = h.select(mask, k, words);
+    assert_eq!(&*h.ints(&out), &[5, 400]);
+    // Bytes blend as bytes.
+    let mask = h.leaf(ColData::u8(vec![0, 1]));
+    let (a, b) = (h.leaf(ColData::u8(vec![1, 2])), h.leaf(ColData::u8(vec![3, 4])));
+    let out = h.select(mask, a, b);
+    assert_eq!(&*h.ints(&out), &[3, 2]);
+}

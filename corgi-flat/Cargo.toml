@@ -1,0 +1,21 @@
+[package]
+name = "corgi-flat"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A candidate flat header representation for corgi values (design spike)."
+
+[dependencies]
+mimalloc = { version = "0.1.48", optional = true }
+bytemuck = "1.25"
+corgi = { path = "../corgi" }
+
+[features]
+mi = ["dep:mimalloc"]
+# corgi's own time per op, for `corpus --profile`.
+cprofile = ["corgi/profile"]
+
+[profile.release]
+debug = true
+
+[workspace]
