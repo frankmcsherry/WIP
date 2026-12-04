@@ -261,7 +261,6 @@ impl ColData {
     pub fn get_mut<T: Elem>(&mut self) -> &mut [T] {
         T::of_store_mut(&mut self.store).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND))
     }
-    pub fn i64s_mut(&mut self) -> &mut [i64] { self.get_mut() }
 }
 
 impl std::fmt::Debug for ColData {

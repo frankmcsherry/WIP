@@ -6,11 +6,10 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::col::{key, Affine, ColData, ColRef, Elem, Kind, Lane};
+use crate::col::{key, Affine, ColData, ColRef, Elem, Kind};
 use crate::{with_int_slice, with_ints};
-use crate::heap::{Ends, Heap, NodeKind, Slot, NONE, V};
+use crate::heap::{slot_mut, Ends, Heap, NodeKind, Slot, NONE, V};
 use crate::heap::path::Path;
-use std::sync::Arc;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -173,12 +172,7 @@ impl<'a> Heap<'a> {
             let mut slot = std::mem::replace(&mut self.cols[cx], Slot::Dead);
             {
                 let ys = self.ints(&y);
-                let xs: &mut [i64] = match &mut slot {
-                    Slot::Local(d) => d.i64s_mut(),
-                    Slot::Shared(a) => Arc::get_mut(a).expect("checked unique").i64s_mut(),
-                    Slot::Borrowed(Lane::I64(s)) => s,
-                    _ => unreachable!("checked writable"),
-                };
+                let xs: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
                 for (a, &b) in xs.iter_mut().zip(ys.iter()) { *a = f(*a, b); }
             }
             self.cols[cx] = slot;
@@ -323,24 +317,22 @@ impl<'a> Heap<'a> {
         // Two leaves at one storage: a branch-free blend written into whichever side is held
         // only here, as a conditional move would.
         if let (NodeKind::Leaf { kind: kt, .. }, NodeKind::Leaf { kind: ko, .. }) = (self.hdrs[then.id()].kind, self.hdrs[other.id()].kind) {
-            {
-                let done = match (kt, ko) {
-                    (Kind::U8, Kind::U8) => self.blend_in_place::<u8>(&mask, &then, &other),
-                    (Kind::F64, Kind::F64) => self.blend_in_place::<f64>(&mask, &then, &other),
-                    // Integers into an i64 side, the other side read at its storage (or as a constant).
-                    (Kind::I64, k) | (k, Kind::I64) if k != Kind::F64 => {
-                        if kt == Kind::I64 && self.blend_into_i64(&mask, &then, &other, true) { Some(true) }
-                        else if ko == Kind::I64 && self.blend_into_i64(&mask, &other, &then, false) { Some(false) }
-                        else { None }
-                    }
-                    _ => None,
-                };
-                if let Some(into_then) = done {
-                    self.release(mask);
-                    let (keep, drop) = if into_then { (then, other) } else { (other, then) };
-                    self.release(drop);
-                    return keep;
+            let done = match (kt, ko) {
+                (Kind::U8, Kind::U8) => self.blend_in_place::<u8>(&mask, &then, &other),
+                (Kind::F64, Kind::F64) => self.blend_in_place::<f64>(&mask, &then, &other),
+                // Integers into an i64 side, the other side read at its storage (or as a constant).
+                (Kind::I64, k) | (k, Kind::I64) if k != Kind::F64 => {
+                    if kt == Kind::I64 && self.blend_into_i64(&mask, &then, &other, true) { Some(true) }
+                    else if ko == Kind::I64 && self.blend_into_i64(&mask, &other, &then, false) { Some(false) }
+                    else { None }
                 }
+                _ => None,
+            };
+            if let Some(into_then) = done {
+                self.release(mask);
+                let (keep, drop) = if into_then { (then, other) } else { (other, then) };
+                self.release(drop);
+                return keep;
             }
         }
         if matches!(self.hdrs[then.id()].kind, NodeKind::Leaf { .. }) {
@@ -349,20 +341,18 @@ impl<'a> Heap<'a> {
                 if self.is_float(&then) {
                     let (t, o) = (self.floats(&then), self.floats(&other));
                     ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| if b != 0 { x } else { y }).collect())
+                } else if let (ColRef::U8(xs), ColRef::U8(ys)) = (self.int_col(&then), self.int_col(&other)) {
+                    // Two byte columns blend as bytes.
+                    ColData::u8(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { x } else { y }).collect())
                 } else {
                     // A constant on either side is read as itself, not filled first; a column at its
                     // own storage.
-                    // Two byte columns blend as bytes.
-                    if let (ColRef::U8(xs), ColRef::U8(ys)) = (self.int_col(&then), self.int_col(&other)) {
-                        ColData::u8(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { x } else { y }).collect())
-                    } else {
                     match (self.const_int(&then), self.const_int(&other)) {
                         (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| if b != 0 { x } else { y }).collect()),
                         (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| ColData::i64(m.iter().zip(ys).map(|(&b, &y)| if b != 0 { x } else { i64::from(y) }).collect())),
                         (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| ColData::i64(m.iter().zip(xs).map(|(&b, &x)| if b != 0 { i64::from(x) } else { y }).collect())),
                         (None, None) => with_int_slice!(self.int_col(&then), |xs| with_int_slice!(self.int_col(&other), |ys|
                             ColData::i64(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { i64::from(x) } else { i64::from(y) }).collect()))),
-                    }
                     }
                 }
             };
@@ -389,7 +379,7 @@ impl<'a> Heap<'a> {
         // Lift the written column out of the arena, so the other side and the mask can be read.
         let mut slot = std::mem::replace(&mut self.cols[cd], Slot::Dead);
         {
-            let d: &mut [i64] = crate::heap::slot_mut(&mut slot).expect("checked writable");
+            let d: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
             let m = self.mask(mask);
             match self.col(cs) {
                 ColRef::Affine(f) if f.b == 0 => {
@@ -417,7 +407,7 @@ impl<'a> Heap<'a> {
             // Lift the written column out of the arena, so the other side and the mask can be read.
             let mut slot = std::mem::replace(&mut self.cols[cd], Slot::Dead);
             {
-                let d: &mut [T] = crate::heap::slot_mut(&mut slot).expect("checked writable");
+                let d: &mut [T] = slot_mut(&mut slot).expect("checked writable");
                 let s: &[T] = T::of_ref(self.col(cs)).expect("one storage");
                 let m = self.mask(mask);
                 for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) {
