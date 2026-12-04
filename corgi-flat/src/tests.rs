@@ -149,7 +149,7 @@ fn a_gather_miss_reads_as_the_default() {
 fn floats_gather_and_travel() {
     let mut words = vec![0i64; 3];
     bytemuck::cast_slice_mut::<i64, f64>(&mut words).copy_from_slice(&[1.5, -0.0, f64::NAN]);
-    let mut lanes = parcel(&mut words, &[(Kind::F64, 0..3, 3)]).into_iter();
+    let mut lanes = parcel(&words, &[(Kind::F64, 0..3, 3)]).into_iter();
     let mut h = Heap::new();
     let f = h.leaf(lanes.next().unwrap());
     let g = h.gather(&[&f], &[0; 4], &[2, 0, 1, 7]);
@@ -346,7 +346,7 @@ fn lanes_hydrate_a_value_without_copying() {
     bytes[..11].copy_from_slice(b"helloworld!");
     let ptr = words.as_ptr();
     let term = {
-        let mut lanes = parcel(&mut words, &[(Kind::I64, 0..3, 3), (Kind::I64, 3..6, 3), (Kind::U8, 6..8, 11)]).into_iter();
+        let mut lanes = parcel(&words, &[(Kind::I64, 0..3, 3), (Kind::I64, 3..6, 3), (Kind::U8, 6..8, 11)]).into_iter();
         let (ints_l, ends_l, bytes_l) = (lanes.next().unwrap(), lanes.next().unwrap(), lanes.next().unwrap());
 
         let mut h = Heap::new();
@@ -374,30 +374,23 @@ fn lanes_hydrate_a_value_without_copying() {
 }
 
 #[test]
-fn a_borrowed_lane_held_alone_is_written_in_the_input_buffer() {
-    let mut words = vec![1i64, 2, 3, 4];
+fn a_borrowed_lane_is_never_written() {
+    let words = vec![1i64, 2, 3, 4];
     {
-        let mut lanes = parcel(&mut words, &[(Kind::I64, 0..2, 2), (Kind::I64, 2..4, 2)]).into_iter();
+        // Lanes are read-only, and may share words.
+        let mut lanes = parcel(&words, &[(Kind::I64, 0..2, 2), (Kind::I64, 1..4, 3)]).into_iter();
         let (a, b) = (lanes.next().unwrap(), lanes.next().unwrap());
         let mut h = Heap::new();
         let a = h.leaf(a);
         let b = h.leaf(b);
         let (a, wrote) = add_scalar(&mut h, a, 10);
-        assert!(wrote, "a lane held alone is written in place");
-        let b2 = h.share(&b);
-        let (_, wrote) = add_scalar(&mut h, b, 10);
-        assert!(!wrote, "a shared lane is copied, and the input is left alone");
+        assert!(!wrote, "a lane held alone is still not written: the result is a new column");
+        assert_eq!(&*h.ints(&a), &[11, 12]);
+        assert_eq!(&*h.ints(&b), &[2, 3, 4]);
         h.release(a);
-        h.release(b2);
+        h.release(b);
     }
-    assert_eq!(words, vec![11, 12, 3, 4]);
-}
-
-#[test]
-#[should_panic(expected = "overlap")]
-fn lanes_must_not_overlap() {
-    let mut words = vec![0i64; 4];
-    let _ = parcel(&mut words, &[(Kind::I64, 0..3, 3), (Kind::I64, 2..4, 2)]);
+    assert_eq!(words, vec![1, 2, 3, 4]);
 }
 
 mod eval_tests {
@@ -480,6 +473,40 @@ mod eval_tests {
         let kernels = |name: &str| (name == "bit_length").then(|| Call(Arc::new(BitLength)));
         assert!(matches!(crate::bridge::op_of(&op, &kernels), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
         assert_eq!(crate::bridge::op_of(&op, &|_| None).err().as_deref(), Some("Host(bit_length)"));
+    }
+
+    /// `bridge::view` borrows a corgi value's columns and reads as `to_flat`'s copy does.
+    #[test]
+    fn view_borrows_and_reads_as_the_copy() {
+        use corgi::{Bounds, Value};
+        use std::sync::Arc;
+        let text = |rows: &[&str]| {
+            let (mut ends, mut bytes) = (Vec::new(), Vec::new());
+            for r in rows { bytes.extend_from_slice(r.as_bytes()); ends.push(bytes.len()); }
+            Value::List(ends.into(), Box::new(Value::u8(bytes)))
+        };
+        let values = vec![
+            Value::i64(vec![3, -1, 7]),
+            Value::f64(vec![1.5, -0.0, f64::NAN]),
+            text(&["ab", "", "abc"]),
+            Value::Prod(vec![Value::i64(vec![1, 2]), text(&["x", "yz"])]),
+            Value::List(Bounds::Stride(2, 3), Box::new(Value::i64(vec![1, 2, 3, 4, 5, 6]))),
+            Value::sum(vec![1, 0, 1], vec![Value::i64(vec![9]), text(&["p", "q"])]),
+            Value::sum(vec![0, 0], vec![Value::i64(vec![4, 5]), Value::i64(Vec::new())]),
+            Value::Ref(Arc::new(text(&["a", "bb", "ccc"])), Arc::new(vec![2, 0, 2])),
+        ];
+        for v in &values {
+            let (mut a, mut b) = (Heap::new(), Heap::new());
+            let x = crate::bridge::view(&mut a, v);
+            let y = crate::bridge::to_flat(&mut b, v);
+            assert_eq!(a.plain(&x), b.plain(&y), "{v:?}");
+        }
+        // The leaf is the corgi column itself.
+        let v = Value::i64(vec![5, 6, 7]);
+        let ptr = corgi::arrange::borrowed_i64(&v).unwrap().as_ptr();
+        let mut h = Heap::new();
+        let x = crate::bridge::view(&mut h, &v);
+        assert_eq!(h.ints(&x).as_ptr(), ptr);
     }
 
     /// Row ends stored as bytes, as `Heap::list` accepts them, sort and group like any others.

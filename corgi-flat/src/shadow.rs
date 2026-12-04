@@ -10,7 +10,7 @@
 
 pub mod census;
 
-use crate::bridge::{plain, to_flat, translate};
+use crate::bridge::{plain, translate, view};
 use crate::eval::{Eval, Program};
 use crate::heap::{Ends, Heap, V};
 use corgi::{Graph, NumOp, Value};
@@ -143,8 +143,9 @@ pub fn eval_graph(g: &Graph<NumOp>, v: Value) -> Value {
         let prog = match &state().lock().unwrap().graphs[&id].2 { Ok(p) => p.clone(), Err(op) => return Err(op.to_string()) };
         flat_run(|| {
             let mut h = Heap::new();
-            let x = to_flat(&mut h, &input);
+            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
             let t = Instant::now();
+            let x = view(&mut h, &input);
             let o = Eval::default().run(&mut h, &prog, x);
             h.flat(&o);
             let tf = t.elapsed();
@@ -165,8 +166,9 @@ pub fn hash(v: &Value) -> Vec<u64> {
     let tc = t.elapsed();
     let flat = go.then(|| flat_run(|| {
         let mut h = Heap::new();
-        let x = to_flat(&mut h, v);
+        // The columns are borrowed, not copied (`bridge::view`), and that is timed.
         let t = Instant::now();
+        let x = view(&mut h, v);
         let o = h.hash_rows(x);
         let tf = t.elapsed();
         (tf, h.ints(&o).iter().map(|&w| w as u64).collect::<Vec<_>>())
@@ -191,8 +193,9 @@ pub mod arrange {
         let tc = t.elapsed();
         let flat = go.then(|| flat_run(|| {
             let mut h = Heap::new();
-            let x = to_flat(&mut h, v);
+            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
             let t = Instant::now();
+            let x = view(&mut h, v);
             let o = h.gather_copy(&[&x], &vec![0; idx.len()], idx);
             let tf = t.elapsed();
             (tf, h.plain(&o))
@@ -210,9 +213,10 @@ pub mod arrange {
         let tc = t.elapsed();
         let flat = go.then(|| flat_run(|| {
             let mut h = Heap::new();
-            let xs: Vec<V> = srcs.iter().map(|s| to_flat(&mut h, s.unwrap())).collect();
-            let refs: Vec<&V> = xs.iter().collect();
+            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
             let t = Instant::now();
+            let xs: Vec<V> = srcs.iter().map(|s| view(&mut h, s.unwrap())).collect();
+            let refs: Vec<&V> = xs.iter().collect();
             let o = h.gather_copy(&refs, tags, off);
             let tf = t.elapsed();
             (tf, h.plain(&o))
@@ -238,8 +242,9 @@ pub mod arrange {
             let mut ends: Vec<i64> = (1..labels.len()).filter(|&i| labels[i] != labels[i - 1]).map(|i| i as i64).collect();
             if n > 0 { ends.push(n as i64); }
             let mut h = Heap::new();
-            let x = to_flat(&mut h, v);
+            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
             let t = Instant::now();
+            let x = view(&mut h, v);
             let (perm, starts) = h.sort_rows(&x, Ends::Col(&ends));
             let tf = t.elapsed();
             (tf, (perm, starts))
@@ -260,8 +265,9 @@ pub mod arrange {
         let tc = t.elapsed();
         let flat = go.then(|| flat_run(|| {
             let mut h = Heap::new();
-            let (x, y) = (to_flat(&mut h, a), to_flat(&mut h, b));
+            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
             let t = Instant::now();
+            let (x, y) = (view(&mut h, a), view(&mut h, b));
             let runs = h.survey(&x, &y);
             let tf = t.elapsed();
             (tf, runs)
@@ -287,8 +293,9 @@ pub mod arrange {
         let tc = t.elapsed();
         let flat = go.then(|| flat_run(|| {
             let mut h = Heap::new();
-            let x = to_flat(&mut h, keys);
+            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
             let t = Instant::now();
+            let x = view(&mut h, keys);
             let b = h.group_bounds(&x);
             (t.elapsed(), b)
         }).map(|(tf, b)| (tf, b == out)));
@@ -306,8 +313,9 @@ pub mod arrange {
         let tc = t.elapsed();
         let flat = go.then(|| flat_run(|| {
             let mut h = Heap::new();
-            let (x, y) = (to_flat(&mut h, a), to_flat(&mut h, b));
+            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
             let t = Instant::now();
+            let (x, y) = (view(&mut h, a), view(&mut h, b));
             let s = h.signs(x.id(), y.id(), ia, ib);
             let tf = t.elapsed();
             (tf, s)

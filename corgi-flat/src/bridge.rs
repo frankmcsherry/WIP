@@ -208,6 +208,55 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
     }
 }
 
+/// A corgi value in the arena without copying its columns: integer and byte leaves, row ends,
+/// a sum's tags and offsets, and a reference's rows are borrowed as read-only lanes, and only
+/// headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
+/// the one copy: corgi holds a float as its order key, the arena as the float.
+pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
+    use corgi::arrange::{borrowed_leaf, sum_columns, Leaf};
+    use crate::col::Lane;
+    let words = |xs: &'a [usize]| -> &'a [i64] { bytemuck::cast_slice(xs) };
+    match v {
+        Value::Prim(_) => match borrowed_leaf(v) {
+            Some(Leaf::I64(xs)) => h.leaf(Lane::I64(xs)),
+            Some(Leaf::U8(xs)) => h.leaf(Lane::U8(xs)),
+            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| f64::from_bits(if w >> 63 == 1 { w ^ (1 << 63) } else { !w })).collect())),
+            None => to_flat(h, v),
+        },
+        Value::Unit(n) => h.unit(*n),
+        Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| view(h, f)).collect(); h.prod(fs) }
+        Value::List(b, xs) => {
+            let e = view(h, xs);
+            match b {
+                corgi::Bounds::Offsets(ends) => h.list(BoundsIn::Ends(Lane::I64(words(ends.as_slice())).into()), e),
+                corgi::Bounds::Stride(k, rows) => h.list(BoundsIn::Stride { k: *k, rows: *rows }, e),
+            }
+        }
+        Value::Sum(tags, lanes) => {
+            let ls: Vec<V> = lanes.iter().map(|l| view(h, l)).collect();
+            match sum_columns(tags) {
+                Some((t, o)) => h.sum_borrowed(Lane::U8(t), Lane::I64(words(o)), ls),
+                None => {
+                    let n = v.len();
+                    let t = match tags {
+                        corgi::Tags::Const(tag, rows) => TagsIn::Const { tag: *tag, rows: *rows },
+                        _ => TagsIn::Column { tags: (0..n).map(|i| tags.tag_at(i) as u8).collect(), offs: (0..n).map(|i| tags.offset_at(i) as i64).collect() },
+                    };
+                    h.sum(t, ls)
+                }
+            }
+        }
+        Value::Ref(arena, rows) => {
+            let a = view(h, arena);
+            let at = h.leaf(Lane::I64(words(rows.as_slice())));
+            let out = h.route_to(&a, &at);
+            h.release(a);
+            h.release(at);
+            out
+        }
+    }
+}
+
 /// A corgi value as plain vectors.
 pub fn plain(v: &Value) -> Plain {
     match v {

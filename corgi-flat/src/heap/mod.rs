@@ -80,7 +80,7 @@ pub(crate) enum Slot<'a> {
     Local(ColData),
     /// Arrived from outside, or left through `extract`.
     Shared(Col),
-    /// A range of an input buffer, writable while the arena holds it.
+    /// A range of an input buffer, read-only, for as long as the arena holds it.
     Borrowed(Lane<'a>),
     /// Released; its buffer, if it owned one, was dropped.
     Dead,
@@ -381,6 +381,15 @@ impl<'a> Heap<'a> {
         V(self.push(rows, NodeKind::Sum { tags, offs, start, n }))
     }
 
+    /// A sum over `lanes` (moved in) whose tags (a byte per row) and within-lane offsets are
+    /// borrowed from an input.
+    pub fn sum_borrowed(&mut self, tags: Lane<'a>, offs: Lane<'a>, lanes: impl IntoIterator<Item = V>) -> V {
+        let rows = tags.len();
+        let (tags, offs) = (self.push_col(Slot::Borrowed(tags)), self.push_col(Slot::Borrowed(offs)));
+        let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
+        V(self.push(rows, NodeKind::Sum { tags, offs, start, n }))
+    }
+
     /// A sum over `lanes` (moved in) with the rows of sum `like`: its tags are shared, not copied.
     pub fn sum_like(&mut self, like: usize, lanes: impl IntoIterator<Item = V>) -> V {
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[like].kind else { panic!("a sum expected") };
@@ -655,7 +664,7 @@ pub(crate) fn slot_mut<'s, T: Elem>(slot: &'s mut Slot<'_>) -> Option<&'s mut [T
     match slot {
         Slot::Local(d) => Some(d.get_mut()),
         Slot::Shared(a) => Arc::get_mut(a).map(|d| d.get_mut()),
-        Slot::Borrowed(l) => T::of_lane_mut(l),
+        Slot::Borrowed(_) => None,
         Slot::Dead => None,
     }
 }

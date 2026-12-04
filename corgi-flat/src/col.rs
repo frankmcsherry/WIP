@@ -1,8 +1,9 @@
 //! Columns: the only data that is reference counted.
 //!
 //! A column the arena owns, or one that leaves it, is a `Vec` (behind an `Arc` once shared). A
-//! column read from an input buffer is a [`Lane`]: a `&mut` range of that buffer, borrowed for
-//! the life of the arena. Lanes never reach storage: `extract` copies the ones its output reaches.
+//! column read from an input is a [`Lane`]: a read-only range of the input's buffer, borrowed for
+//! the life of the arena. Nothing writes a lane: an op that would write in place writes a new
+//! column instead. Lanes never reach storage: `extract` copies the ones its output reaches.
 //!
 //! An integer column is stored as `i64`, as `u8`, or affine. The ways to read one, by how much of
 //! it a kernel reads:
@@ -28,12 +29,13 @@ pub enum Kind {
     F64,
 }
 
-/// A lane borrowed from an input buffer: a writable range of it, held for the life of the arena
-/// that evaluates over it. Lanes of one buffer never overlap ([`parcel`]).
+/// A lane borrowed from an input: a read-only range of its buffer, held for the life of the arena
+/// that evaluates over it.
+#[derive(Clone, Copy)]
 pub enum Lane<'a> {
-    I64(&'a mut [i64]),
-    U8(&'a mut [u8]),
-    F64(&'a mut [f64]),
+    I64(&'a [i64]),
+    U8(&'a [u8]),
+    F64(&'a [f64]),
 }
 
 /// Where a column's elements live.
@@ -85,9 +87,8 @@ pub trait Elem: bytemuck::Pod + Default {
     fn store(v: Vec<Self>) -> Store;
     fn of_store(s: &Store) -> Option<&[Self]>;
     fn of_store_mut(s: &mut Store) -> Option<&mut [Self]>;
-    fn lane(s: &mut [Self]) -> Lane<'_>;
+    fn lane(s: &[Self]) -> Lane<'_>;
     fn of_lane<'b>(l: &'b Lane) -> Option<&'b [Self]>;
-    fn of_lane_mut<'b>(l: &'b mut Lane) -> Option<&'b mut [Self]>;
     fn col_ref(s: &[Self]) -> ColRef<'_>;
     fn of_ref(r: ColRef<'_>) -> Option<&[Self]>;
 }
@@ -99,9 +100,8 @@ macro_rules! elems {
             fn store(v: Vec<Self>) -> Store { Store::$V(v) }
             fn of_store(s: &Store) -> Option<&[Self]> { if let Store::$V(v) = s { Some(v) } else { None } }
             fn of_store_mut(s: &mut Store) -> Option<&mut [Self]> { if let Store::$V(v) = s { Some(v) } else { None } }
-            fn lane(s: &mut [Self]) -> Lane<'_> { Lane::$V(s) }
+            fn lane(s: &[Self]) -> Lane<'_> { Lane::$V(s) }
             fn of_lane<'b>(l: &'b Lane) -> Option<&'b [Self]> { if let Lane::$V(s) = l { Some(s) } else { None } }
-            fn of_lane_mut<'b>(l: &'b mut Lane) -> Option<&'b mut [Self]> { if let Lane::$V(s) = l { Some(s) } else { None } }
             fn col_ref(s: &[Self]) -> ColRef<'_> { ColRef::$V(s) }
             fn of_ref(r: ColRef<'_>) -> Option<&[Self]> { if let ColRef::$V(s) = r { Some(s) } else { None } }
         }
@@ -154,9 +154,9 @@ impl Lane<'_> {
     /// Keep the first `n` elements.
     pub fn truncate(&mut self, n: usize) {
         match self {
-            Lane::I64(s) => { let all = std::mem::take(s); *s = &mut all[..n]; }
-            Lane::U8(s) => { let all = std::mem::take(s); *s = &mut all[..n]; }
-            Lane::F64(s) => { let all = std::mem::take(s); *s = &mut all[..n]; }
+            Lane::I64(s) => *s = &s[..n],
+            Lane::U8(s) => *s = &s[..n],
+            Lane::F64(s) => *s = &s[..n],
         }
     }
     pub fn kind(&self) -> Kind { match self { Lane::I64(_) => Kind::I64, Lane::U8(_) => Kind::U8, Lane::F64(_) => Kind::F64 } }
@@ -202,35 +202,19 @@ impl<'s> ColRef<'s> {
     }
 }
 
-/// Parcel one buffer of words into lanes: lane `i` is `(kind, words, len)`, the word range it
-/// occupies and how many elements of `kind` it holds. Ranges must be disjoint and in bounds, and
-/// `len` must fit in the range. Lanes come back in the order given. Nothing is copied or
-/// allocated beyond the returned vector and a sort scratch.
+/// Lanes over one buffer of words: lane `i` is `(kind, words, len)`, the word range it occupies
+/// and how many elements of `kind` it holds. Nothing is copied or allocated beyond the returned
+/// vector.
 ///
 /// Starting from words makes every lane 8-byte aligned: an `i64` lane is a subslice, and a `u8`
-/// lane is cast down with bytemuck, which cannot fail. The lanes are disjoint `&mut` borrows,
-/// made with `split_at_mut`, so the borrow checker guarantees what the slab version argued.
-pub fn parcel<'a>(buf: &'a mut [i64], lanes: &[(Kind, Range<usize>, usize)]) -> Vec<Lane<'a>> {
-    let mut order: Vec<usize> = (0..lanes.len()).collect();
-    order.sort_by_key(|&i| lanes[i].1.start);
-    let mut out: Vec<Option<Lane<'a>>> = (0..lanes.len()).map(|_| None).collect();
-    let mut rest: &'a mut [i64] = buf;
-    let mut at = 0;
-    for i in order {
-        let (kind, words, len) = (&lanes[i].0, &lanes[i].1, lanes[i].2);
-        assert!(words.start >= at, "parcel: lanes overlap");
-        assert!(words.end - at <= rest.len(), "parcel: lane past the buffer");
-        let (_, tail) = std::mem::take(&mut rest).split_at_mut(words.start - at);
-        let (mine, tail) = tail.split_at_mut(words.len());
-        rest = tail;
-        at = words.end;
-        out[i] = Some(by_kind!(*kind, T => {
-            let elems: &mut [T] = bytemuck::cast_slice_mut(mine);
-            assert!(len <= elems.len(), "parcel: lane length does not fit its words");
-            T::lane(&mut elems[..len])
-        }));
-    }
-    out.into_iter().map(|l| l.expect("every lane is placed")).collect()
+/// or `f64` lane is cast with bytemuck, which cannot fail. Lanes are read-only, so they may share
+/// words.
+pub fn parcel<'a>(buf: &'a [i64], lanes: &[(Kind, Range<usize>, usize)]) -> Vec<Lane<'a>> {
+    lanes.iter().map(|(kind, words, len)| by_kind!(*kind, T => {
+        let elems: &[T] = bytemuck::cast_slice(&buf[words.clone()]);
+        assert!(*len <= elems.len(), "parcel: lane length does not fit its words");
+        T::lane(&elems[..*len])
+    })).collect()
 }
 
 
