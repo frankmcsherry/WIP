@@ -15,7 +15,7 @@
 //! told apart by whatever follows.
 
 use crate::col::{Affine, ColData, ColRef};
-use crate::heap::{BoundsIn, Ends, Heap, NodeKind, MISS, NONE, V};
+use crate::heap::{BoundsIn, Heap, NodeKind, MISS, NONE, V};
 use super::SIGN;
 
 /// Runs of more than one position, as `(start, end)` position ranges, in no particular order:
@@ -86,7 +86,7 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { .. } => { let ties = self.sort_sum(n, at, keep, labels, index, ties); (ties, emit.then(|| self.rows_at(n, index))) }
             NodeKind::List { elems, .. } => {
-                if matches!(self.ends(n), Ends::Affine(f) if f.a == 1 && f.b == 1) {
+                if self.ends(n).width() == Some(1) {
                     // Row `r` is element `r`: the rows sort, and come out, as their elements.
                     let rows = index.len();
                     let (ties, sorted) = self.sort_at(elems, at, keep, labels, index, ties, emit, last);

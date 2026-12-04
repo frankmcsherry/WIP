@@ -102,7 +102,7 @@ impl<'a> Heap<'a> {
         fn go<T: Copy>(parts: &[(&[T], Ends)], rows: usize) -> (Vec<T>, Vec<usize>) {
             let (mut out, mut ends) = (Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum()), Vec::with_capacity(rows));
             // Parts of one width per row (an enlisted column has width 1): no ends read per row.
-            let widths: Option<Vec<usize>> = parts.iter().map(|(_, e)| match e { Ends::Affine(f) if f.a == f.b => Some(f.a as usize), _ => None }).collect();
+            let widths: Option<Vec<usize>> = parts.iter().map(|(_, e)| e.width()).collect();
             if let Some(w) = widths {
                 for r in 0..rows {
                     for ((v, _), &k) in parts.iter().zip(&w) {

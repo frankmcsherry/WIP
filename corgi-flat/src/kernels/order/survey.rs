@@ -193,8 +193,7 @@ impl<'a> Heap<'a> {
                 }
             }
             (NodeKind::List { elems: ea, .. }, NodeKind::List { elems: eb, .. }) => {
-                let stride = |e: Ends| match e { Ends::Affine(f) if f.a == f.b => Some(f.b), _ => None };
-                match (stride(self.ends(x)), stride(self.ends(y))) {
+                match (self.ends(x).width(), self.ends(y).width()) {
                     // Rows of no elements are all equal (a miss too, as the empty list).
                     (Some(0), Some(0)) => {}
                     // A row of one element is that element; a miss would read as that element's

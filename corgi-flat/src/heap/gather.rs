@@ -228,12 +228,12 @@ impl<'a> Heap<'a> {
             NodeKind::List { .. } => {
                 let eids = self.elems_of_each(ids);
                 // Rows of one length `k` in every source (ignoring empty sources) stay so.
-                let mut stride: Option<i64> = None;
+                let mut stride: Option<usize> = None;
                 let mut uniform = true;
                 for &s in ids {
                     if self.hdrs[s].rows == 0 { continue; }
-                    match self.ends(s) {
-                        Ends::Affine(f) if f.a == f.b && stride.is_none_or(|k| k == f.a) => stride = Some(f.a),
+                    match self.ends(s).width() {
+                        Some(k) if stride.is_none_or(|j| j == k) => stride = Some(k),
                         _ => uniform = false,
                     }
                 }
@@ -260,7 +260,7 @@ impl<'a> Heap<'a> {
                 });
                 let elems = self.gather_spans(&eids, tags, &ea, &ez);
                 let ends = match (uniform, stride) {
-                    (true, k) => self.push_affine(Affine::stride(k.unwrap_or(0) as usize, rows)),
+                    (true, k) => self.push_affine(Affine::stride(k.unwrap_or(0), rows)),
                     _ => self.push_col(Slot::Local(ColData::i64(ends))),
                 };
                 self.push(rows, NodeKind::List { ends, elems })

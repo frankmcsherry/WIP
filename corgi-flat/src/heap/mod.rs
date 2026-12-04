@@ -141,6 +141,8 @@ impl Ends<'_> {
     /// Row `r`'s elements as `(start, end)`; a row past the rows (a miss) is empty.
     #[inline]
     pub fn span(&self, r: usize) -> (usize, usize) { if r < self.rows() { (self.start(r), self.end(r)) } else { (0, 0) } }
+    /// The length of every row, if the ends say the rows have one length (affine, `a = b`).
+    pub fn width(&self) -> Option<usize> { match self { Ends::Affine(f) if f.a == f.b => Some(f.a as usize), _ => None } }
     /// The number of elements.
     pub fn total(&self) -> usize { if self.rows() == 0 { 0 } else { self.end(self.rows() - 1) } }
     /// Each row's end, in order.
