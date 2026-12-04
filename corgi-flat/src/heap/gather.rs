@@ -322,9 +322,8 @@ impl<'a> Heap<'a> {
         let id = v.0;
         if self.hdrs[id].rows == n { return v; }
         if self.hdrs[id].refs != 1 || matches!(self.hdrs[id].kind, NodeKind::Sum { .. }) {
-            let zeros = vec![0; n];
-            let rows: Vec<usize> = (0..n).collect();
-            let out = self.gather_copy(&[&v], &zeros, &rows);
+            // Rows `0 .. n`, as one run.
+            let out = self.gather_spans(&[&v], &[0], &[0], Lens::All(n));
             self.release(v);
             return out;
         }

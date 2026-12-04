@@ -2,7 +2,7 @@
 //! whole element column, a `match` once per lane of a sum, and `fold` and `foldscan` once per
 //! round: the round engine, [`Heap::fold_core`].
 
-use crate::heap::{Heap, NodeKind, V};
+use crate::heap::{Heap, Lens, NodeKind, V};
 
 impl<'a> Heap<'a> {
     /// A list with `f` applied to its elements, consuming the list. `f` runs once, on the whole
@@ -124,8 +124,8 @@ impl<'a> Heap<'a> {
                 state = Some(after);
             } else {
                 let tail = if alive == 0 { after } else {
-                    let ranks: Vec<usize> = (alive..running).collect();
-                    let tail = self.gather_copy(&[&after], &zeros[..ranks.len()], &ranks);
+                    // Rows `alive .. running`, as one run.
+                    let tail = self.gather_spans(&[&after], &[0], &[alive], Lens::All(running - alive));
                     state = Some(self.prefix(after, alive));
                     tail
                 };
