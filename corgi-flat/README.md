@@ -31,6 +31,7 @@ A node owns nothing; every field is an index.
 ## Checking and measuring
 
 All from this directory, `cargo build --release --bins` first.
+For timings, build with `cargo build --profile measure --bins` and run the same binaries from `target/measure/`: one codegen unit, so the numbers do not move with how the files split into compilation units (about twice the rebuild time).
 
 - `cargo test --release`: unit tests.
 - `target/release/conform`: 81 cases, flat against corgi.
