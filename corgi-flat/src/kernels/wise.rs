@@ -470,6 +470,16 @@ impl<'a> Heap<'a> {
         })
     }
 
+    /// Whether node `n`'s rows can hold a list, so that a row has no bound on its size.
+    fn holds_list(&self, n: usize) -> bool {
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { .. } => false,
+            NodeKind::List { .. } => true,
+            NodeKind::Prod { start, n: k } | NodeKind::Sum { start, n: k, .. } => (0..k).any(|i| self.holds_list(self.kids[start + i])),
+            NodeKind::Select { base, .. } => self.holds_list(base),
+        }
+    }
+
     /// The structural order of row pairs: for each `k`, the sign of comparing row `ia[k]` of node
     /// `a` with row `ib[k]` of node `b` (`-1`, `0`, `1`). Leaves compare by value (floats by their
     /// keys); products field by field; lists element by element, then by length; sums by tag,
@@ -509,9 +519,13 @@ impl<'a> Heap<'a> {
                 let (ra, rb) = (self.ends(a), self.ends(b));
                 if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
                 // Lists of anything else: position by position over the pairs still tied, so a
-                // pair is read only up to its first difference. Positions go in windows of
-                // doubling width (1, 2, 4, ...), which bounds the calls below by the log of the
-                // longest shared prefix and the elements read by twice those compared.
+                // pair is read only up to its first difference. Where an element has a bounded
+                // size (it holds no list), positions go in windows of doubling width (1, 2, 4,
+                // ...), which bounds the calls below by the log of the longest shared prefix and
+                // the elements read by twice those compared. An element that holds a list can be
+                // any size, so a window past the first difference could read without bound:
+                // those go one position at a time.
+                let grow = if self.holds_list(ea) || self.holds_list(eb) { 1 } else { 2 };
                 let span = |e: Ends, r: usize| if r < e.rows() { (e.start(r), e.end(r)) } else { (0, 0) };
                 let sa: Vec<(usize, usize)> = ia.iter().map(|&r| span(ra, r)).collect();
                 let sb: Vec<(usize, usize)> = ib.iter().map(|&r| span(rb, r)).collect();
@@ -547,7 +561,7 @@ impl<'a> Heap<'a> {
                         true
                     });
                     p += w;
-                    w *= 2;
+                    w *= grow;
                 }
                 out
             }

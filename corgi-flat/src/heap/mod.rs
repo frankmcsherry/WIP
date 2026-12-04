@@ -67,8 +67,9 @@ pub enum NodeKind {
     /// A route: row `i` is row `positions[i]` of `base`. Both are indices into `hdrs`: `base` is
     /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
     /// leaf, which routes into different fields of one product share. The route holds a
-    /// reference to each. Most ops see it resolved into a plain node ([`Heap::flat`]); a few,
-    /// such as [`Heap::field`], look through it with [`Heap::peek`].
+    /// reference to each. Survey, find, `signs` and gather read through it at the rows they need
+    /// ([`crate::heap::path::Path`]); sort and the other ops resolve it into a plain node first
+    /// ([`Heap::flat`]); a few, such as [`Heap::field`], look through it with [`Heap::peek`].
     Select { base: usize, positions: usize },
 }
 

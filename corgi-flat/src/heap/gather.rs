@@ -50,7 +50,7 @@ impl<'a> Heap<'a> {
         }
         let rows = tags.len();
         match self.hdrs[ids[0]].kind {
-            NodeKind::Select { .. } => unreachable!("sources were resolved"),
+            NodeKind::Select { .. } => unreachable!("sources were read through their routes above"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
                 // A constant, read anywhere in its rows, is the same constant.
@@ -207,7 +207,7 @@ impl<'a> Heap<'a> {
         }
         let rows: usize = sa.iter().zip(sz).map(|(a, z)| z - a).sum();
         match self.hdrs[ids[0]].kind {
-            NodeKind::Select { .. } => unreachable!("sources were resolved"),
+            NodeKind::Select { .. } => unreachable!("sources were read through their routes above"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
                 if let [src] = ids {
