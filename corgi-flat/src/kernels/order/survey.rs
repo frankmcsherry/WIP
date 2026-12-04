@@ -215,8 +215,7 @@ impl<'a> Heap<'a> {
     #[allow(clippy::too_many_arguments)]
     fn survey_lists<'h>(&'h self, x: usize, y: usize, ea: usize, eb: usize, pa: &Path<'h>, pb: &Path<'h>, open: &[usize], t: &mut Tree) {
         let (ex, ey) = (self.ends(x), self.ends(y));
-        // A miss reads as the empty list.
-        let span = |e: Ends, r: usize| if r == MISS { (0, 0) } else { (e.start(r), e.end(r)) };
+        // A miss reads as the empty list (`Ends::span`).
         // Lists of leaves, read in place. (A leaf is never a route: routing a leaf copies it.)
         if let (NodeKind::Leaf { col: a, .. }, NodeKind::Leaf { col: b, .. }) = (self.hdrs[ea].kind, self.hdrs[eb].kind) {
             // (A leaf with no column holds no elements: its rows are all empty, and compare by
@@ -224,12 +223,12 @@ impl<'a> Heap<'a> {
             if a != NONE && b != NONE {
                 let (ca, cb) = (self.col(a), self.col(b));
                 return merge(
-                    |j| { let (s, e) = span(ex, pa.at(j)); Span(ca, s, e) },
-                    |j| { let (s, e) = span(ey, pb.at(j)); Span(cb, s, e) },
+                    |j| { let (s, e) = ex.span(pa.at(j)); Span(ca, s, e) },
+                    |j| { let (s, e) = ey.span(pb.at(j)); Span(cb, s, e) },
                     open, t);
             }
         }
-        let len = |e: Ends, r: usize| { let (s, z) = span(e, r); z - s };
+        let len = |e: Ends, r: usize| { let (s, z) = e.span(r); z - s };
         let mut cur = open.to_vec();
         let mut p = 0;
         while !cur.is_empty() {

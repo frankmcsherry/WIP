@@ -106,7 +106,7 @@ impl<'a> Heap<'a> {
             }
             NodeKind::List { elems, .. } => {
                 let e = self.ends(n);
-                let span = |r: usize| if r == MISS || r >= e.rows() { (0, 0) } else { (e.start(r), e.end(r)) };
+                let span = |r: usize| e.span(r);
                 let len = |r: usize| { let (s, z) = span(r); z - s };
                 if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
                     // Rows of leaves: compared as two slices, or word by word, which compares

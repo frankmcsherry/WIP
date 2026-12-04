@@ -137,6 +137,9 @@ impl Ends<'_> {
     #[inline]
     pub fn end(&self, r: usize) -> usize { match self { Ends::Affine(f) => f.at(r) as usize, Ends::Col(e) => e[r] as usize } }
     pub fn start(&self, r: usize) -> usize { if r == 0 { 0 } else { self.end(r - 1) } }
+    /// Row `r`'s elements as `(start, end)`; a row past the rows (a miss) is empty.
+    #[inline]
+    pub fn span(&self, r: usize) -> (usize, usize) { if r < self.rows() { (self.start(r), self.end(r)) } else { (0, 0) } }
     /// The number of elements.
     pub fn total(&self) -> usize { if self.rows() == 0 { 0 } else { self.end(self.rows() - 1) } }
     /// Each row's end, in order.

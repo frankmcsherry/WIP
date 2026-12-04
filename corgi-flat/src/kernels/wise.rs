@@ -526,9 +526,8 @@ impl<'a> Heap<'a> {
                 // any size, so a window past the first difference could read without bound:
                 // those go one position at a time.
                 let grow = if self.holds_list(ea) || self.holds_list(eb) { 1 } else { 2 };
-                let span = |e: Ends, r: usize| if r < e.rows() { (e.start(r), e.end(r)) } else { (0, 0) };
-                let sa: Vec<(usize, usize)> = ia.iter().map(|&r| span(ra, r)).collect();
-                let sb: Vec<(usize, usize)> = ib.iter().map(|&r| span(rb, r)).collect();
+                let sa: Vec<(usize, usize)> = ia.iter().map(|&r| ra.span(r)).collect();
+                let sb: Vec<(usize, usize)> = ib.iter().map(|&r| rb.span(r)).collect();
                 let mut out = vec![0i8; n];
                 let mut live: Vec<usize> = (0..n).collect();
                 let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());

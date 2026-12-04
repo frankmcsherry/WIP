@@ -46,7 +46,7 @@ impl<'a> Heap<'a> {
         if let Some((base, positions)) = self.peek(&v) {
             let at = self.positions_of(positions);
             let e = self.ends(base);
-            let out: Vec<i64> = at.iter().map(|&r| if r < e.rows() { (e.end(r) - e.start(r)) as i64 } else { 0 }).collect();
+            let out: Vec<i64> = at.iter().map(|&r| { let (a, z) = e.span(r); (z - a) as i64 }).collect();
             self.release(v);
             return self.leaf(ColData::i64(out));
         }
