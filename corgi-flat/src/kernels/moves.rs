@@ -187,35 +187,30 @@ impl<'a> Heap<'a> {
         let (lo, hi) = self.unpair(range);
         // Rows read through a route over the list, so a list captured by `ref` is not copied.
         let (e, rows) = self.row_spans(list.0);
-        let (spans, out) = {
+        // Each row's range, relative to its row and empty when `hi <= lo`, and each row's end in
+        // the result.
+        let ranges: Vec<(i64, i64)> = {
             let (l, h) = (self.ints(&lo), self.ints(&hi));
-            let mut spans: Vec<(i64, i64, usize)> = Vec::with_capacity(l.len());
-            let (mut out, mut total) = (Vec::with_capacity(l.len()), 0);
-            for (r, (&a, &z)) in l.iter().zip(h.iter()).enumerate() {
-                let z = z.max(a);
-                spans.push((a, z, r));
-                total += (z - a) as usize;
-                out.push(total);
-            }
-            let inside = spans.iter().all(|&(a, z, r)| a >= 0 && z as usize <= rows[r].1 - rows[r].0);
-            let spans = spans.into_iter().map(|(a, z, r)| (rows[r].0 as i64 + a, rows[r].0 as i64 + z, r, rows[r].0, rows[r].1));
-            (if inside { Ok(spans.map(|(a, z, ..)| (a as usize, z as usize)).collect::<Vec<_>>()) } else { Err(spans.collect::<Vec<_>>()) }, out)
+            l.iter().zip(h.iter()).map(|(&a, &z)| (a, z.max(a))).collect()
         };
         self.release(lo);
         self.release(hi);
-        let g = match spans {
-            Ok(spans) => {
-                let (sa, sz): (Vec<usize>, Vec<usize>) = spans.into_iter().unzip();
-                V(self.gather_spans(&[e], &vec![0; sa.len()], &sa, &sz))
+        let mut total = 0;
+        let out: Vec<usize> = ranges.iter().map(|&(a, z)| { total += (z - a) as usize; total }).collect();
+        let inside = ranges.iter().zip(&rows).all(|(&(a, z), &(s, t))| a >= 0 && z as usize <= t - s);
+        let g = if inside {
+            let (sa, sz): (Vec<usize>, Vec<usize>) = ranges.iter().zip(&rows).map(|(&(a, z), &(s, _))| (s + a as usize, s + z as usize)).unzip();
+            V(self.gather_spans(&[e], &vec![0; sa.len()], &sa, &sz))
+        } else {
+            let mut at = Vec::with_capacity(total);
+            for (&(a, z), &(s, t)) in ranges.iter().zip(&rows) {
+                let (s, t) = (s as i64, t as i64);
+                at.extend((s + a..s + z).map(|p| if p >= s && p < t { p as usize } else { MISS }));
             }
-            Err(spans) => {
-                let mut at = Vec::with_capacity(*out.last().unwrap_or(&0));
-                for (a, z, _, s, t) in spans { at.extend((a..z).map(|p| if p >= s as i64 && p < t as i64 { p as usize } else { MISS })); }
-                let eh = self.handle(e);
-                let g = self.gather_rows(&eh, &at);
-                self.release(eh);
-                g
-            }
+            let eh = self.handle(e);
+            let g = self.gather_rows(&eh, &at);
+            self.release(eh);
+            g
         };
         self.release(list);
         self.list_with(out, g)
@@ -247,22 +242,9 @@ impl<'a> Heap<'a> {
                     // over the rows and their positions; no owner column for the elements.
                     let pspans = self.spans(p);
                     // Into a leaf: the values themselves, in the same loop, with no position column.
-                    if col != NONE {
-                        if let NodeKind::Leaf { col: ec, .. } = self.hdrs[e].kind {
-                            let picked = if ec == NONE { None } else {
-                                let pos = self.col(col);
-                                match self.col(ec) {
-                                    ColRef::I64(v) => Some(ColData::i64(with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
-                                    ColRef::U8(v) => Some(ColData::u8(with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
-                                    ColRef::F64(v) => Some(ColData::f64(with_int_slice!(pos, |pos| pick_rows(v, pos, &pspans, owner, spans)))),
-                                    ColRef::Affine(_) => None,
-                                }
-                            };
-                            if let Some(vals) = picked {
-                                let g = self.leaf(vals);
-                                return self.list_like(p, g).0;
-                            }
-                        }
+                    if let Some(vals) = self.pick_from_leaf(col, e, &pspans, owner, spans) {
+                        let g = self.leaf(vals);
+                        return self.list_like(p, g).0;
                     }
                     let abs: Vec<usize> = if col == NONE { Vec::new() } else {
                         with_int_slice!(self.col(col), |pos| {
@@ -294,6 +276,21 @@ impl<'a> Heap<'a> {
             }
             k => panic!("gather: positions of {k:?}"),
         }
+    }
+
+    /// [`Heap::gather_at`] for rows of positions, leaf column `pos` with rows `pspans`, into
+    /// elements `e`: the values themselves, when `e` is a leaf stored as a slice and `pos` has a
+    /// column (`None` otherwise).
+    fn pick_from_leaf(&self, pos: usize, e: usize, pspans: &[(usize, usize)], owner: &[usize], spans: &[(usize, usize)]) -> Option<ColData> {
+        let NodeKind::Leaf { col: ec, .. } = self.hdrs[e].kind else { return None };
+        if pos == NONE || ec == NONE { return None; }
+        let pos = self.col(pos);
+        Some(match self.col(ec) {
+            ColRef::I64(v) => ColData::i64(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
+            ColRef::U8(v) => ColData::u8(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
+            ColRef::F64(v) => ColData::f64(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
+            ColRef::Affine(_) => return None,
+        })
     }
 
     /// `(X, tags)` → a sum of `n` lanes of `X`: row `i` goes to lane `tags[i]`; a tag past the
