@@ -136,6 +136,26 @@ Find with many needles on nested values is not a pass over the haystack; it slow
 
 Constant-factor gaps (sorted input, group bounds on products, gather of text, hash of integer pairs, fold bodies) are real but not bounds broken; they come after.
 
+## Measured after the fixes
+
+rustbench at 2^18 rows, December 3, at a69f7cf (merged into branch `rustbench`; corgi is master plus #166), one run with the machine's load average near 3, so cells under 1 ns per row move by about 20%.
+Ratios are medians over each family's cells; "over 2x" counts cells more than twice the Rust reference.
+The before columns are RUSTBENCH.md's run, taken before the fixes.
+
+| family | cells | flat / Rust, before | after | flat over 2x, before | after | corgi / Rust, after | corgi over 2x, after | flat / corgi, after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sort | 63 | 1.17 | 1.22 | 20 | 19 | 1.19 | 16 | 0.89 |
+| group bounds | 19 | 2.04 | 2.00 | 10 | 9 | 2.00 | 9 | 1.16 |
+| survey | 34 | 1.35 | 1.29 | 9 | 7 | 1.22 | 5 | 1.05 |
+| find | 38 | 1.23 | 1.59 | 15 | 19 | 3.48 | 23 | 0.58 |
+| gather | 18 | 1.33 | 1.38 | 5 | 6 | 1.00 | 0 | 2.07 |
+| hash | 19 | 1.00 | 1.00 | 3 | 3 | 1.11 | 3 | 1.00 |
+
+The fixes removed the cells that grew with `n` (one-needle find at 2^22 went from 30,000x and 72,000x Rust to 6x and 19x); they did not move the medians, which are constant factors.
+Find's cells over 2x are mostly one-needle find, a fixed cost per call (an open item); three find cells were added between the runs.
+Group bounds is over 2x in half its cells for both engines, and flat's gather of text is about 2x corgi's; both are constant factors still open.
+The whole-program corpus is at a geometric mean of 1.03 flat / corgi.
+
 ## Open items
 
 - Sort copies a route (a gathered value not yet copied) in full when it first reaches it, through `flat_node`, and sorts the copy.
