@@ -210,6 +210,17 @@ impl<'a> Heap<'a> {
                         for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
                         return;
                     }
+                    // Neighbours: each row against the one before, with no pairs or misses to read.
+                    if let Pairs::Adjacent = pairs {
+                        fn neighbours<T: PartialEq>(d: &mut [u8], e: Ends, s: &[T]) {
+                            for (k, dk) in d.iter_mut().enumerate() { *dk |= (s[e.start(k)..e.end(k)] != s[e.start(k + 1)..e.end(k + 1)]) as u8; }
+                        }
+                        match self.col(col) {
+                            ColRef::I64(s) => return neighbours(d, e, s),
+                            ColRef::U8(s) => return neighbours(d, e, s),
+                            _ => {}
+                        }
+                    }
                     // The storage matched once, outside the loop over pairs.
                     fn slices<T: PartialEq>(d: &mut [u8], s: &[T], ab: impl Fn(usize) -> ((usize, usize), (usize, usize))) {
                         for (k, dk) in d.iter_mut().enumerate() {
