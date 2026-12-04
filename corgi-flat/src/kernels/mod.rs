@@ -2,7 +2,8 @@
 //! opens with its ops as programs name them, and the method that applies one.
 //!
 //! Kernels depend on the arena ([`crate::heap`]) and not the reverse. Across families, only `order`
-//! uses another's code: `wise`'s structural comparison, for `adjacent`.
+//! uses another's code: `wise`'s structural comparison, for `adjacent`, and `rows`'s monoids, for
+//! `scatter`.
 //!
 //! - [`shape`]: headers and row ends only.
 //! - [`moves`]: moving rows.

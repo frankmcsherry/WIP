@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 impl<'a> Heap<'a> {
     /// Row `i` of the result is row `offs[i]` of source `srcs[tags[i]]`. All sources have one
-    /// shape. Sources are borrowed; the result is new headers over new columns.
+    /// shape. Sources are borrowed; the result is new headers, over new columns, or a route over
+    /// the source when there is one source and it is not a leaf.
     pub fn gather(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
         assert_eq!(tags.len(), offs.len());
         if !self.routes { return self.gather_copy(srcs, tags, offs); }

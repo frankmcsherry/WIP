@@ -1,5 +1,6 @@
 //! Family 1: kernels that rebuild structure from headers and row ends. The elements stay where
-//! they are; `zip` and `chunk` copy them only when rows disagree in length or leave a remainder.
+//! they are; `zip`, `chunk` and `unweave` copy them only when rows disagree in length, leave a
+//! remainder, or hold a lane's rows out of element order.
 
 use crate::col::ColData;
 use crate::col::Affine;

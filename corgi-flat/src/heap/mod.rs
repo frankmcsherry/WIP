@@ -18,10 +18,10 @@
 //! dropping their columns. Headers are not reclaimed until [`Heap::reset`], so a warm arena
 //! allocates nothing to build headers; gather allocates its output columns and scratch.
 //!
-//! A leaf may be written in place when its header's count is one (no other handle or parent reaches
-//! it), one header holds its column, and the column is local, borrowed from an input, or shared with an `Arc` that `get_mut`
-//! finds unique. This is the same rule corgi applies today with `Arc::get_mut` on leaves, moved to
-//! the header counts.
+//! A leaf may be written in place when its header's count is one (no other handle or parent
+//! reaches it), one header holds its column, and the column is local, borrowed from an input, or
+//! shared with an `Arc` that `get_mut` finds unique. This is the same rule corgi applies today with
+//! `Arc::get_mut` on leaves, moved to the header counts.
 
 mod gather;
 mod routes;
@@ -67,9 +67,10 @@ pub enum NodeKind {
     /// A route: row `i` is row `positions[i]` of `base`. Both are indices into `hdrs`: `base` is
     /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
     /// leaf, which routes into different fields of one product share. The route holds a
-    /// reference to each. Survey, find, `signs` and gather read through it at the rows they need
-    /// ([`crate::heap::path::Path`]); sort and the other ops resolve it into a plain node first
-    /// ([`Heap::flat`]); a few, such as [`Heap::field`], look through it with [`Heap::peek`].
+    /// reference to each. Sort, survey, find, group bounds, `signs` and gather read through it at
+    /// the rows they need ([`crate::heap::path::Path`], or the positions directly); the other ops
+    /// resolve it into a plain node first ([`Heap::flat`]); a few, such as [`Heap::field`] and
+    /// `len`, look through it with [`Heap::peek`].
     Select { base: usize, positions: usize },
 }
 

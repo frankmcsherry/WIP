@@ -1,5 +1,7 @@
 //! Family 2: kernels that move rows. Each works out positions from a mask, row ends, or tags,
-//! and hands them to the arena's gather ([`Heap::gather`]).
+//! and hands them to the arena's gather ([`Heap::gather`]). Two copy elements of leaves
+//! themselves, with no positions written: `append` of lists of leaves, and `gather_in` by rows of
+//! positions into a list of leaves.
 
 use crate::col::{ColData, ColRef};
 use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, V};

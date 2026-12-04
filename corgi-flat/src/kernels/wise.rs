@@ -1,5 +1,5 @@
 //! Family 3: element-wise kernels on leaves, and the structural comparison that `eq`, `lt` and
-//! the order kernels share.
+//! `order`'s `adjacent` share.
 //!
 //! One loop shape: read each operand as a typed slice (integers of any storage widen to `i64`
 //! as they are read), apply the scalar function, write a new column, or the first operand's
