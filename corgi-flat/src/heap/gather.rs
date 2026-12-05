@@ -219,7 +219,8 @@ impl<'a> Heap<'a> {
                     }
                 };
                 let (start, n) = self.push_kids(out);
-                self.push(rows, NodeKind::Sum { tags: t, offs: o, start, n })
+                // Each lane holds its tag's rows in row order: the counting sort is stable.
+                self.push(rows, NodeKind::Sum { tags: t, offs: o, start, n, in_order: true })
             }
         }
     }

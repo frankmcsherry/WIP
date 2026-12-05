@@ -63,8 +63,10 @@ pub enum NodeKind {
     List { ends: usize, elems: usize },
     /// Row `i` is in lane `tags[i]` at offset `offs[i]`. `tags` and `offs` are indices into
     /// `cols`, integer columns (affine where every row is in one lane: a constant tag, and the
-    /// row numbers). Lanes are `kids[start .. start + n]`, indices into `hdrs`.
-    Sum { tags: usize, offs: usize, start: usize, n: usize },
+    /// row numbers). Lanes are `kids[start .. start + n]`, indices into `hdrs`. `in_order`, known
+    /// when the sum is built: each lane holds exactly the sum's rows of its tag, in row order (a
+    /// row's offset is the number of rows before it with its tag), as gather makes sums.
+    Sum { tags: usize, offs: usize, start: usize, n: usize, in_order: bool },
     /// A route: row `i` is row `positions[i]` of `base`. Both are indices into `hdrs`: `base` is
     /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
     /// leaf, which routes into different fields of one product share. The route holds a
@@ -379,7 +381,8 @@ impl<'a> Heap<'a> {
             }
         };
         let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
-        V(self.push(rows, NodeKind::Sum { tags, offs, start, n }))
+        let in_order = self.in_row_order(tags, offs, rows, start, n);
+        V(self.push(rows, NodeKind::Sum { tags, offs, start, n, in_order }))
     }
 
     /// A sum over `lanes` (moved in) whose tags (a byte per row) and within-lane offsets are
@@ -388,16 +391,33 @@ impl<'a> Heap<'a> {
         let rows = tags.len();
         let (tags, offs) = (self.push_col(Slot::Borrowed(tags)), self.push_col(Slot::Borrowed(offs)));
         let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
-        V(self.push(rows, NodeKind::Sum { tags, offs, start, n }))
+        let in_order = self.in_row_order(tags, offs, rows, start, n);
+        V(self.push(rows, NodeKind::Sum { tags, offs, start, n, in_order }))
     }
 
     /// A sum over `lanes` (moved in) with the rows of sum `like`: its tags are shared, not copied.
     pub fn sum_like(&mut self, like: usize, lanes: impl IntoIterator<Item = V>) -> V {
-        let NodeKind::Sum { tags, offs, .. } = self.hdrs[like].kind else { panic!("a sum expected") };
+        let NodeKind::Sum { tags, offs, start: was, in_order, .. } = self.hdrs[like].kind else { panic!("a sum expected") };
         self.share_col(tags);
         self.share_col(offs);
         let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
-        V(self.push(self.hdrs[like].rows, NodeKind::Sum { tags, offs, start, n }))
+        // The rows stay in order where each new lane has the rows of the lane it replaces.
+        let in_order = in_order && (0..n).all(|l| self.hdrs[self.kids[start + l]].rows == self.hdrs[self.kids[was + l]].rows);
+        V(self.push(self.hdrs[like].rows, NodeKind::Sum { tags, offs, start, n, in_order }))
+    }
+
+    /// Whether a sum's lanes `kids[start .. start + lanes]` hold exactly its `rows` rows of each
+    /// tag, in row order: each row's offset is the number of rows before it with its tag, and
+    /// lane `l` has as many rows as there are tags `l`. One pass, when the sum is built.
+    fn in_row_order(&self, tags: usize, offs: usize, rows: usize, start: usize, lanes: usize) -> bool {
+        let mut next = vec![0usize; lanes];
+        let ok = with_ints!(self.col(tags), |tf| with_ints!(self.col(offs), |of| (0..rows).all(|r| {
+            let l = tf(r) as usize;
+            let fits = l < lanes && of(r) as usize == next[l];
+            if fits { next[l] += 1; }
+            fits
+        })));
+        ok && (0..lanes).all(|l| self.hdrs[self.kids[start + l]].rows == next[l])
     }
 
     /// A zero-row value of `shape`: headers and affine columns only, no allocation in a warm arena.
@@ -421,7 +441,7 @@ impl<'a> Heap<'a> {
                     Shape::Prod(_) => self.push(0, NodeKind::Prod { start, n }),
                     _ => {
                         let (tags, offs) = (self.push_affine(Affine::constant(0, 0)), self.push_affine(Affine::iota(0)));
-                        self.push(0, NodeKind::Sum { tags, offs, start, n })
+                        self.push(0, NodeKind::Sum { tags, offs, start, n, in_order: true })
                     }
                 }
             }
@@ -480,7 +500,7 @@ impl<'a> Heap<'a> {
                 self.release_col(ends);
                 self.release_node(elems);
             }
-            NodeKind::Sum { tags, offs, start, n } => {
+            NodeKind::Sum { tags, offs, start, n, .. } => {
                 self.release_col(tags);
                 self.release_col(offs);
                 for i in start..start + n { self.release_node(self.kids[i]) }

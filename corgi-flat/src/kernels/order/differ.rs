@@ -92,8 +92,8 @@ impl<'a> Heap<'a> {
 
     /// [`Heap::pairs_differ`] for sum `n`.
     fn sum_differ(&self, n: usize, pairs: Pairs, d: &mut [u8]) {
-        let NodeKind::Sum { start, n: lanes, tags, offs } = self.hdrs[n].kind else { unreachable!() };
-        if matches!(pairs, Pairs::Adjacent) && self.lanes_adjacent(n) {
+        let NodeKind::Sum { start, n: lanes, tags, offs, in_order } = self.hdrs[n].kind else { unreachable!() };
+        if matches!(pairs, Pairs::Adjacent) && in_order {
             // Neighbours of one tag sit next to each other in their lane (offsets rise by one
             // within each tag, and each lane holds exactly its tag's rows): a pair of
             // neighbours of tag `l` at offsets `o, o + 1` is lane `l`'s neighbour pair `o`,
@@ -180,20 +180,5 @@ impl<'a> Heap<'a> {
             p += 1;
             live.retain(|&k| d[k] == 0 && len(a(k)) > p);
         }
-    }
-
-    /// Whether sum `n`'s lanes hold exactly its rows of each tag, in row order: each row's
-    /// offset is the number of rows before it with its tag. Gather and the other builders make
-    /// sums this way; a check over the sum's rows, which group bounds reads anyway.
-    fn lanes_adjacent(&self, n: usize) -> bool {
-        let NodeKind::Sum { start, n: lanes, tags, offs } = self.hdrs[n].kind else { return false };
-        let mut next = vec![0usize; lanes];
-        let ok = with_ints!(self.col(tags), |tf| with_ints!(self.col(offs), |of| (0..self.hdrs[n].rows).all(|r| {
-            let l = tf(r) as usize;
-            let fits = l < lanes && of(r) as usize == next[l];
-            if fits { next[l] += 1; }
-            fits
-        })));
-        ok && (0..lanes).all(|l| self.hdrs[self.kids[start + l]].rows == next[l])
     }
 }

@@ -126,7 +126,8 @@ A row that does not exist (a miss, from a route or a gather past the end) reads 
 
 A sum's offsets rise with its rows when each lane's rows appear in row order, each one more than the last of its lane.
 Then the rows of one tag in a contiguous range of the sum's rows are a contiguous range of the lane's rows, and a level may pass the range rather than the map.
-Whether a sum has this property is known when it is built and should be recorded then; without it, the map is read at the rows probed.
+Whether a sum has this property is known when it is built, and is recorded then (`in_order` on the sum's header; gather's sums have it, and the other builders check it once); without it, the map is read at the rows probed.
+Group bounds uses it to compare each lane's own neighbours; survey and sort do not yet.
 
 ### Sort
 

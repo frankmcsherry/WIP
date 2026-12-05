@@ -72,9 +72,9 @@ impl<'a> Heap<'a> {
                 let elems = self.extract_node(elems, term, memo);
                 NodeKind::List { ends, elems }
             }
-            NodeKind::Sum { tags, offs, start, n: k } => {
+            NodeKind::Sum { tags, offs, start, n: k, in_order } => {
                 let (tags, offs) = (self.extract_col(tags, term, memo), self.extract_col(offs, term, memo));
-                NodeKind::Sum { tags, offs, start: self.extract_kids(start, k, term, memo), n: k }
+                NodeKind::Sum { tags, offs, start: self.extract_kids(start, k, term, memo), n: k, in_order }
             }
         };
         term.hdrs.push(Header { rows, refs: 0, kind });
@@ -119,7 +119,7 @@ impl<'a> Heap<'a> {
                 NodeKind::Leaf { col, kind } => NodeKind::Leaf { col: cmap(col), kind },
                 NodeKind::Prod { start, n } => NodeKind::Prod { start: start + kbase, n },
                 NodeKind::List { ends, elems } => NodeKind::List { ends: cmap(ends), elems: elems + nbase },
-                NodeKind::Sum { tags, offs, start, n } => NodeKind::Sum { tags: cmap(tags), offs: cmap(offs), start: start + kbase, n },
+                NodeKind::Sum { tags, offs, start, n, in_order } => NodeKind::Sum { tags: cmap(tags), offs: cmap(offs), start: start + kbase, n, in_order },
             };
             // Each column counts the headers that hold it.
             match kind {
