@@ -61,9 +61,10 @@ impl<'a> Heap<'a> {
         // then the runs renumbered in each row by that position.
         let (mut of, mut first, mut out_ends) = (vec![0; perm.len()], Vec::new(), Vec::with_capacity(ends.len()));
         let mut a = 0;
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // (first element, run start, run end)
         for &z in ends {
             let base = first.len();
-            let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // (first element, run start, run end)
+            runs.clear();
             for q in a..z {
                 if starts[q] { runs.push((perm[q], q, q + 1)); } else { runs.last_mut().unwrap().2 = q + 1; }
             }

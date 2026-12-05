@@ -209,10 +209,13 @@ impl<'a> Heap<'a> {
     pub fn adjacent(&mut self, x: V) -> V {
         let e = self.elems_of(x.0);
         let n = self.ends(x.0).total();
-        let (prev, cur): (Vec<usize>, Vec<usize>) = (1..n).map(|i| (i - 1, i)).unzip();
-        let s = self.signs(e, e, &prev, &cur);
+        // Each element against the one before it, for equality only (as group bounds does).
         let mut mask = vec![1u8; n];
-        for (i, s) in s.into_iter().enumerate() { mask[i + 1] = (s != 0) as u8; }
+        if n > 1 {
+            let mut differs = vec![0u8; n - 1];
+            self.pairs_differ(e, Pairs::Adjacent, &mut differs);
+            mask[1..].copy_from_slice(&differs);
+        }
         for z in self.ends(x.0).iter() { if z < n { mask[z] = 1; } }
         let col = self.leaf(ColData::u8(mask));
         let out = self.list_like(x.0, col);

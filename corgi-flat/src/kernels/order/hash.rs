@@ -15,8 +15,7 @@ impl<'a> Heap<'a> {
                 let mut acc = vec![PROD; rows];
                 for i in 0..k {
                     let c = self.kids[start + i];
-                    let hs = if matches!(self.hdrs[c].kind, NodeKind::Prod { n: 0, .. }) { vec![UNIT; rows] } else { self.hash_node(c) };
-                    for (a, x) in acc.iter_mut().zip(hs) { *a = combine(*a, x); }
+                    for (a, x) in acc.iter_mut().zip(self.hash_node(c)) { *a = combine(*a, x); }
                 }
                 acc
             }
