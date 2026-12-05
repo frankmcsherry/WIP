@@ -27,10 +27,13 @@ fn mark<T: PartialEq>(d: &mut [u8], s: &[T]) {
     for (d, w) in d.iter_mut().zip(s.windows(2)) { *d |= (w[0] != w[1]) as u8; }
 }
 
-/// Marks `d[k]` where row `k + 1` of a list of leaves, rows `e` of elements `s`, differs from row
-/// `k`.
+/// Marks `d[k]`, where it is not yet marked, if row `k + 1` of a list of leaves, rows `e` of
+/// elements `s`, differs from row `k`. A pair already marked reads nothing: its elements are not
+/// among those compared, and reading them would cost in the rows' lengths rather than in `C`.
 fn neighbours<T: PartialEq>(d: &mut [u8], e: Ends, s: &[T]) {
-    for (k, dk) in d.iter_mut().enumerate() { *dk |= (s[e.start(k)..e.end(k)] != s[e.start(k + 1)..e.end(k + 1)]) as u8; }
+    for (k, dk) in d.iter_mut().enumerate() {
+        if *dk == 0 { *dk = (s[e.start(k)..e.end(k)] != s[e.start(k + 1)..e.end(k + 1)]) as u8; }
+    }
 }
 
 /// Marks `d[k]`, where it is not yet marked, if the two spans of elements `s` that `ab(k)` names
@@ -95,13 +98,16 @@ impl<'a> Heap<'a> {
             // within each tag, and each lane holds exactly its tag's rows): a pair of
             // neighbours of tag `l` at offsets `o, o + 1` is lane `l`'s neighbour pair `o`,
             // so each lane compares its own neighbours in one pass, and the sum reads them off.
+            // A lane's pair is compared only where it is a pair of the sum's neighbours not yet
+            // marked: the others start marked, so a lane reads nothing for them.
             let (t, o) = (self.col(tags), self.col(offs));
-            let mut lane_d: Vec<Vec<u8>> = Vec::with_capacity(lanes);
-            for l in 0..lanes {
-                let kid = self.kids[start + l];
-                let mut ld = vec![0u8; self.hdrs[kid].rows.saturating_sub(1)];
-                if !ld.is_empty() { self.pairs_differ(kid, Pairs::Adjacent, &mut ld); }
-                lane_d.push(ld);
+            let mut lane_d: Vec<Vec<u8>> = (0..lanes).map(|l| vec![1u8; self.hdrs[self.kids[start + l]].rows.saturating_sub(1)]).collect();
+            with_ints!(t, |tf| with_ints!(o, |of| for (k, &dk) in d.iter().enumerate() {
+                let (x, y) = (tf(k), tf(k + 1));
+                if x == y { lane_d[x as usize][of(k) as usize] = dk; }
+            }));
+            for (l, ld) in lane_d.iter_mut().enumerate() {
+                if !ld.is_empty() { self.pairs_differ(self.kids[start + l], Pairs::Adjacent, ld); }
             }
             with_ints!(t, |tf| with_ints!(o, |of| for (k, dk) in d.iter_mut().enumerate() {
                 let (x, y) = (tf(k), tf(k + 1));

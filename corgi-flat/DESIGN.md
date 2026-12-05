@@ -55,10 +55,11 @@ Two rules, a start to be refined (December 3).
 - Bytes: peak bytes beyond the output are `O(work set)` at each level, and no buffer is sized by a node outside the work set (the locality rule, for memory).
 
 `allocbench` measures both, per op and shape, at 2^12, 2^16 and 2^20 rows. Its first run (December 3, at the commit that adds it):
-- Find with 1 or 64 needles, gather of 64 rows and `signs` of 64 pairs make the same count at every size (1 to 172, growing with the type) and fixed bytes.
+- Find with 1 or 64 needles, gather of 64 rows and `signs` of 64 pairs make counts that do not grow with the rows (1 to 172, growing with the type, and varying a little between sizes) and fixed bytes.
 - Sort, group bounds and survey make counts that grow by a few per doubling of the rows: buffers grown by pushing, each regrowth a reallocation. Sizing them up front would make the counts constant.
 - Sort of `List<List<Int>>` makes 322 to 810 allocations, the most of any op: about 25 per tied position (`sort_runs`), times the positions, plus regrowth.
 - Peak bytes per row: sort 48 (`Int`) to 120 (`List<List<Int>>`); group bounds 25 to 82, 16 of them two index lists of neighbours that the comparison could read as ranges instead; survey of even sides about 100 to 155, most of it the reported runs.
+- Since then group bounds compares neighbours without index lists: on December 5, 12 to 20 allocations and 9.0 bytes per row for every shape but `List<List<Int>>` (31 to 48, 12.9 to 21.5).
 
 Open: whether `t` is the right allowance, or whether a call should allocate a fixed number of times by reusing buffers (index lists, labels, scratch) across levels and passes.
 
@@ -174,14 +175,17 @@ Find is a survey of the sorted needles against the haystack, each needle row's c
 
 ### Group bounds
 
-One batched comparison of each row with the row before it (`signs`), which recurses the same way with pairs of rows as its work set.
-Products narrow to the pairs still tied before reading the next field; lists of leaves compare a pair as two slices.
+One batched equality test of each row with the row before it (`pairs_differ`), which recurses the same way with pairs of rows as its work set, marking the pairs that differ.
+A product hands every pair to each field in turn, as a pair already marked costs a leaf one comparison of words, read without a branch.
+Where a pair costs more than that, the level reads only the pairs not yet marked: lists of leaves compare a pair as two slices, sums compare each lane's pairs only where their neighbours share a tag and are not yet marked, and other lists go position by position over the pairs still equal.
+So a pair is read up to its first difference and no further, which is `C`.
+Until December 5, lists of leaves compared neighbouring slices whether or not a field before had marked them, and a sum's lanes compared all their neighbours: `(Int, Text)` with distinct integers cost in the text's length (n·L).
 
 ## Known violations (rustbench, 2^12 to 2^22 rows)
 
 These are the cells whose ratio to Rust grows with `n`; each is a bound broken, not a constant.
 
-The assessments of December 3 (one per module, in `WIP-comp-*/COMPLIANCE.md`) confirmed these and found more; in flat all of them are fixed (1d669a2 survey and find, 1bf8536 sort, 705da09 `signs`, gather and routes).
+The assessments of December 3 (one per module, in `WIP-comp-*/COMPLIANCE.md`, local worktrees not in this repository) confirmed these and found more; in flat all of them are fixed (1d669a2 survey and find, 1bf8536 sort, 705da09 `signs`, gather and routes).
 The table below is what was measured before those fixes; corgi still has these violations.
 Find with many needles on nested values is not a pass over the haystack; it slows past cache size, which is a constant factor.
 
@@ -197,9 +201,10 @@ Constant-factor gaps (sorted input, group bounds on products, gather of text, ha
 
 ## Measured after the fixes
 
-rustbench at 2^18 rows, December 3, at a69f7cf (merged into branch `rustbench`; corgi is master plus #166), one run with the machine's load average near 3, so cells under 1 ns per row move by about 20%.
+rustbench at 2^18 rows, December 3, at a69f7cf (merged into a local branch `rustbench`; corgi is master plus #166), one run with the machine's load average near 3, so cells under 1 ns per row move by about 20%.
+Not measured again since: group bounds, sort through routes, gather by runs and find of integer leaves have all changed after a69f7cf, so the rows for those families describe code that is gone.
 Ratios are medians over each family's cells; "over 2x" counts cells more than twice the Rust reference.
-The before columns are RUSTBENCH.md's run, taken before the fixes.
+The before columns are the run in RUSTBENCH.md (a local file, not in this repository), taken before the fixes.
 
 | family | cells | flat / Rust, before | after | flat over 2x, before | after | corgi / Rust, after | corgi over 2x, after | flat / corgi, after |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -221,9 +226,10 @@ The whole-program corpus is at a geometric mean of 1.03 flat / corgi.
   Copying was first kept on the argument that the sorted rows are moved into place anyway; in flat they are not, since a gather of a non-leaf by the permutation makes a route again, so the copy read every element under the route (135 MB for 4096 routed rows of 4096 elements, against 0.43 MB now) and stayed attached to the input.
   A route that misses a row is still copied, since the copy holds the defaults the misses read as.
   Watch: every pass now goes through the route's positions to the base. On nested lists tied over many positions this measured up to about 1.5x slower than copying first, and other shapes where repeated indirection costs more may exist; none is known yet.
+  Until December 5 the slowdown was a bound broken, not a constant: below the top, `sort_at` read every position of the route (and scanned them for misses) on each call, once per list position, so `List<(Int, Int)>` with routed elements cost n·L² (256 rows of 1,024: 110 ms against 3.4 plain). It now reads the positions only at the rows it is handed (4.7 ms against 2.8 plain, one run each), and `fields` looks for misses only when the sort emits rows, at the top.
 - At the top level, `sort_list`, `sort_sum` and `packed` read the whole node once per field even when few rows are still tied; within `O(n + D)`, but against the locality rule's spirit, about 3-6% on 1M rows.
 - Gather of integer sources where one is affine reads every row through a per-row match (`ints_at`); `run_length_encode_scan` is about 11% slower than before 705da09 for this reason. Gathering the slice sources at their storage and then filling the affine source's picks would recover it.
-- Scatter (December 3, from Astra's primitives survey, `mini-00:~/Projects/WIP-primitives/PRIMITIVES.md`): for any type it is two existing steps, an aggregation by key (#103's group-by) and a gather that places each key's result; an indexed write into a column held by one owner is the same result for primitive leaves, writing each update in place instead of copying the column.
+- Scatter (December 3, from Astra's primitives survey, `mini-00:~/Projects/WIP-primitives/PRIMITIVES.md`, not in this repository): for any type it is two existing steps, an aggregation by key (#103's group-by) and a gather that places each key's result; an indexed write into a column held by one owner is the same result for primitive leaves, writing each update in place instead of copying the column.
   The general form is `OrderOp::Scatter` (`kernels/order/scatter.rs`, corgi #103's `scatter_<op>`): each row's keys numbered by hash, every key checked against its group's first key, numbered by sort instead if two distinct keys share a hash, then each value field reduced into one slot per group in element order; expected `O(n)` work beyond the hash, and pairs in the order each key first occurs.
   The in-place write for primitive leaves is then judged as a performance optimization against it, by its callers: folds that keep a list as state and update a few positions per step (`jaro_winkler_direct`, the list-state folds in rustbench) and dense histograms.
 - One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.

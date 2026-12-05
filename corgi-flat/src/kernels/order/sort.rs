@@ -16,6 +16,7 @@
 
 use crate::col::{Affine, ColData, ColRef};
 use crate::heap::{BoundsIn, Heap, NodeKind, MISS, NONE, V};
+use crate::heap::path::Step;
 use super::SIGN;
 
 /// Runs of more than one position, as `(start, end)` position ranges, in no particular order:
@@ -60,11 +61,12 @@ impl<'a> Heap<'a> {
         // the route's row does, and the base sorts at those rows. Copying it first would
         // read every element under it, where the sort reads only what tells rows apart; a
         // gather by the permutation makes a route again, so nothing later pays for the copy
-        // either. A route that misses a row is copied (the copy holds the defaults).
+        // either. The positions are read only at the rows asked for (every row at the top).
+        // A route that misses one of those rows is copied (the copy holds the defaults).
         if let NodeKind::Select { base, positions } = self.hdrs[n].kind {
-            let p = self.positions_of(positions);
-            if !p.contains(&MISS) {
-                let rows: Vec<usize> = match at { None => p, Some(a) => a.iter().map(|&i| p[i]).collect() };
+            let step = Step::At(self.positions(positions));
+            let rows: Vec<usize> = match at { None => (0..self.hdrs[n].rows).map(|r| step.apply(r)).collect(), Some(a) => a.iter().map(|&i| step.apply(i)).collect() };
+            if !rows.contains(&MISS) {
                 let (ties, _) = self.sort_at(base, Some(&rows), keep, labels, index, ties, false, last);
                 return (ties, emit.then(|| self.rows_at(n, index)));
             }
@@ -80,7 +82,7 @@ impl<'a> Heap<'a> {
             NodeKind::Prod { .. } => {
                 // A product orders as the sequence of its fields with nested products spread out.
                 let mut kids = Vec::new();
-                self.fields(n, &mut kids);
+                self.fields(n, emit, &mut kids);
                 let (ties, fields) = self.sort_prod(&kids, at, keep, labels, index, ties, emit, last);
                 (ties, emit.then(|| self.rebuild(n, &mut fields.into_iter())))
             }
@@ -164,18 +166,20 @@ impl<'a> Heap<'a> {
     }
 
     /// The fields of product `n`, nested products spread out, in order.
-    pub(super) fn fields(&mut self, n: usize, out: &mut Vec<usize>) {
+    pub(super) fn fields(&mut self, n: usize, emit: bool, out: &mut Vec<usize>) {
         let NodeKind::Prod { start, n: k } = self.hdrs[n].kind else { unreachable!() };
         for i in 0..k {
             // A routed field stays one field, read through its route by `sort_at`; a routed
-            // product orders as its fields do, so not spreading it changes no order. A route
-            // that misses a row is resolved here, as `sort_at` would resolve it, so that the
-            // fields listed are the fields `rebuild` finds.
+            // product orders as its fields do, so not spreading it changes no order. When the
+            // sort emits rows (at the top, where every row is read), a route that misses a row
+            // is resolved here, as `sort_at` would resolve it, so that the fields listed are the
+            // fields `rebuild` finds. Below the top `sort_at` reads the route at the rows it is
+            // asked for, and nothing here reads it.
             let kid = self.kids[start + i];
-            if let NodeKind::Select { positions, .. } = self.hdrs[kid].kind {
+            if let (true, NodeKind::Select { positions, .. }) = (emit, self.hdrs[kid].kind) {
                 if self.positions_of(positions).contains(&MISS) { self.flat_node(kid); }
             }
-            if matches!(self.hdrs[kid].kind, NodeKind::Prod { .. }) { self.fields(kid, out) } else { out.push(kid) }
+            if matches!(self.hdrs[kid].kind, NodeKind::Prod { .. }) { self.fields(kid, emit, out) } else { out.push(kid) }
         }
     }
 
