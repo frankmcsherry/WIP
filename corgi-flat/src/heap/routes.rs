@@ -4,7 +4,7 @@
 
 use crate::col::{ColData, ColRef, Kind};
 use crate::with_ints;
-use crate::heap::{Ends, Header, Heap, NodeKind, Slot, NONE, V};
+use crate::heap::{Ends, Header, Heap, Lens, NodeKind, Slot, NONE, V};
 
 impl<'a> Heap<'a> {
     /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
@@ -36,7 +36,7 @@ impl<'a> Heap<'a> {
     pub(crate) fn flat_node(&mut self, n: usize) {
         let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
         let offs = self.positions_of(positions);
-        let m = self.gather_nodes(&[base], &vec![0; offs.len()], &offs);
+        let m = self.gather_runs(&[base], &vec![0; offs.len()], &offs, Lens::All(1));
         // The copy's header moves into the route's slot; its own slot is left unreachable.
         self.hdrs[n].kind = self.hdrs[m].kind;
         self.hdrs[m] = Header { rows: 0, refs: 0, kind: NodeKind::Prod { start: 0, n: 0 } };
@@ -52,7 +52,7 @@ impl<'a> Heap<'a> {
         match self.hdrs[base].kind {
             NodeKind::Leaf { .. } => {
                 let offs = self.positions_of(positions);
-                self.gather_nodes(&[base], &vec![0; rows], &offs)
+                self.gather_runs(&[base], &vec![0; rows], &offs, Lens::All(1))
             }
             NodeKind::Select { base: b, positions: inner } => {
                 // The composed positions: the inner route's positions, read in place at these

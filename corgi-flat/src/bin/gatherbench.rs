@@ -1,7 +1,7 @@
 //! Gather of rows from two sources, flat against corgi, by how the picks fall into runs: random
 //! rows, or each source's rows in order, taken in turns of one, one to seven, or 64 rows.
 //!
-//! `gatherbench [LOG2_ROWS]` (default 18); best of five; ns per row.
+//! `gatherbench [LOG2_ROWS [SHAPE]]` (default 18, every shape); best of five; ns per row.
 
 use corgi::Value;
 use corgi_flat::bridge::{plain, to_flat};
@@ -47,7 +47,7 @@ fn picks(r: &mut Rng, n: usize, run: &dyn Fn(&mut Rng) -> usize, random: bool) -
 /// A way to draw picks: its name, the picks per turn, and whether rows are taken at random.
 type Dist = (&'static str, Box<dyn Fn(&mut Rng) -> usize>, bool);
 
-fn best(mut f: impl FnMut() -> f64) -> f64 { (0..5).map(|_| f()).fold(f64::MAX, f64::min) }
+fn best(mut f: impl FnMut() -> f64) -> f64 { let reps = std::env::var("GB_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5); (0..reps).map(|_| f()).fold(f64::MAX, f64::min) }
 
 fn main() {
     let lg: u32 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(18);
@@ -66,7 +66,9 @@ fn main() {
         ("in order, turns of 64", Box::new(|_: &mut Rng| 64), false),
     ];
     println!("| shape | picks | corgi | flat | flat / corgi |\n|---|---|---:|---:|---:|");
+    let only = std::env::args().nth(2);
     for (name, a, b) in &shapes {
+        if only.as_deref().is_some_and(|k| k != *name) { continue; }
         for (dn, run, random) in &dists {
             let (tags, offs) = picks(&mut r, n, run.as_ref(), *random);
             let rows = tags.len() as f64;

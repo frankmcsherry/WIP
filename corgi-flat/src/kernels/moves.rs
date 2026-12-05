@@ -321,7 +321,7 @@ impl<'a> Heap<'a> {
             return l;
         }
         let (tags, offs) = self.tag_columns(x.0);
-        let out = self.gather_nodes(&lanes, &tags, &offs);
+        let out = self.gather_runs(&lanes, &tags, &offs, Lens::All(1));
         self.release(x);
         V(out)
     }
