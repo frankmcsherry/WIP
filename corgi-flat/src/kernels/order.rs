@@ -123,7 +123,7 @@ impl<'a> Heap<'a> {
         let prune = |ties: Ties| -> Ties { let k = limit.unwrap(); ties.into_iter().filter(|&(lo, _)| lo - seg[lo] < k).collect() };
         let keep: Prune = if limit.is_some() { Some(&prune) } else { None };
         let ties = sort::prune(keep, ties);
-        let (_, sorted) = self.sort_at(n, None, keep, &mut labels, &mut index, ties, emit, true);
+        let (_, sorted) = self.sort_at(n, None, &mut sort::Order { labels: &mut labels, index: &mut index }, ties, sort::Ask { keep, emit, last: true });
         let starts = (0..m).map(|q| labels[q] as usize == q).collect();
         (index, starts, sorted)
     }
