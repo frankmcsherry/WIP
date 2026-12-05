@@ -2,13 +2,17 @@
 //! arena. Each line times many calls and reports ns per call, at 1 row and at 64 rows, so that the
 //! cost that does not depend on rows can be told from the cost per row.
 //!
-//! `callbench`
+//! `callbench` (`CB_ONLY=<text>` runs only the programs whose name holds it)
 
 use corgi::Value;
 use corgi_flat::bridge::{to_flat, translate};
 use corgi_flat::eval::Eval;
 use corgi_flat::heap::{Ends, Heap, V};
 use std::time::Instant;
+
+#[cfg(feature = "mi")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const CALLS: usize = 20_000;
 
@@ -61,10 +65,12 @@ fn main() {
             ("program: sort", "input enlist sort", ints(n)),
             ("program: find, one needle in 8", "let (a, b) = input in (a enlist, b enlist) find", one.clone()),
         ] {
+            if std::env::var("CB_ONLY").is_ok_and(|o| !name.contains(&o)) { continue; }
             println!("| {name} | {n} | {:.0} | {:.0} |", corgi_call(src, &input), flat_call(src, &input));
         }
     }
     // Kernels called directly on the arena, without the evaluator.
+    if std::env::var("CB_ONLY").is_ok() { return; }
     for n in [1usize, 64] {
         let x = ints(n);
         let s = sorted(n);
