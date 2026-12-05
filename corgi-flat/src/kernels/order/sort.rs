@@ -328,14 +328,29 @@ impl<'a> Heap<'a> {
             // Rows of leaves, a slice per row: one radix pass per digit of the rows still tied,
             // a digit being seven bytes and a count for bytes, one element otherwise.
             NodeKind::Leaf { col, .. } => match self.col(col) {
+                // A run that a pass leaves whole first passes over the bytes its rows all share,
+                // as lists of integers do below.
                 ColRef::U8(s) => {
-                    let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
+                    // Bytes each position's run has passed over, beyond a window per pass (one
+                    // value per run); made when a run first passes over any.
+                    let mut skip: Option<Vec<usize>> = None;
+                    let at = |skip: &Option<Vec<usize>>, q: usize| skip.as_ref().map_or(0, |v| v[q]);
+                    let (mut active, mut done, mut p, mut stalled) = (ties, Vec::new(), 0, Vec::new());
                     while !active.is_empty() {
-                        active = prune(keep, by_words(o, &active, false, |_, i| { let (a, z) = span(i); window_key(&s[(a + p).min(z)..z]) }, None));
+                        for &(lo, hi) in &stalled {
+                            let d = p + at(&skip, lo);
+                            let k = shared(&o.index[lo..hi], |r| { let (a, z) = span(r); &s[(a + d).min(z)..z] });
+                            if k > 0 { for x in &mut skip.get_or_insert_with(|| vec![0; o.index.len()])[lo..hi] { *x += k; } }
+                        }
+                        let runs = match &skip {
+                            None => by_words(o, &active, false, |_, i| { let (a, z) = span(i); window_key(&s[(a + p).min(z)..z]) }, None),
+                            Some(v) => by_words(o, &active, false, |q, i| { let (a, z) = span(i); window_key(&s[(a + p + v[q]).min(z)..z]) }, None),
+                        };
                         p += WINDOW;
                         // A run's rows agree on everything so far: they all go on, or all end here.
-                        let (go, end): (Ties, Ties) = active.into_iter().partition(|&(lo, _)| len(o.index[lo]) > p);
+                        let (go, end): (Ties, Ties) = prune(keep, runs).into_iter().partition(|&(lo, _)| len(o.index[lo]) > p + at(&skip, lo));
                         done.extend(end);
+                        stalled = left_whole(&active, &go);
                         active = go;
                     }
                     done
@@ -464,22 +479,28 @@ fn by_shared_positions(keep: Prune, o: &mut Order, ties: Ties, len: impl Fn(usiz
         let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(o.index[lo]) > p + at(&skip, lo));
         done.extend(end);
         let next = if go.is_empty() { go.clone() } else { prune(keep, refine(o, &go, p, skip.as_deref())) };
-        // A run is left whole when the pass hands it back as it was; both lists are in order.
-        stalled.clear();
-        let mut g = go.iter().peekable();
-        for &run in &next {
-            while g.next_if(|&&(lo, _)| lo < run.0).is_some() {}
-            if g.peek() == Some(&&run) { stalled.push(run); }
-        }
+        stalled = left_whole(&go, &next);
         active = next;
         p += 1;
     }
     done
 }
 
+/// The runs of `after` that are runs of `before` as they were: runs a pass left whole. Both lists
+/// are in order of their starts.
+fn left_whole(before: &Ties, after: &Ties) -> Ties {
+    let mut out = Vec::new();
+    let mut b = before.iter().peekable();
+    for &run in after {
+        while b.next_if(|&&(lo, _)| lo < run.0).is_some() {}
+        if b.peek() == Some(&&run) { out.push(run); }
+    }
+    out
+}
+
 /// How many elements the rows `rows` all share from where `rest(row)` starts: the longest common
 /// prefix of their rests, read sixteen elements at a time while they agree. Corgi's `shared`.
-fn shared<'v>(rows: &[usize], rest: impl Fn(usize) -> &'v [i64]) -> usize {
+fn shared<'v, T: PartialEq + 'v>(rows: &[usize], rest: impl Fn(usize) -> &'v [T]) -> usize {
     let first = rest(rows[0]);
     let mut n = first.len();
     for &r in &rows[1..] {
