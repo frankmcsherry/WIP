@@ -112,6 +112,23 @@ This applies at every level that merges, leaf keys and lists of leaves alike, an
 - Sides within 256x take the merge, unchanged (within run-to-run noise).
 The plain Rust prototype (`fixes/survey.rs`) reached 60 ns at 2^14 against 2^26; flat's 140 includes reading keys through the path and building the class tree.
 
+## No branch on the data (a weaker rule)
+
+A loop over rows makes no choice by the values it reads: a choice per row is a mask, a select (`std::hint::select_unpredictable`) or arithmetic on a comparison, not an `if`.
+Branches that a predictor gets right regardless of the data are fine: loop bounds, a test once per call or per run, a fallback taken at most once.
+
+Like the two rules above, this is not a bound, and it changes no operation count.
+What it saves is the cost of a mispredicted branch, about as much as a cache miss, on data that is random where a branch would be taken half the time.
+
+What supports the rule (December 5):
+- A blend of integers by a mask compiled to a branch on each byte: Text lowercase ran at 3.3 ns per byte, and at 0.6 written with masks (34c0e59).
+- Run detection for gather written with a branch per pick cost 25% to 50% on random picks; written to advance a counter by a comparison, 3% to 7% (`runs_of`).
+- Find's searches take each halving as a select; the run of equal rows after one is a gallop, which branches, but takes one probe when a needle occurs at most once.
+- Labels and the runs left in `by_words` are written without a branch, keeping a candidate run per position and advancing past it by a comparison.
+
+Where a kernel still branches per row, it is a defect to fix when found, not a reason to special-case the data.
+
+## The recursion
 ## The recursion
 
 Each op walks the value's type, one case per constructor, and hands a work set to the next level.
@@ -241,4 +258,10 @@ The whole-program corpus is at a geometric mean of 1.03 flat / corgi.
   The general form is `OrderOp::Scatter` (`kernels/order/scatter.rs`, corgi #103's `scatter_<op>`): each row's keys numbered by hash, every key checked against its group's first key, numbered by sort instead if two distinct keys share a hash, then each value field reduced into one slot per group in element order; expected `O(n)` work beyond the hash, and pairs in the order each key first occurs.
   The in-place write for primitive leaves is then judged as a performance optimization against it, by its callers: folds that keep a list as state and update a few positions per step (`jaro_winkler_direct`, the list-state folds in rustbench) and dense histograms.
 - One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.
+  What the fixed cost is (December 5, `callbench`, ns per call in a warm arena, flat against corgi): the evaluator is cheap, 20 per run and about 10 per op (a program of eight adds on one row, 92 against corgi's 194).
+  The cost is in the kernels' setup, mostly allocation: on one row, gather 63, group bounds 34, hash 43, survey 105, find 159, and sort as a program op 378 (corgi 404); allocbench counts 5 allocations for find of one integer needle and 40 for a sum of text, and 25 to 41 for survey.
+  So the fixed cost per call is the allocation rule's open question: buffers kept across calls (labels, index, pairs, run lists, the survey tree) would bound how small a batch is still worth a call.
+- Sorted input still costs 2x to 3x what Rust's run detection does. A profile of `Int, sorted input` (December 5) puts 30% in setting up labels and index (16 bytes a row), 37% in building `(word, row)` pairs (16 bytes a row), 10% in the order check and 7% in labelling.
+  Three ways to skip the pairs when a run is in order were tried and dropped: each won on some keys (sorted `List<Int>` 17 to 12 ns a row) and lost on others (sorted lists sharing 48 elements 60 to 73-100, text 10 to 17), as a word can be expensive to read twice and a run can fail its check late.
+  The lever left is the setup: `u32` labels and positions, and labels written by the first level rather than initialized.
 - A tied pair under a list of non-leaves costs 4 to 5 times `List<Int>` per position, from the small vectors each `sort_runs` call builds.
