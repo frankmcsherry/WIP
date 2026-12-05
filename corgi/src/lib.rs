@@ -77,6 +77,12 @@ pub mod arrange {
         }
     }
 
+    /// The float a [`Leaf::F64Keys`] word holds: corgi's own decoding, for a caller that reads
+    /// the keys without copying them.
+    pub fn f64_of_key(k: u64) -> f64 {
+        crate::value::f64_of_key(k)
+    }
+
     /// A sum's tags (a byte per row) and within-lane offsets, borrowed, when they are columns;
     /// `None` for a constant tag.
     pub fn sum_columns(tags: &crate::Tags) -> Option<(&[u8], &[usize])> {

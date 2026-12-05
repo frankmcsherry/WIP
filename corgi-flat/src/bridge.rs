@@ -220,7 +220,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
         Value::Prim(_) => match borrowed_leaf(v) {
             Some(Leaf::I64(xs)) => h.leaf(Lane::I64(xs)),
             Some(Leaf::U8(xs)) => h.leaf(Lane::U8(xs)),
-            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| f64::from_bits(if w >> 63 == 1 { w ^ (1 << 63) } else { !w })).collect())),
+            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| corgi::arrange::f64_of_key(w)).collect())),
             None => to_flat(h, v),
         },
         Value::Unit(n) => h.unit(*n),
