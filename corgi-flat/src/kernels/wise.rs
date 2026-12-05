@@ -235,9 +235,8 @@ impl<'a> Heap<'a> {
                 if self.is_i64(&a) {
                     return with_int_op!(op, f => if left { self.map_i64(a, |x| f(k, x)) } else { self.map_i64(a, |x| f(x, k)) });
                 }
-                let xs = self.ints(&a);
-                let out: Vec<i64> = with_int_op!(op, f => if left { xs.iter().map(|&x| f(k, x)).collect() } else { xs.iter().map(|&x| f(x, k)).collect() });
-                drop(xs);
+                // Read at the column's own storage (bytes are not widened first).
+                let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| with_int_op!(op, f => if left { xs.iter().map(|&x| f(k, i64::from(x))).collect() } else { xs.iter().map(|&x| f(i64::from(x), k)).collect() }));
                 self.release(a);
                 self.leaf(ColData::i64(out))
             }
@@ -385,8 +384,12 @@ impl<'a> Heap<'a> {
                 ColRef::Affine(f) if f.b == 0 => {
                     for (x, &b) in d.iter_mut().zip(m.iter()) { *x = if (b != 0) == into_then { *x } else { f.a }; }
                 }
-                c => with_int_slice!(c, |s| for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) {
-                    *x = if (b != 0) == into_then { *x } else { i64::from(y) };
+                // Each position's choice as a mask of all ones or all zeros, so that it cannot
+                // compile to a branch on the data (a branch here mispredicted on every other row).
+                c => with_int_slice!(c, |s| if into_then {
+                    for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) { let k = -((b != 0) as i64); *x = (*x & k) | (i64::from(y) & !k); }
+                } else {
+                    for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) { let k = -((b != 0) as i64); *x = (i64::from(y) & k) | (*x & !k); }
                 }),
             }
         }
