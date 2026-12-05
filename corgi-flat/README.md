@@ -49,8 +49,8 @@ Measured time, flat over corgi (lower is better; under 1 is faster than corgi), 
 
 | what | flat / corgi |
 |---|---:|
-| algorithm corpus, 48 programs, geometric mean, 65,536 rows | 1.03 on December 3 at a69f7cf (18 programs faster; the slowest, two_sum, 1.81, mostly in find) |
-| algorithm corpus, geometric mean, 4,096 rows | 0.90 (the slowest 1.41) |
+| algorithm corpus, 48 programs, geometric mean, 65,536 rows | 0.97 on December 5 (20 programs faster; the slowest, run_length_encode_cut, 1.43); 1.03 on December 3 at a69f7cf |
+| algorithm corpus, geometric mean, 4,096 rows | 0.89 on December 5 (29 programs faster; the slowest, itoa and days_from_civil, 1.30) |
 
 The LDBC figures measured earlier (`sort_blocks` 1.91, `gather` 1.49 and others) predate the column-wise sort and the changes below, and have not been measured again.
 

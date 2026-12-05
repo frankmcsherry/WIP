@@ -19,8 +19,8 @@
 //! allocates nothing to build headers; gather allocates its output columns and scratch.
 //!
 //! A leaf may be written in place when its header's count is one (no other handle or parent
-//! reaches it), one header holds its column, and the column is local, borrowed from an input, or
-//! shared with an `Arc` that `get_mut` finds unique. This is the same rule corgi applies today with
+//! reaches it), one header holds its column, and the column is local, or shared with an `Arc` that
+//! `get_mut` finds unique. A column borrowed from an input is read-only, and is copied instead. This is the same rule corgi applies today with
 //! `Arc::get_mut` on leaves, moved to the header counts.
 
 mod gather;
@@ -272,7 +272,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A leaf's `i64` elements, writable, if no one else can see them: the handle is the only
-    /// reference to its header, and the column is local, borrowed, or uniquely held.
+    /// reference to its header, and the column is local or uniquely held (a borrowed one never is).
     pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> { self.leaf_mut::<i64>(v) }
 
     /// A leaf's elements, writable in place: when only this handle holds the leaf and only the leaf
