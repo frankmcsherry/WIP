@@ -261,37 +261,54 @@ impl PartialOrd for Span<'_> { fn partial_cmp(&self, o: &Self) -> Option<Orderin
 impl PartialEq for Span<'_> { fn eq(&self, o: &Self) -> bool { self.cmp(o).is_eq() } }
 impl Eq for Span<'_> {}
 
+/// One side of a class at least this many times the other: the small side's keys are searched
+/// for in the large side, rather than galloped to one after another. A tuned constant, not a bound
+/// (DESIGN.md, "Independent loads"): on a large side far past the caches the search wins from
+/// about this ratio, and on sides within 64x of each other the merge wins.
+const SEARCH_RATIO: usize = 256;
+
 /// Merge every open class on one key, `ka(i)` and `kb(j)` at top-level rows `i` and `j`: a class's
 /// children are its runs of one side and its classes of equal keys. A class the key does not
 /// split is left as it is, with no children.
+///
+/// A class whose one side is many times the other is not merged: each distinct key of the small
+/// side is searched for in the large side's rows, the searches of all such classes in batches of
+/// independent probes, and the class's children are then read off in order.
 fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, open: &[usize], t: &mut Tree) {
+    // Which side of a class is searched for in the other, if either: `Some(true)` when `a` is the
+    // large side.
+    let searched = |((a0, a1), (b0, b1)): (Rows, Rows)| {
+        let (na, nb) = (a1 - a0, b1 - b0);
+        if na >= nb.saturating_mul(SEARCH_RATIO) { Some(true) } else if nb >= na.saturating_mul(SEARCH_RATIO) { Some(false) } else { None }
+    };
+    // Each searched class's groups, in order: each distinct key of its small side; and where each
+    // searched class's groups end.
+    let (mut groups, mut ends): (Vec<Group<K>>, Vec<usize>) = (Vec::new(), Vec::new());
     for &o in open {
         let ((a0, a1), (b0, b1)) = t.class(o);
-        let (mut i, mut j) = (a0, b0);
-        let first = t.0.len();
-        while i < a1 && j < b1 {
-            let (x, y) = (ka(i), kb(j));
-            match x.cmp(&y) {
-                Ordering::Less => {
-                    let s = i;
-                    gallop(&mut i, a1, |k| ka(k) < y);
-                    t.0.push(Node::A(s, i));
-                }
-                Ordering::Greater => {
-                    let s = j;
-                    gallop(&mut j, b1, |k| kb(k) < x);
-                    t.0.push(Node::B(s, j));
-                }
-                Ordering::Equal => {
-                    let (s, u) = (i, j);
-                    gallop(&mut i, a1, |k| ka(k) == x);
-                    gallop(&mut j, b1, |k| kb(k) == x);
-                    t.0.push(Node::Class { a: (s, i), b: (u, j), kids: None });
-                }
-            }
+        let Some(flip) = searched(((a0, a1), (b0, b1))) else { continue };
+        let ((s0, s1), big) = if flip { ((b0, b1), (a0, a1)) } else { ((a0, a1), (b0, b1)) };
+        let key = |r: usize| if flip { kb(r) } else { ka(r) };
+        let mut i = s0;
+        while i < s1 {
+            let (s, x) = (i, key(i));
+            gallop(&mut i, s1, |r| key(r) == x);
+            groups.push(Group { x, flip, small: (s, i), big, found: (0, 0) });
         }
-        if i < a1 { t.0.push(Node::A(i, a1)); }
-        if j < b1 { t.0.push(Node::B(j, b1)); }
+        ends.push(groups.len());
+    }
+    search(&ka, &kb, &mut groups);
+    let (mut g, mut ends) = (0, ends.into_iter());
+    for &o in open {
+        let ((a0, a1), (b0, b1)) = t.class(o);
+        let first = t.0.len();
+        if let Some(flip) = searched(((a0, a1), (b0, b1))) {
+            let g1 = ends.next().unwrap();
+            stitch(&groups[g..g1], flip, t);
+            g = g1;
+        } else {
+            merge_class(&ka, &kb, (a0, a1), (b0, b1), t);
+        }
         if t.0.len() == first + 1 && matches!(t.0[first], Node::Class { .. }) {
             // Equal throughout: the class stays open as it is.
             t.0.pop();
@@ -299,6 +316,103 @@ fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, open: 
             t.set_kids(o, first);
         }
     }
+}
+
+/// The children of a class of rows `a` and `b`, by a galloping merge of their keys: runs of one
+/// side, and classes of equal keys. Kept out of line: inlined into `merge` beside the search, the
+/// merge's loop measured about 10% slower.
+#[inline(never)]
+fn merge_class<K: Ord + Copy>(ka: &impl Fn(usize) -> K, kb: &impl Fn(usize) -> K, (a0, a1): Rows, (b0, b1): Rows, t: &mut Tree) {
+    let (mut i, mut j) = (a0, b0);
+    while i < a1 && j < b1 {
+        let (x, y) = (ka(i), kb(j));
+        match x.cmp(&y) {
+            Ordering::Less => {
+                let s = i;
+                gallop(&mut i, a1, |k| ka(k) < y);
+                t.0.push(Node::A(s, i));
+            }
+            Ordering::Greater => {
+                let s = j;
+                gallop(&mut j, b1, |k| kb(k) < x);
+                t.0.push(Node::B(s, j));
+            }
+            Ordering::Equal => {
+                let (s, u) = (i, j);
+                gallop(&mut i, a1, |k| ka(k) == x);
+                gallop(&mut j, b1, |k| kb(k) == x);
+                t.0.push(Node::Class { a: (s, i), b: (u, j), kids: None });
+            }
+        }
+    }
+    if i < a1 { t.0.push(Node::A(i, a1)); }
+    if j < b1 { t.0.push(Node::B(j, b1)); }
+}
+
+/// One distinct key `x` of a searched class's small side (`b` if `flip`, else `a`), its rows
+/// `small` there, the class's rows `big` of the other side, and `found`, the rows of `big` equal to
+/// `x` (empty where `x` would go).
+struct Group<K> { x: K, flip: bool, small: Rows, big: Rows, found: Rows }
+
+/// Each group's `found`: sixteen groups at a time, each a binary search for its key from the start
+/// of its large side's rows, every halving a select and independent of the other fifteen, so that
+/// their loads are in flight together; then the end of the equal rows, galloping from the first.
+/// The groups of a class are in key order, so neighbouring searches share the top of their path.
+#[inline(never)]
+fn search<K: Ord + Copy>(ka: &impl Fn(usize) -> K, kb: &impl Fn(usize) -> K, groups: &mut [Group<K>]) {
+    for batch in groups.chunks_mut(16) {
+        let n = batch.len();
+        let key = |g: &Group<K>, r: usize| if g.flip { ka(r) } else { kb(r) };
+        let mut base = [0usize; 16];
+        let mut size = [0usize; 16];
+        for (l, g) in batch.iter().enumerate() { (base[l], size[l]) = (g.big.0, g.big.1 - g.big.0); }
+        // Enough halvings for the longest range; a range already at one row stays where it is.
+        let steps = size[..n].iter().map(|&z| usize::BITS - z.leading_zeros()).max().unwrap_or(0);
+        for _ in 0..steps {
+            for (l, g) in batch.iter().enumerate() {
+                let half = size[l] / 2;
+                base[l] = std::hint::select_unpredictable(key(g, base[l] + half) < g.x, base[l] + half, base[l]);
+                size[l] -= half;
+            }
+        }
+        for (l, g) in batch.iter_mut().enumerate() {
+            let lo = base[l] + (key(g, base[l]) < g.x) as usize;
+            let mut hi = lo;
+            gallop(&mut hi, g.big.1, |r| key(g, r) == g.x);
+            g.found = (lo, hi);
+        }
+    }
+}
+
+/// A searched class's children, from its groups in order: the large side's rows below each group
+/// as a run, then the group as a class of equal rows, or as a run of the small side where the
+/// large side has none equal (joined to the small side's run before it), then the large side's
+/// rows after the last group.
+fn stitch<K>(groups: &[Group<K>], flip: bool, t: &mut Tree) {
+    let Some(g) = groups.first() else { return };
+    let (big0, big1) = g.big;
+    // Runs of the small side and of the large side, as nodes: `a` is the large side if `flip`.
+    let small = |lo, hi| if flip { Node::B(lo, hi) } else { Node::A(lo, hi) };
+    let large = |lo, hi| if flip { Node::A(lo, hi) } else { Node::B(lo, hi) };
+    let first = t.0.len();
+    let mut at = big0;
+    for g in groups {
+        let (lo, hi) = g.found;
+        if lo > at { t.0.push(large(at, lo)); }
+        if hi > lo {
+            let (a, b) = if flip { ((lo, hi), g.small) } else { (g.small, (lo, hi)) };
+            t.0.push(Node::Class { a, b, kids: None });
+        } else {
+            // A run of the small side right after another (no large rows between) joins it.
+            match t.0[first..].last_mut() {
+                Some(Node::A(_, end)) if !flip && *end == g.small.0 => *end = g.small.1,
+                Some(Node::B(_, end)) if flip && *end == g.small.0 => *end = g.small.1,
+                _ => t.0.push(small(g.small.0, g.small.1)),
+            }
+        }
+        at = hi;
+    }
+    if at < big1 { t.0.push(large(at, big1)); }
 }
 
 /// Advance `i` past the positions before `end` where `below` holds, which it does on a prefix:

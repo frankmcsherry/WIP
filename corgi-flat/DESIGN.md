@@ -100,10 +100,17 @@ What supports the rule (December 5, `findbench`, `surveybench`, and the plain Ru
 - A binary search started where the last one ended, rather than from the root, was worse again (up to 1,560 ns), as no two searches share a path.
 - Where the needles are dense (one per 64 haystack rows or more) the merge is close to sequential and wins, by up to 2.3x.
 
-Still to correct: survey's leaf level gallops every class in sequence, in flat and in corgi alike, and shows the same cliff (about 480 ns per row of the small side at 2^14 rows against 2^26).
-The proposed method, not built: for a class whose one side is many times the other (about 128x; a tuned constant, not a bound), search the small side's distinct keys in the large side's range, batched across classes, and stitch the runs in one pass; otherwise merge.
-A plain Rust prototype of the search and stitch (`fixes/survey.rs`) was 3.5x to 8x faster than the merge on sparse sides and up to 2.3x slower on sides within 64x of each other.
-Find of non-leaf keys goes through survey, and would gain with it.
+Survey follows it too, since December 5. Its merge galloped every class in sequence, in flat and in corgi alike, and showed the same cliff (about 550 ns per row of the small side at 2^14 rows against 2^26).
+Now a class whose one side is at least 256 times the other (`SEARCH_RATIO`, a tuned constant, not a bound) is not merged: each distinct key of the small side is searched for in the large side's rows, the searches of every such class in one set of batches of sixteen, and the class's runs are read off in one pass.
+Other classes merge as before.
+This applies at every level that merges, leaf keys and lists of leaves alike, and so to find of non-leaf keys, which goes through survey.
+
+`surveybench` (sorted integers, values below four times the large side), ns per row of the small side, flat before and after, corgi in parentheses:
+- Large 2^26: small 2^10 173 -> 64 (146); 2^12 180 -> 62 (272); 2^14 574 -> 140 (562); 2^16 401 -> 117 (357); 2^18 129 -> 110 (107).
+- Large 2^24: small 2^14 343 -> 90 (328); 2^10 114 -> 50 (109).
+- Large 2^20: small 2^10 60 -> 28 (55).
+- Sides within 256x take the merge, unchanged (within run-to-run noise).
+The plain Rust prototype (`fixes/survey.rs`) reached 60 ns at 2^14 against 2^26; flat's 140 includes reading keys through the path and building the class tree.
 
 ## The recursion
 
