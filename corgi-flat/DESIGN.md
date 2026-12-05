@@ -91,7 +91,7 @@ Keep the memory system busy with independent requests: a probe whose address wai
 Like contiguous spans, this is not a bound, and it changes no operation count.
 What it saves is latency: a chain of dependent probes into memory far larger than the caches pays a full miss per probe, one after another, while independent probes overlap their misses.
 
-Find of integer leaves follows it.
+Find of leaves (integers, bytes and floats, by their order words) follows it.
 Each row's needles are searched from the root of its haystack row, sixteen at a time, each halving a select rather than a branch; needles left over from short rows share a batch across rows, each lane with its own span.
 Needles in sorted order search faster still, as neighbouring needles take nearly the same path and share cache lines, but find does not sort them.
 
@@ -179,7 +179,7 @@ Position lists (which survey once built for every open class) are allowed only f
 | list of anything else | position by position: rows that end first (a prefix of the rest), then the elements at position `p` | path extended by `start(row) + p` |
 | list of one element per row | the elements | the same path |
 
-Find is a survey of the sorted needles against the haystack, each needle row's class being its haystack row, and inherits every case, except for lists of integer leaves, which find searches in batches instead (see "Independent loads").
+Find is a survey of the sorted needles against the haystack, each needle row's class being its haystack row, and inherits every case, except for lists of leaves, which find searches in batches instead (see "Independent loads").
 
 ### Group bounds
 
