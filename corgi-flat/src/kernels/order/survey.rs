@@ -303,7 +303,7 @@ fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, open: 
 
 /// Advance `i` past the positions before `end` where `below` holds, which it does on a prefix:
 /// doubling steps, then bisection, so a run of `r` positions costs about `2 log r` probes.
-fn gallop(i: &mut usize, end: usize, below: impl Fn(usize) -> bool) {
+pub(super) fn gallop(i: &mut usize, end: usize, below: impl Fn(usize) -> bool) {
     let (mut lo, mut hi, mut step) = (*i, *i, 1);
     while hi < end && below(hi) { lo = hi + 1; hi = (hi + step).min(end); step *= 2; }
     while lo < hi { let m = lo + (hi - lo) / 2; if below(m) { lo = m + 1 } else { hi = m } }

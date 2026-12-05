@@ -83,6 +83,27 @@ A slice that shares its columns without a copy would need a start offset in the 
 What supports the rule: corgi #130 fused a range feeding a gather into one span copy, and ClickBench (1M rows) went to 0.898 of its time, with 76% of gathers taking their positions from a range.
 What does not yet: in DDIR's arrangement gathers, long runs are common (on LDBC SF0.1, 65% of the rows `gather` moved were in runs of 16 or more), but passing the merge's runs as ranges measured 0.90 of corgi's indexed gather on those rows, and the gap in DDIR's `gather` (1.25 to 1.38 of corgi) has not been traced to per-row positions.
 
+## Independent loads (a weaker rule)
+
+Keep the memory system busy with independent requests: a probe whose address waits on the result of the probe before it should be avoided when other work could be in flight.
+
+Like contiguous spans, this is not a bound, and it changes no operation count.
+What it saves is latency: a chain of dependent probes into memory far larger than the caches pays a full miss per probe, one after another, while independent probes overlap their misses.
+
+Find of integer leaves follows it.
+Each row's needles are searched from the root of its haystack row, sixteen at a time, each halving a select rather than a branch; needles left over from short rows share a batch across rows, each lane with its own span.
+Needles in sorted order search faster still, as neighbouring needles take nearly the same path and share cache lines, but find does not sort them.
+
+What supports the rule (December 5, `findbench`, `surveybench`, and the plain Rust in `~/Projects/flat-gaps-2026-12-05/fixes/`):
+- A galloping merge of sorted needles into a haystack of 2^26 integers took 290 to 480 ns per needle with 2^14 to 2^16 needles, the needles already sorted; batched searches from the root took 50 to 70.
+- A binary search started where the last one ended, rather than from the root, was worse again (up to 1,560 ns), as no two searches share a path.
+- Where the needles are dense (one per 64 haystack rows or more) the merge is close to sequential and wins, by up to 2.3x.
+
+Still to correct: survey's leaf level gallops every class in sequence, in flat and in corgi alike, and shows the same cliff (about 480 ns per row of the small side at 2^14 rows against 2^26).
+The proposed method, not built: for a class whose one side is many times the other (about 128x; a tuned constant, not a bound), search the small side's distinct keys in the large side's range, batched across classes, and stitch the runs in one pass; otherwise merge.
+A plain Rust prototype of the search and stitch (`fixes/survey.rs`) was 3.5x to 8x faster than the merge on sparse sides and up to 2.3x slower on sides within 64x of each other.
+Find of non-leaf keys goes through survey, and would gain with it.
+
 ## The recursion
 
 Each op walks the value's type, one case per constructor, and hands a work set to the next level.
@@ -149,7 +170,7 @@ Position lists (which survey once built for every open class) are allowed only f
 | list of anything else | position by position: rows that end first (a prefix of the rest), then the elements at position `p` | path extended by `start(row) + p` |
 | list of one element per row | the elements | the same path |
 
-Find is a survey of the sorted needles against the haystack, each needle row's class being its haystack row, and inherits every case.
+Find is a survey of the sorted needles against the haystack, each needle row's class being its haystack row, and inherits every case, except for lists of integer leaves, which find searches in batches instead (see "Independent loads").
 
 ### Group bounds
 

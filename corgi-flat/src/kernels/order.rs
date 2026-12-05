@@ -227,6 +227,15 @@ impl<'a> Heap<'a> {
     /// the haystack, a column at a time (see [`survey`]).
     pub fn find(&mut self, x: V) -> V {
         let (nd, hs) = self.unpair(x);
+        // Lists of integer leaves: batches of independent searches, the needles as they are.
+        if let Some((lo, hi)) = self.find_leaves(&nd, &hs) {
+            self.release(hs);
+            let (l, h) = (self.leaf(ColData::i64(lo)), self.leaf(ColData::i64(hi)));
+            let p = self.prod([l, h]);
+            let out = self.list_like(nd.0, p);
+            self.release(nd);
+            return out;
+        }
         let nel = self.elems_of(nd.0);
         // The needles sorted within their rows, then each row's needles surveyed against its row
         // of the haystack: a needle's range is the haystack rows equal to it, or the point where
@@ -267,6 +276,25 @@ impl<'a> Heap<'a> {
         out
     }
 
+    /// `find` when both sides are lists of integer leaves at one storage (`i64` or bytes), neither
+    /// routed: each row's needles, unsorted, searched in its haystack row by batches of independent
+    /// binary searches, so that a batch's loads are in flight together. `None` for anything else.
+    fn find_leaves(&self, nd: &V, hs: &V) -> Option<(Vec<i64>, Vec<i64>)> {
+        let NodeKind::List { elems: ne, .. } = self.hdrs[nd.0].kind else { return None };
+        let NodeKind::List { elems: he, .. } = self.hdrs[hs.0].kind else { return None };
+        let col = |n: usize| match self.hdrs[n].kind {
+            NodeKind::Leaf { col, kind: Kind::I64 | Kind::U8 } if col != crate::heap::NONE => Some(self.col(col)),
+            _ => None,
+        };
+        let (nends, hends) = (self.ends(nd.0), self.ends(hs.0));
+        use crate::col::ColRef;
+        match (col(ne)?, col(he)?) {
+            (ColRef::I64(nv), ColRef::I64(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
+            (ColRef::U8(nv), ColRef::U8(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
+            _ => None,
+        }
+    }
+
     /// The content hash of each row, identical to corgi's: leaves by their words, products field
     /// by field, sums tag then payload, lists by length and elements (lists of leaves as bytes
     /// or words, through foldhash).
@@ -274,5 +302,88 @@ impl<'a> Heap<'a> {
         let h = self.hash_node(x.0);
         self.release(x);
         self.leaf(ColData::i64(h.into_iter().map(|w| w as i64).collect()))
+    }
+}
+
+/// Every needle's `(lo, hi)` in its row of the haystack, relative to the row: whole groups of a
+/// row's needles share its span; the rest wait in a batch that takes needles from many rows.
+fn find_rows<T: Ord + Copy + Default>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i64>, Vec<i64>) {
+    let (mut lo, mut hi) = (vec![0i64; nv.len()], vec![0i64; nv.len()]);
+    let mut batch = Batch { len: 0, k: [0; 16], x: [T::default(); 16], start: [0; 16], span: [0; 16] };
+    let mut a = 0;
+    for (r, z) in nends.iter().enumerate() {
+        let (s, e) = (hends.start(r), hends.end(r));
+        if s < e {
+            let row = &hv[s..e];
+            let mut k = a;
+            while k + 16 <= z {
+                group(row, &nv[k..k + 16], &mut lo[k..k + 16], &mut hi[k..k + 16]);
+                k += 16;
+            }
+            for (j, &x) in nv[k..z].iter().enumerate() {
+                batch.push(k + j, x, s, e - s);
+                if batch.len == 16 { batch.flush(hv, &mut lo, &mut hi); }
+            }
+        }
+        a = z;
+    }
+    batch.flush(hv, &mut lo, &mut hi);
+    (lo, hi)
+}
+
+/// Sixteen needles of one row searched together in its haystack `row` (not empty): the same
+/// halvings for every lane, each a select.
+fn group<T: Ord + Copy>(row: &[T], xs: &[T], lo: &mut [i64], hi: &mut [i64]) {
+    let x: &[T; 16] = xs.try_into().unwrap();
+    let mut b = [0usize; 16];
+    let mut size = row.len();
+    while size > 1 {
+        let half = size / 2;
+        for l in 0..16 { b[l] = std::hint::select_unpredictable(row[b[l] + half] < x[l], b[l] + half, b[l]); }
+        size -= half;
+    }
+    for l in 0..16 {
+        let a = b[l] + (row[b[l]] < x[l]) as usize;
+        let mut z = a;
+        survey::gallop(&mut z, row.len(), |j| row[j] <= x[l]);
+        lo[l] = a as i64;
+        hi[l] = z as i64;
+    }
+}
+
+/// Up to sixteen needles, each with its row's span of the haystack (never empty), searched
+/// together: every step of the sixteen searches is independent of the others and a select rather
+/// than a branch, and the group takes as many halvings as its longest span needs. The end of a
+/// needle's run is found by galloping from its start, one probe when the needle occurs at most once.
+struct Batch<T> { len: usize, k: [usize; 16], x: [T; 16], start: [usize; 16], span: [usize; 16] }
+
+impl<T: Ord + Copy> Batch<T> {
+    fn push(&mut self, k: usize, x: T, start: usize, span: usize) {
+        let i = self.len;
+        (self.k[i], self.x[i], self.start[i], self.span[i]) = (k, x, start, span);
+        self.len += 1;
+    }
+    fn flush(&mut self, hay: &[T], lo: &mut [i64], hi: &mut [i64]) {
+        let n = self.len;
+        if n == 0 { return; }
+        for l in n..16 { (self.x[l], self.start[l], self.span[l]) = (self.x[0], self.start[0], self.span[0]); }
+        let mut base = self.start;
+        let mut size = self.span;
+        while size.iter().any(|&s| s > 1) {
+            for l in 0..16 {
+                let half = size[l] / 2;
+                base[l] = std::hint::select_unpredictable(hay[base[l] + half] < self.x[l], base[l] + half, base[l]);
+                size[l] -= half;
+            }
+        }
+        for l in 0..n {
+            let (s, end, x) = (self.start[l], self.start[l] + self.span[l], self.x[l]);
+            let a = base[l] + (hay[base[l]] < x) as usize;
+            let mut z = a;
+            survey::gallop(&mut z, end, |j| hay[j] <= x);
+            lo[self.k[l]] = (a - s) as i64;
+            hi[self.k[l]] = (z - s) as i64;
+        }
+        self.len = 0;
     }
 }
