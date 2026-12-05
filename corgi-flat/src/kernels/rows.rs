@@ -3,7 +3,7 @@
 
 use crate::col::{key, ColData, ColRef};
 use crate::with_int_slice;
-use crate::heap::{Ends, Heap, TagsIn, V};
+use crate::heap::{slot_mut, Ends, Heap, NodeKind, Slot, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -74,6 +74,7 @@ impl<'a> Heap<'a> {
     /// Each row's inclusive prefix fold, as a list with the same row ends. The monoid is matched
     /// once; `all` and `any` scan the elements as 0 and 1 by `min` and `max`.
     pub fn scan(&mut self, x: V, r: Red) -> V {
+        if self.scan_in_place(&x, r) { return x; }
         let e = self.elems_leaf(&x);
         let ends = self.ends(x.0);
         let out = if self.is_float(&e) {
@@ -103,6 +104,45 @@ impl<'a> Heap<'a> {
         let out = self.list_like(x.0, col);
         self.release(x);
         out
+    }
+
+    /// [`Heap::scan`] written over the elements where it may be: a list held alone, whose elements
+    /// are a leaf it alone holds, stored as `i64` or `f64` (a column held alone and not borrowed).
+    /// `all` and `any`, which give bytes, are not. Whether it wrote.
+    fn scan_in_place(&mut self, x: &V, r: Red) -> bool {
+        if matches!(r, Red::All | Red::Any) || self.hdrs[x.0].refs != 1 { return false; }
+        self.flat(x);
+        let NodeKind::List { elems, .. } = self.hdrs[x.0].kind else { return false };
+        let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind else { return false };
+        let float = self.is_float(&V(elems));
+        let writable = if float { self.leaf_mut::<f64>(&V(elems)).is_some() } else { self.leaf_mut::<i64>(&V(elems)).is_some() };
+        if !writable { return false; }
+        // Lift the column's slot out, so the list's ends can be read while it is written.
+        let mut slot = std::mem::replace(&mut self.cols[col], Slot::Dead);
+        {
+            let ends = self.ends(x.0);
+            if float {
+                let xs: &mut [f64] = slot_mut(&mut slot).expect("checked writable");
+                match r {
+                    Red::Add => scan_rows_in_place(xs, &ends, |p, q| p + q),
+                    Red::Mul => scan_rows_in_place(xs, &ends, |p, q| p * q),
+                    Red::Min => scan_rows_in_place(xs, &ends, |p, q| if key(q) < key(p) { q } else { p }),
+                    Red::Max => scan_rows_in_place(xs, &ends, |p, q| if key(q) > key(p) { q } else { p }),
+                    Red::All | Red::Any => unreachable!(),
+                }
+            } else {
+                let xs: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
+                match r {
+                    Red::Add => scan_rows_in_place(xs, &ends, |p, q| p.wrapping_add(q)),
+                    Red::Mul => scan_rows_in_place(xs, &ends, |p, q| p.wrapping_mul(q)),
+                    Red::Min => scan_rows_in_place(xs, &ends, |p, q| p.min(q)),
+                    Red::Max => scan_rows_in_place(xs, &ends, |p, q| p.max(q)),
+                    Red::All | Red::Any => unreachable!(),
+                }
+            }
+        }
+        self.cols[col] = slot;
+        true
     }
 
     /// Each row of bytes split at `d`, which is dropped: a list of pieces per row. Adjacent
@@ -195,6 +235,19 @@ impl<'a> Heap<'a> {
 fn per_row<T, U>(xs: &[T], ends: &Ends, f: impl Fn(&[T]) -> U) -> Vec<U> {
     let mut a = 0;
     ends.iter().map(|z| { let s = &xs[a..z]; a = z; f(s) }).collect()
+}
+
+/// [`scan_rows`] written over `xs` itself. The running value stays in a register: reading it
+/// back from the element just written measured up to three times slower on long rows.
+fn scan_rows_in_place<T: Copy>(xs: &mut [T], ends: &Ends, f: impl Fn(T, T) -> T) {
+    let mut a = 0;
+    for z in ends.iter() {
+        if a < z {
+            let mut acc = xs[a];
+            for x in &mut xs[a + 1..z] { acc = f(acc, *x); *x = acc; }
+        }
+        a = z;
+    }
 }
 
 /// Each row's inclusive prefix fold of `xs` by `f`: a row's first element, then `f` of the

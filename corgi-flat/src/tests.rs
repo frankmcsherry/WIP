@@ -1286,6 +1286,78 @@ mod sort_random {
     }
 }
 
+/// Find of floats orders them by their keys, as sort does: -0.0 before 0.0, and NaNs at the ends;
+/// each needle's range against a plain model, over rows of one long and many short haystacks.
+#[test]
+fn find_floats_by_their_keys() {
+    use crate::col::key;
+    use crate::heap::NodeKind;
+    let vals = [f64::NEG_INFINITY, -1.5, -0.0, 0.0, 0.5, 2.0, f64::INFINITY, f64::NAN, -f64::NAN];
+    let mut r = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
+    for (rows, hay_len, needles) in [(1usize, 200usize, 37usize), (40, 5, 3), (7, 0, 2), (3, 30, 0)] {
+        let mut h = Heap::new();
+        let (mut hv, mut he, mut nv, mut ne) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..rows {
+            let mut row: Vec<f64> = (0..hay_len).map(|_| vals[next() as usize % vals.len()]).collect();
+            row.sort_by_key(|&x| key(x));
+            hv.extend(row);
+            he.push(hv.len());
+            nv.extend((0..needles).map(|_| vals[next() as usize % vals.len()]));
+            ne.push(nv.len());
+        }
+        let (want_lo, want_hi): (Vec<i64>, Vec<i64>) = {
+            let (mut lo, mut hi, mut a, mut s) = (Vec::new(), Vec::new(), 0, 0);
+            for (&z, &e) in ne.iter().zip(&he) {
+                let row = &hv[s..e];
+                for &x in &nv[a..z] {
+                    lo.push(row.partition_point(|&y| key(y) < key(x)) as i64);
+                    hi.push(row.partition_point(|&y| key(y) <= key(x)) as i64);
+                }
+                (a, s) = (z, e);
+            }
+            (lo, hi)
+        };
+        let (n, y) = (h.leaf(ColData::f64(nv)), h.leaf(ColData::f64(hv)));
+        let (nl, yl) = (h.list_with(ne, n), h.list_with(he, y));
+        let p = h.prod([nl, yl]);
+        let out = h.find(p);
+        let NodeKind::List { elems, .. } = h.hdrs[out.id()].kind else { panic!() };
+        let (lo, hi) = h.unpair(V(elems));
+        assert_eq!((&*h.ints(&lo), &*h.ints(&hi)), (&want_lo[..], &want_hi[..]), "rows {rows}, haystack {hay_len}, needles {needles}");
+    }
+}
+
+/// Scan writes over a list's elements when the list and its elements are held alone, and leaves a
+/// list held elsewhere as it was; empty rows, floats and `all` (bytes) too.
+#[test]
+fn scan_writes_in_place_only_into_an_unshared_list() {
+    use crate::heap::NodeKind;
+    use crate::kernels::rows::Red;
+    let list = |h: &mut Heap| { let e = h.leaf(ColData::i64(vec![1, 2, 3, 4, 5, 6])); h.list_with(vec![2, 2, 5, 6], e) };
+    let mut h = Heap::new();
+    let x = list(&mut h);
+    let out = h.scan(x, Red::Add);
+    assert_eq!(h.plain(&out), { let mut g = Heap::new(); let e = g.leaf(ColData::i64(vec![1, 3, 3, 7, 12, 6])); let w = g.list_with(vec![2, 2, 5, 6], e); g.plain(&w) });
+    let x = list(&mut h);
+    let keep = h.handle(x.id());
+    let before = h.plain(&keep);
+    let out = h.scan(x, Red::Max);
+    assert_eq!(h.plain(&keep), before, "a shared list is untouched");
+    let NodeKind::List { elems, .. } = h.hdrs[out.id()].kind else { panic!() };
+    assert_eq!(&*h.ints(&V(elems)), &[1, 2, 3, 4, 5, 6]);
+    let e = h.leaf(ColData::f64(vec![1.5, -2.0, 0.5]));
+    let x = h.list_with(vec![3], e);
+    let out = h.scan(x, Red::Min);
+    let NodeKind::List { elems, .. } = h.hdrs[out.id()].kind else { panic!() };
+    assert_eq!(h.floats(&V(elems)), &[1.5, -2.0, -2.0]);
+    let e = h.leaf(ColData::i64(vec![1, 0, 1]));
+    let x = h.list_with(vec![3], e);
+    let out = h.scan(x, Red::All);
+    let NodeKind::List { elems, .. } = h.hdrs[out.id()].kind else { panic!() };
+    assert_eq!(&*h.ints(&V(elems)), &[1, 0, 0]);
+}
+
 /// Select blends into a side held only by the select, and leaves a side held elsewhere as it was.
 #[test]
 fn select_writes_in_place_only_into_an_unshared_side() {
