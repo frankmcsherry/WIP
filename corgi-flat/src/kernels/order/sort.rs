@@ -320,6 +320,17 @@ impl<'a> Heap<'a> {
                     }
                     done
                 }
+                // Integers held as words: as for other leaves, but each run of tied rows first
+                // passes over the elements its rows all share, so that a position is sorted only
+                // where some of the run's rows differ.
+                ColRef::I64(v) => {
+                    let rest = |r: usize, d: usize| { let (a, z) = span(r); &v[(a + d).min(z)..z] };
+                    let shared = |rows: &[usize], d: usize| shared(rows, |r| rest(r, d));
+                    by_shared_positions(keep, labels, index, ties, len, shared, |labels, index, go, p, skip| match skip {
+                        None => by_words(labels, index, go, false, |_, i| v[span(i).0 + p] as u64 ^ SIGN, None),
+                        Some(s) => by_words(labels, index, go, false, |q, i| v[span(i).0 + p + s[q]] as u64 ^ SIGN, None),
+                    })
+                }
                 // Other leaves: the rows go on by the order word of their element at each position.
                 c => with_words!(c, |w| by_positions(keep, labels, index, ties, len, |labels, index, go, p| {
                     by_words(labels, index, go, false, |_, i| w(span(i).0 + p), None)
@@ -399,6 +410,68 @@ fn by_positions(keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties
         p += 1;
     }
     done
+}
+
+/// [`by_positions`] for rows of integers held as words, where a run of tied positions may be
+/// further along its rows than the pass count `p`. A run that a pass leaves whole had rows that
+/// agreed on that element, and may agree on more: before the next pass it moves past the elements
+/// `shared(rows, depth)` says its rows all share from there, which a slice comparison finds. Each
+/// run is sorted by `refine(labels, index, runs, p, skip)` at element `p + skip[q]` of position
+/// `q` (`p` while no run has moved past any). Rows that share a long prefix then cost a
+/// comparison per element rather than a pass per element; other rows cost a check per run left
+/// whole.
+fn by_shared_positions(keep: Prune, labels: &mut [u64], index: &mut [usize], ties: Ties, len: impl Fn(usize) -> usize, shared: impl Fn(&[usize], usize) -> usize, mut refine: impl FnMut(&mut [u64], &mut [usize], &Ties, usize, Option<&[usize]>) -> Ties) -> Ties {
+    // Elements each position's run has passed over, beyond one per pass (one value per run);
+    // made when a run first passes over any.
+    let mut skip: Option<Vec<usize>> = None;
+    let at = |skip: &Option<Vec<usize>>, q: usize| skip.as_ref().map_or(0, |s| s[q]);
+    // Runs the last pass left whole: their rows agreed on its element, so they may agree on more.
+    let mut stalled: Ties = Vec::new();
+    let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
+    while !active.is_empty() {
+        for &(lo, hi) in &stalled {
+            let k = shared(&index[lo..hi], p + at(&skip, lo));
+            if k > 0 {
+                let s = skip.get_or_insert_with(|| vec![0; index.len()]);
+                for s in &mut s[lo..hi] { *s += k; }
+            }
+        }
+        // Rows that end here come first in their runs, and are equal to each other.
+        let runs = match &skip {
+            None => by_words(labels, index, &active, false, |_, i| (len(i) > p) as u64, None),
+            Some(s) => by_words(labels, index, &active, false, |q, i| (len(i) > p + s[q]) as u64, None),
+        };
+        let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(index[lo]) > p + at(&skip, lo));
+        done.extend(end);
+        let next = if go.is_empty() { go.clone() } else { prune(keep, refine(labels, index, &go, p, skip.as_deref())) };
+        // A run is left whole when the pass hands it back as it was; both lists are in order.
+        stalled.clear();
+        let mut g = go.iter().peekable();
+        for &run in &next {
+            while g.next_if(|&&(lo, _)| lo < run.0).is_some() {}
+            if g.peek() == Some(&&run) { stalled.push(run); }
+        }
+        active = next;
+        p += 1;
+    }
+    done
+}
+
+/// How many elements the rows `rows` all share from where `rest(row)` starts: the longest common
+/// prefix of their rests, read sixteen elements at a time while they agree. Corgi's `shared`.
+fn shared<'v>(rows: &[usize], rest: impl Fn(usize) -> &'v [i64]) -> usize {
+    let first = rest(rows[0]);
+    let mut n = first.len();
+    for &r in &rows[1..] {
+        if n == 0 { break; }
+        let row = rest(r);
+        let most = n.min(row.len());
+        let mut i = 0;
+        while i + 16 <= most && first[i..i + 16] == row[i..i + 16] { i += 16; }
+        while i < most && first[i] == row[i] { i += 1; }
+        n = i;
+    }
+    n
 }
 
 /// The runs `ties` less those `keep` drops.

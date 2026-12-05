@@ -28,6 +28,17 @@ impl Rng {
         }
         Value::List(ends.into(), Box::new(Value::i64(xs)))
     }
+    /// Lists of `shared` equal integers and then 1 to 8 integers below 100.
+    fn int_lists_shared(&mut self, n: usize, shared: usize) -> Value {
+        let (mut ends, mut xs) = (Vec::with_capacity(n), Vec::new());
+        for _ in 0..n {
+            xs.extend(std::iter::repeat_n(7, shared));
+            let len = 1 + self.next() % 8;
+            for _ in 0..len { xs.push((self.next() % 100) as i64); }
+            ends.push(xs.len());
+        }
+        Value::List(ends.into(), Box::new(Value::i64(xs)))
+    }
     /// Words of 3 to 12 lowercase letters, as `List<Int>` held in bytes.
     fn text(&mut self, n: usize) -> Value {
         let (mut ends, mut bytes) = (Vec::with_capacity(n), Vec::new());
@@ -69,12 +80,14 @@ fn main() {
         ("(Text, Text)", Value::Prod(vec![rng.text(n), rng.text(n)])),
         ("(Int, Text, Text)", Value::Prod(vec![rng.ints(n, n as u64 / 8), rng.text(n), rng.text(n)])),
         ("List<Int>", rng.int_lists(n)),
+        // Lists sharing a 48-element prefix: a pass per shared position, unless the span is skipped.
+        ("List<Int>, 48 shared", rng.int_lists_shared(n, 48)),
         // Text sharing a 48-byte prefix: a pass per shared window, where corgi #166 skips the span.
         ("Text, 48 shared", rng.text_shared(n, 48)),
         ("(Int, Text)", Value::Prod(vec![rng.ints(n, 100), rng.text(n)])),
     ];
     // The same keys already sorted, which a sort should notice in one pass per column.
-    let sorted: Vec<(String, Value)> = cases.iter().filter(|(k, _)| matches!(*k, "Int" | "(Int, Int)" | "Text" | "List<Int>"))
+    let sorted: Vec<(String, Value)> = cases.iter().filter(|(k, _)| matches!(*k, "Int" | "(Int, Int)" | "Text" | "List<Int>" | "List<Int>, 48 shared"))
         .map(|(k, v)| (format!("{k}, sorted input"), corgi::arrange::gather(v, &corgi::arrange::sort_blocks(&[], v).0))).collect();
     let cases: Vec<(String, Value)> = cases.into_iter().map(|(k, v)| (k.to_string(), v)).chain(sorted).collect();
     let labels: Vec<u64> = if seg == 0 { Vec::new() } else {
