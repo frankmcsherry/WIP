@@ -18,6 +18,21 @@ impl<'a> Heap<'a> {
     /// do not resolve again. Ops that do not look through routes call this first.
     pub fn flat(&mut self, v: &V) { self.flat_node(v.0) }
 
+    /// [`Heap::flat`] at every node of `v`, so that no route remains anywhere in it: for a host
+    /// kernel, which reads columns as plain slices at any depth.
+    pub fn flat_all(&mut self, v: &V) { self.flat_all_node(v.0) }
+
+    fn flat_all_node(&mut self, n: usize) {
+        self.flat_node(n);
+        match self.hdrs[n].kind {
+            NodeKind::Prod { start, n: k } | NodeKind::Sum { start, n: k, .. } => {
+                for i in start..start + k { let kid = self.kids[i]; self.flat_all_node(kid); }
+            }
+            NodeKind::List { elems, .. } => self.flat_all_node(elems),
+            NodeKind::Leaf { .. } | NodeKind::Select { .. } => {}
+        }
+    }
+
     pub(crate) fn flat_node(&mut self, n: usize) {
         let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
         let offs = self.positions_of(positions);

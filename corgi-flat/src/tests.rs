@@ -479,6 +479,29 @@ mod eval_tests {
         let x = h.leaf(ColData::f64(Vec::new()));
         let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
         assert_eq!(h.rows(&out), 0);
+        // A routed list inside a pair: the kernel reads its row ends as a plain list.
+        let e = h.leaf(ColData::u8(b"abcdef".to_vec()));
+        let words = h.list(BoundsIn::Ends(ColData::i64(vec![2, 3, 6]).into()), e);
+        let routed = h.gather(&[&words], &[0, 0], &[2, 0]);
+        h.release(words);
+        let k = h.leaf(ColData::i64(vec![1, 2]));
+        let x = h.prod([routed, k]);
+        let out = eval(&mut h, &one(Arc::new(Lens)), x);
+        assert_eq!(&*h.ints(&out), &[3, 2]);
+    }
+
+    /// Each row's length of the list in the pair's first field.
+    struct Lens;
+    impl crate::eval::Kernel for Lens {
+        fn name(&self) -> &str { "lens" }
+        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+            let (l, k) = h.unpair(x);
+            let e = h.ends(l.id());
+            let out: Vec<i64> = (0..e.rows()).map(|r| (e.end(r) - e.start(r)) as i64).collect();
+            h.release(l);
+            h.release(k);
+            h.leaf(ColData::i64(out))
+        }
     }
 
     /// The bridge turns corgi's host op into flat's kernel of the same name, and refuses one it
@@ -1256,6 +1279,9 @@ mod sort_random {
                 }
             }
             eprintln!("routes {routes} affine {affine} bytes {bytes} sums {sums} lists {lists}");
+            for (what, count) in [("routes", routes), ("affine leaves", affine), ("byte leaves", bytes), ("sums", sums), ("lists", lists)] {
+                assert!(count > 0, "the generator made no {what}");
+            }
         }
     }
 }

@@ -50,18 +50,20 @@ pub enum Op {
 /// `leaf`, `prod`, `list`, `sum`), not against corgi's types.
 ///
 /// The contract, which the evaluator relies on and checks only in part:
-/// - Deterministic, with no side effects: a program may merge equal calls or drop unused ones.
+/// - Deterministic, with no side effects, so that a program could merge equal calls or drop
+///   unused ones (nothing does yet).
 /// - Row-local: output row `i` depends only on input row `i`, since batches are split and joined
 ///   differently with worker count and inside bodies.
-/// - `eval` takes its input (routes resolved, so its columns read as plain slices) and returns a
-///   value with as many rows, possibly zero; the evaluator checks the row count.
+/// - `eval` takes its input (routes resolved at every depth, so its columns read as plain
+///   slices) and returns a value with as many rows, possibly zero; the evaluator checks the row
+///   count.
 /// - Failure on data is a value (a sum), not a panic.
 pub trait Kernel: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn eval(&self, h: &mut Heap<'_>, x: V) -> V;
 }
 
-/// A host kernel as an op: equal only to itself (the same `Arc`).
+/// A host kernel as an op, named by its kernel.
 #[derive(Clone)]
 pub struct Call(pub Arc<dyn Kernel>);
 
@@ -247,7 +249,7 @@ impl Eval {
             Op::Order(op) => h.apply_order(op, x),
             Op::Call(c) => {
                 let rows = h.rows(&x);
-                h.flat(&x);
+                h.flat_all(&x);
                 let out = c.0.eval(h, x);
                 assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", c.0.name(), h.rows(&out));
                 out
