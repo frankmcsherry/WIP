@@ -105,7 +105,11 @@ impl<'a> Heap<'a> {
                 // Each picked row is a span of one row; lists gather spans, so that a row's
                 // elements are copied as one range at every level below.
                 let misses = tags.iter().zip(offs).any(|(&t, &o)| o >= self.hdrs[ids[t]].rows);
-                if !misses { return self.gather_runs(ids, tags, offs, Lens::All(1)); }
+                if !misses {
+                    // Picks of consecutive rows of one source, when enough of them, as runs.
+                    if let Some((t, a, l)) = runs_of(tags, offs, Lens::All(1)) { return self.gather_runs(ids, &t, &a, Lens::Each(&l)); }
+                    return self.gather_runs(ids, tags, offs, Lens::All(1));
+                }
                 // With misses: a missed row is an empty list. Each row's elements are gathered as
                 // one span, and the row ends are built here.
                 let eids = self.elems_of_each(ids);
@@ -518,4 +522,34 @@ fn demux(tags: &[usize], sources: usize) -> Vec<Vec<usize>> {
     if sources == 1 { out[0] = (0..tags.len()).collect(); return out; }
     for (i, &t) in tags.iter().enumerate() { out[t].push(i); }
     out
+}
+
+/// The runs `tags`, `starts` and `lens` describe, with each run that continues the one before it
+/// (the same source, from the row where that one ends) joined to it; `None` when fewer than a
+/// quarter of the runs join, as the joined runs would not pay for the passes that find them.
+/// Without a branch on the data: one pass counts the joins, and one writes each joined run's first
+/// entry, moving past it only where a run does not join.
+pub(crate) fn runs_of(tags: &[usize], starts: &[usize], lens: Lens) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    let n = tags.len();
+    if n < 2 { return None; }
+    let joins = |i: usize| (tags[i] == tags[i - 1]) & (starts[i] == starts[i - 1] + lens.at(i - 1));
+    let joined: usize = (1..n).map(|i| joins(i) as usize).sum();
+    if joined * 4 < n { return None; }
+    let runs = n - joined;
+    // The first entry of each joined run, and `n` after the last.
+    let mut first = vec![0usize; runs + 1];
+    let mut w = 1usize;
+    for i in 1..n {
+        first[w.min(runs)] = i;
+        w += !joins(i) as usize;
+    }
+    first[runs] = n;
+    let (mut rt, mut rs, mut rl) = (Vec::with_capacity(runs), Vec::with_capacity(runs), Vec::with_capacity(runs));
+    for r in 0..runs {
+        let (a, z) = (first[r], first[r + 1]);
+        rt.push(tags[a]);
+        rs.push(starts[a]);
+        rl.push(starts[z - 1] + lens.at(z - 1) - starts[a]);
+    }
+    Some((rt, rs, rl))
 }
