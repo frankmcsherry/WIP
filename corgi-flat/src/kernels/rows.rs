@@ -269,15 +269,24 @@ fn scan_rows<T: Copy>(xs: &[T], ends: &Ends, f: impl Fn(T, T) -> T) -> Vec<T> {
 /// Split each row of `xs` at `d`: the elements kept, each piece's end in them, and each row's end
 /// in the pieces.
 fn split_rows<T: Copy + PartialEq>(xs: &[T], ends: &Ends, d: T) -> (Vec<T>, Vec<usize>, Vec<usize>) {
-    let (mut out, mut pieces, mut rows) = (Vec::with_capacity(xs.len()), Vec::new(), Vec::with_capacity(ends.rows()));
-    let mut a = 0;
+    // Without a branch on the data: each element is written to both, and each count advances
+    // past it only where it belongs.
+    let (mut out, mut pieces, mut rows) = (xs.to_vec(), vec![0usize; xs.len() + ends.rows()], Vec::with_capacity(ends.rows()));
+    let (mut a, mut n, mut k) = (0, 0, 0);
     for z in ends.iter() {
         for &x in &xs[a..z] {
-            if x == d { pieces.push(out.len()); } else { out.push(x); }
+            let cut = x == d;
+            pieces[k] = n;
+            out[n] = x;
+            k += cut as usize;
+            n += !cut as usize;
         }
-        pieces.push(out.len());
-        rows.push(pieces.len());
+        pieces[k] = n;
+        k += 1;
+        rows.push(k);
         a = z;
     }
+    out.truncate(n);
+    pieces.truncate(k);
     (out, pieces, rows)
 }

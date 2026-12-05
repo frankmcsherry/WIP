@@ -126,7 +126,12 @@ What supports the rule (December 5):
 - Find's searches take each halving as a select; the run of equal rows after one is a gallop, which branches, but takes one probe when a needle occurs at most once.
 - Labels and the runs left in `by_words` are written without a branch, keeping a candidate run per position and advancing past it by a comparison.
 
+- An audit of every loop over rows (December 5) found about twenty that chose by `if`, `.filter`, `retain` or `partition`; `branchbench` times the same values shuffled and grouped, so that any gap is a branch. Before and after, shuffled, ns per row: group bounds 3.1 -> 0.67, select of an `i64` and a byte column 2.6 -> 0.5, `cut` 2.7 -> 0.44, `split` 3.1 -> 0.57, `scatter` 12.7 -> 8.7 (grouped 6.5).
+  The forms: a compress (`kernels::where_kept`, `kept`, `parted`: every candidate written, the count advanced by the comparison), a select, and a slot past the end written by the pairs that do not belong (group bounds on sums).
+- One choice is better made by a compress than by a select: comparing pairs not yet marked. Reading every pair's spans and comparing marked ones as empty was 1.5 times slower than the branch where an earlier field had marked most pairs; listing the unmarked pairs first is faster than both (group bounds `(Int, Text, Text)` 3.6 -> 2.9, Text 7.4 -> 6.2).
+
 Where a kernel still branches per row, it is a defect to fix when found, not a reason to special-case the data.
+Still branching, by their nature or not yet done: sort's comparison sort for runs of up to 256 positions (every short row), survey's three-way merge per run, its stitch per searched key, `copy_runs`' choice of copy per run, `ints_at` on sources of mixed storage, and `ParseInt`.
 
 ## The recursion
 ## The recursion

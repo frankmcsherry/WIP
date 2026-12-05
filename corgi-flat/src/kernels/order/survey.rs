@@ -186,7 +186,7 @@ impl<'a> Heap<'a> {
                 merge(|j| self.tag_at(x, pa.at(j)), |j| self.tag_at(y, pb.at(j)), open, t);
                 let cur = t.leaves(open);
                 for l in 0..k {
-                    let lane: Vec<usize> = cur.iter().copied().filter(|&c| self.tag_at(x, pa.at(t.class(c).0.0)) == l).collect();
+                    let lane: Vec<usize> = crate::kernels::kept(&cur, |&c| self.tag_at(x, pa.at(t.class(c).0.0)) == l);
                     if lane.is_empty() { continue; }
                     let ((lx, la), (ly, lb)) = (self.lane_through(x, l, &pa), self.lane_through(y, l, &pb));
                     self.survey_level(lx, ly, &la, &lb, &lane, t);
@@ -233,7 +233,7 @@ impl<'a> Heap<'a> {
         while !cur.is_empty() {
             // Rows that end here come first in their class, and are equal to each other.
             merge(|j| len(ex, pa.at(j)) > p, |j| len(ey, pb.at(j)) > p, &cur, t);
-            let live: Vec<usize> = t.leaves(&cur).into_iter().filter(|&c| len(ex, pa.at(t.class(c).0.0)) > p).collect();
+            let live: Vec<usize> = crate::kernels::kept(&t.leaves(&cur), |&c| len(ex, pa.at(t.class(c).0.0)) > p);
             if live.is_empty() { break; }
             let ((xa, qa), (yb, qb)) = (self.position_through(x, p, pa), self.position_through(y, p, pb));
             self.survey_level(xa, yb, &qa, &qb, &live, t);

@@ -46,7 +46,7 @@ impl<'a> Heap<'a> {
         let hashes = self.hash_node(ke);
         let g = number_by_hash(&hashes, ends);
         // Every element against its group's first element: equal throughout, unless a hash collides.
-        let (a, b): (Vec<usize>, Vec<usize>) = (0..hashes.len()).filter(|&e| g.first[g.of[e]] != e).map(|e| (e, g.first[g.of[e]])).unzip();
+        let (a, b): (Vec<usize>, Vec<usize>) = crate::kernels::where_kept(hashes.len(), |e| g.first[g.of[e]] != e).into_iter().map(|e| (e, g.first[g.of[e]])).unzip();
         let mut differs = vec![0u8; a.len()];
         self.pairs_differ(ke, Pairs::Explicit(&a, &b), &mut differs);
         if differs.contains(&1) { self.number_by_sort(ke, ends) } else { g }
@@ -117,47 +117,51 @@ impl<'a> Heap<'a> {
 
 /// Number each row's keys by hash, in the order each hash first occurs in its row. An
 /// open-addressing table on the hash's top bits, sized for the longest row and reused.
+///
+/// Whether a key is new or seen is not a branch: the probe stops at its hash or at an empty slot
+/// (a collision, which moves it on, is rare), and then every element writes its slot, its group,
+/// and a candidate first element, and the counts advance only for a new key.
 fn number_by_hash(hashes: &[u64], ends: &[usize]) -> Groups {
-    let (mut of, mut first, mut out_ends) = (vec![0; hashes.len()], Vec::new(), Vec::with_capacity(ends.len()));
+    let (mut of, mut out_ends) = (vec![0; hashes.len()], Vec::with_capacity(ends.len()));
     let longest = ends.iter().scan(0, |a, &z| { let l = z - *a; *a = z; Some(l) }).max().unwrap_or(0);
     let bits = (2 * longest.max(1)).next_power_of_two().trailing_zeros().max(1);
     let mask = (1usize << bits) - 1;
-    // Each slot: the hash it holds and its group, or empty.
-    let mut table: Vec<Option<(u64, usize)>> = vec![None; mask + 1];
-    let mut used: Vec<usize> = Vec::new();
-    let mut a = 0;
+    // Each slot: the hash it holds and one more than its group, or a group of 0 for empty.
+    let mut table: Vec<(u64, usize)> = vec![(0, 0); mask + 1];
+    // Every element's candidate entries: at most one first element and one used slot each.
+    let (mut first, mut used) = (vec![0usize; hashes.len()], vec![0usize; longest]);
+    let (mut a, mut nf) = (0, 0);
     for &z in ends {
-        let base = first.len();
+        let (base, mut nu) = (nf, 0);
         for e in a..z {
             let h = hashes[e];
             let mut s = (h >> (64 - bits)) as usize;
-            loop {
-                match table[s] {
-                    Some((k, grp)) if k == h => { of[e] = grp; break; }
-                    Some(_) => s = (s + 1) & mask,
-                    None => {
-                        of[e] = base + used.len();
-                        table[s] = Some((h, of[e]));
-                        first.push(e);
-                        used.push(s);
-                        break;
-                    }
-                }
-            }
+            while table[s].1 != 0 && table[s].0 != h { s = (s + 1) & mask; }
+            let new = table[s].1 == 0;
+            let grp = std::hint::select_unpredictable(new, base + nu, table[s].1 - 1);
+            of[e] = grp;
+            table[s] = (h, grp + 1);
+            first[nf] = e;
+            used[nu] = s;
+            nf += new as usize;
+            nu += new as usize;
         }
-        for &s in &used { table[s] = None; }
-        used.clear();
-        out_ends.push(first.len());
+        for &s in &used[..nu] { table[s] = (0, 0); }
+        out_ends.push(nf);
         a = z;
     }
+    first.truncate(nf);
     Groups { of, first, ends: out_ends }
 }
 
 /// Each group's total: its first element's value, then each later element's folded in, in order.
 fn totals<T: Copy, R: Copy>(xs: &[T], g: &Groups, lift: impl Fn(T) -> R, fold: impl Fn(R, R) -> R) -> Vec<R> {
     let mut out: Vec<R> = g.first.iter().map(|&e| lift(xs[e])).collect();
+    // Every element folds in, and a group's first element (already its total) keeps the total as
+    // it was: a select, not a branch on whether the element is first.
     for (e, &grp) in g.of.iter().enumerate() {
-        if g.first[grp] != e { out[grp] = fold(out[grp], lift(xs[e])); }
+        let t = fold(out[grp], lift(xs[e]));
+        out[grp] = std::hint::select_unpredictable(g.first[grp] != e, t, out[grp]);
     }
     out
 }

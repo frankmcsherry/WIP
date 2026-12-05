@@ -120,7 +120,7 @@ impl<'a> Heap<'a> {
             for z in ends.iter() { out.extend(std::iter::repeat_n(a, z.saturating_sub(a))); a = a.max(z); }
             out
         } else { Vec::new() };
-        let prune = |ties: Ties| -> Ties { let k = limit.unwrap(); ties.into_iter().filter(|&(lo, _)| lo - seg[lo] < k).collect() };
+        let prune = |ties: Ties| -> Ties { let k = limit.unwrap(); crate::kernels::kept(&ties, |&(lo, _)| lo - seg[lo] < k) };
         let keep: Prune = if limit.is_some() { Some(&prune) } else { None };
         let ties = sort::prune(keep, ties);
         let (_, sorted) = self.sort_at(n, None, &mut sort::Order { labels: &mut labels, index: &mut index }, ties, sort::Ask { keep, emit, last: true });
@@ -138,8 +138,12 @@ impl<'a> Heap<'a> {
         if n == 0 { return Vec::new(); }
         let mut differs = vec![0u8; n - 1];
         self.pairs_differ(v.0, Pairs::Adjacent, &mut differs);
-        let mut ends: Vec<usize> = (0..n - 1).filter(|&k| differs[k] != 0).map(|k| k + 1).collect();
-        ends.push(n);
+        // The positions after each difference, without a branch on the data.
+        let mut ends = vec![0usize; n];
+        let mut e = 0;
+        for (k, &d) in differs.iter().enumerate() { ends[e] = k + 1; e += (d != 0) as usize; }
+        ends[e] = n;
+        ends.truncate(e + 1);
         ends
     }
 

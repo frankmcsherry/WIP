@@ -10,6 +10,7 @@ use crate::col::{key, Affine, ColData, ColRef, Elem, Kind};
 use crate::{with_int_slice, with_ints};
 use crate::heap::{slot_mut, Ends, Heap, NodeKind, Slot, NONE, V};
 use crate::heap::path::Path;
+use std::hint::select_unpredictable;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -339,19 +340,20 @@ impl<'a> Heap<'a> {
                 let m = self.mask(&mask);
                 if self.is_float(&then) {
                     let (t, o) = (self.floats(&then), self.floats(&other));
-                    ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| if b != 0 { x } else { y }).collect())
+                    ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| select_unpredictable(b != 0, x, y)).collect())
                 } else if let (ColRef::U8(xs), ColRef::U8(ys)) = (self.int_col(&then), self.int_col(&other)) {
                     // Two byte columns blend as bytes.
-                    ColData::u8(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { x } else { y }).collect())
+                    ColData::u8(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| select_unpredictable(b != 0, x, y)).collect())
                 } else {
                     // A constant on either side is read as itself, not filled first; a column at its
-                    // own storage.
+                    // own storage. Each choice is a select: with two storages, an `if` compiled to
+                    // a branch on each mask byte.
                     match (self.const_int(&then), self.const_int(&other)) {
-                        (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| if b != 0 { x } else { y }).collect()),
-                        (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| ColData::i64(m.iter().zip(ys).map(|(&b, &y)| if b != 0 { x } else { i64::from(y) }).collect())),
-                        (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| ColData::i64(m.iter().zip(xs).map(|(&b, &x)| if b != 0 { i64::from(x) } else { y }).collect())),
+                        (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| select_unpredictable(b != 0, x, y)).collect()),
+                        (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| ColData::i64(m.iter().zip(ys).map(|(&b, &y)| select_unpredictable(b != 0, x, i64::from(y))).collect())),
+                        (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| ColData::i64(m.iter().zip(xs).map(|(&b, &x)| select_unpredictable(b != 0, i64::from(x), y)).collect())),
                         (None, None) => with_int_slice!(self.int_col(&then), |xs| with_int_slice!(self.int_col(&other), |ys|
-                            ColData::i64(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| if b != 0 { i64::from(x) } else { i64::from(y) }).collect()))),
+                            ColData::i64(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| select_unpredictable(b != 0, i64::from(x), i64::from(y))).collect()))),
                     }
                 }
             };
@@ -498,7 +500,7 @@ impl<'a> Heap<'a> {
                 let mut out = vec![0i8; n];
                 for f in 0..k {
                     // Only the pairs still tied need the next field.
-                    let tied: Vec<usize> = (0..n).filter(|&i| out[i] == 0).collect();
+                    let tied: Vec<usize> = crate::kernels::where_kept(n, |i| out[i] == 0);
                     if tied.is_empty() { break; }
                     let (ta, tb): (Vec<usize>, Vec<usize>) = tied.iter().map(|&i| (ia[i], ib[i])).unzip();
                     let s = self.signs(self.kids[sa + f], self.kids[sb + f], &ta, &tb);
@@ -550,16 +552,22 @@ impl<'a> Heap<'a> {
                 let s = self.signs(ea, eb, &pa, &pb);
                 // A pair's elements are in position order: its first nonzero sign decides it.
                 for (&k, s) in owner.iter().zip(s) {
-                    if out[k] == 0 { out[k] = s; }
+                    out[k] = select_unpredictable(out[k] == 0, s, out[k]);
                 }
             }
             // A pair still tied whose shorter row ended in the window is decided by length.
-            live.retain(|&k| {
-                if out[k] != 0 { return false; }
+            // Without a branch on the data: each pair still tied takes its lengths' order if its
+            // shorter row ended, and stays live only if still tied with neither ended.
+            let mut kept = 0;
+            for i in 0..live.len() {
+                let k = live[i];
                 let (la, lb) = (sa[k].1 - sa[k].0, sb[k].1 - sb[k].0);
-                if la.min(lb) <= p + w { out[k] = la.cmp(&lb) as i8; return false; }
-                true
-            });
+                let ended = la.min(lb) <= p + w;
+                out[k] = select_unpredictable(out[k] == 0 && ended, la.cmp(&lb) as i8, out[k]);
+                live[kept] = k;
+                kept += (out[k] == 0 && !ended) as usize;
+            }
+            live.truncate(kept);
             p += w;
             w *= grow;
         }
@@ -577,7 +585,7 @@ impl<'a> Heap<'a> {
         let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
         let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
         for l in 0..lanes {
-            let same: Vec<usize> = (0..n).filter(|&k| out[k] == 0 && ta[k].0 == l).collect();
+            let same: Vec<usize> = crate::kernels::where_kept(n, |k| (out[k] == 0) & (ta[k].0 == l));
             if same.is_empty() { continue; }
             let (pa, pb): (Vec<usize>, Vec<usize>) = same.iter().map(|&k| (ta[k].1, tb[k].1)).unzip();
             let s = self.signs(self.kids[sa + l], self.kids[sb + l], &pa, &pb);

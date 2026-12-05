@@ -6,6 +6,7 @@ use crate::col::{key, ColRef, Kind};
 use crate::with_ints;
 use crate::heap::path::Step;
 use crate::heap::{Ends, Heap, NodeKind, MISS, NONE};
+use std::hint::select_unpredictable;
 
 /// The pairs of rows [`Heap::pairs_differ`] compares: pair `k` is rows `(k, k + 1)` of the node
 /// (neighbours, for group bounds), or `(a[k], b[k])`.
@@ -31,16 +32,20 @@ fn mark<T: PartialEq>(d: &mut [u8], s: &[T]) {
 /// elements `s`, differs from row `k`. A pair already marked reads nothing: its elements are not
 /// among those compared, and reading them would cost in the rows' lengths rather than in `C`.
 fn neighbours<T: PartialEq>(d: &mut [u8], e: Ends, s: &[T]) {
-    for (k, dk) in d.iter_mut().enumerate() {
-        if *dk == 0 { *dk = (s[e.start(k)..e.end(k)] != s[e.start(k + 1)..e.end(k + 1)]) as u8; }
-    }
+    slices(d, s, |k| ((e.start(k), e.end(k)), (e.start(k + 1), e.end(k + 1))));
 }
 
 /// Marks `d[k]`, where it is not yet marked, if the two spans of elements `s` that `ab(k)` names
 /// differ.
+///
+/// Not a branch on whether a pair is marked: the pairs not yet marked are listed first, without a
+/// branch, and only they read their spans. (The comparison of two spans still stops at their first
+/// difference.) Reading spans for marked pairs too, compared as empty, measured 1.5 times slower
+/// where an earlier field had marked most pairs.
 fn slices<T: PartialEq>(d: &mut [u8], s: &[T], ab: impl Fn(usize) -> ((usize, usize), (usize, usize))) {
-    for (k, dk) in d.iter_mut().enumerate() {
-        if *dk == 0 { let (x, y) = ab(k); *dk = (s[x.0..x.1] != s[y.0..y.1]) as u8; }
+    for k in crate::kernels::where_kept(d.len(), |k| d[k] == 0) {
+        let (x, y) = ab(k);
+        d[k] = (s[x.0..x.1] != s[y.0..y.1]) as u8;
     }
 }
 
@@ -101,17 +106,23 @@ impl<'a> Heap<'a> {
             // A lane's pair is compared only where it is a pair of the sum's neighbours not yet
             // marked: the others start marked, so a lane reads nothing for them.
             let (t, o) = (self.col(tags), self.col(offs));
-            let mut lane_d: Vec<Vec<u8>> = (0..lanes).map(|l| vec![1u8; self.hdrs[self.kids[start + l]].rows.saturating_sub(1)]).collect();
+            // Each lane's marks have one slot past its pairs, which a pair of two tags writes
+            // instead of one of the lane's, so that no choice per pair is a branch; a lane's
+            // offset `of(k)` is at most its rows less one, so reading it is always in bounds.
+            let mut lane_d: Vec<Vec<u8>> = (0..lanes).map(|l| vec![1u8; self.hdrs[self.kids[start + l]].rows.max(1)]).collect();
             with_ints!(t, |tf| with_ints!(o, |of| for (k, &dk) in d.iter().enumerate() {
-                let (x, y) = (tf(k), tf(k + 1));
-                if x == y { lane_d[x as usize][of(k) as usize] = dk; }
+                let (x, y) = (tf(k) as usize, tf(k + 1) as usize);
+                let ld = &mut lane_d[x];
+                let at = select_unpredictable(x == y, of(k) as usize, ld.len() - 1);
+                ld[at] = select_unpredictable(x == y, dk, 1);
             }));
             for (l, ld) in lane_d.iter_mut().enumerate() {
-                if !ld.is_empty() { self.pairs_differ(self.kids[start + l], Pairs::Adjacent, ld); }
+                let pairs = ld.len() - 1;
+                if pairs > 0 { self.pairs_differ(self.kids[start + l], Pairs::Adjacent, &mut ld[..pairs]); }
             }
             with_ints!(t, |tf| with_ints!(o, |of| for (k, dk) in d.iter_mut().enumerate() {
-                let (x, y) = (tf(k), tf(k + 1));
-                *dk |= if x != y { 1 } else { lane_d[x as usize][of(k) as usize] };
+                let (x, y) = (tf(k) as usize, tf(k + 1) as usize);
+                *dk |= (x != y) as u8 | lane_d[x][of(k) as usize];
             }));
             return;
         }
@@ -126,7 +137,7 @@ impl<'a> Heap<'a> {
         let tag = |x: Option<usize>| x.unwrap_or(0);
         for (dk, &(x, y)) in d.iter_mut().zip(&tg) { *dk |= (tag(x) != tag(y)) as u8; }
         for l in 0..lanes {
-            let live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && tag(tg[k].0) == l).collect();
+            let live: Vec<usize> = crate::kernels::where_kept(d.len(), |k| (d[k] == 0) & (tag(tg[k].0) == l));
             if live.is_empty() { continue; }
             let (la, lb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (of[k].0.unwrap_or(MISS), of[k].1.unwrap_or(MISS))).unzip();
             let mut sub = vec![0u8; live.len()];
@@ -161,8 +172,10 @@ impl<'a> Heap<'a> {
             match self.col(col) {
                 ColRef::I64(s) => slices(d, s, ab),
                 ColRef::U8(s) => slices(d, s, ab),
-                c => with_words!(c, |w| for (k, dk) in d.iter_mut().enumerate() {
-                    if *dk == 0 { let (x, y) = ab(k); *dk = !(x.0..x.1).map(w).eq((y.0..y.1).map(w)) as u8; }
+                c => with_words!(c, |w| for k in crate::kernels::where_kept(d.len(), |k| d[k] == 0) {
+                    // Only the pairs not yet marked, as in `slices`.
+                    let (x, y) = ab(k);
+                    d[k] = !(x.0..x.1).map(w).eq((y.0..y.1).map(w)) as u8;
                 }),
             }
             return;
@@ -170,7 +183,7 @@ impl<'a> Heap<'a> {
         // Rows of anything else: lengths, then position by position over the pairs still
         // equal.
         for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
-        let mut live: Vec<usize> = (0..d.len()).filter(|&k| d[k] == 0 && len(a(k)) > 0).collect();
+        let mut live: Vec<usize> = crate::kernels::where_kept(d.len(), |k| (d[k] == 0) & (len(a(k)) > 0));
         let mut p = 0;
         while !live.is_empty() {
             let (pa, pb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (span(a(k)).0 + p, span(b(k)).0 + p)).unzip();
@@ -178,7 +191,7 @@ impl<'a> Heap<'a> {
             self.pairs_differ(elems, Pairs::Explicit(&pa, &pb), &mut sub);
             for (&k, s) in live.iter().zip(&sub) { d[k] |= s; }
             p += 1;
-            live.retain(|&k| d[k] == 0 && len(a(k)) > p);
+            live = crate::kernels::kept(&live, |&k| (d[k] == 0) & (len(a(k)) > p));
         }
     }
 }

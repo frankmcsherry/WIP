@@ -162,15 +162,18 @@ impl<'a> Heap<'a> {
         let (inner, outer) = {
             let m = self.mask(&mask);
             let ends = self.ends(x.0);
-            let (mut inner, mut outer) = (Vec::new(), Vec::with_capacity(ends.rows()));
-            let mut a = 0;
+            // Each piece's end, without a branch on the data: every position is written, and the
+            // count advances past it only where a piece ends there.
+            let (mut inner, mut outer) = (vec![0usize; m.len() + ends.rows()], Vec::with_capacity(ends.rows()));
+            let (mut a, mut n) = (0, 0);
             for z in ends.iter() {
-                #[allow(clippy::needless_range_loop)]
-                for i in a..z { if i > a && m[i] != 0 { inner.push(i); } }
-                if z > a { inner.push(z); }
-                outer.push(inner.len());
+                for (i, &b) in m.iter().enumerate().take(z).skip(a + 1) { inner[n] = i; n += (b != 0) as usize; }
+                inner[n] = z;
+                n += (z > a) as usize;
+                outer.push(n);
                 a = z;
             }
+            inner.truncate(n);
             (inner, outer)
         };
         self.release(mask);

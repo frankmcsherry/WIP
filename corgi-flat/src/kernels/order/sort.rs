@@ -348,7 +348,7 @@ impl<'a> Heap<'a> {
                         };
                         p += WINDOW;
                         // A run's rows agree on everything so far: they all go on, or all end here.
-                        let (go, end): (Ties, Ties) = prune(keep, runs).into_iter().partition(|&(lo, _)| len(o.index[lo]) > p + at(&skip, lo));
+                        let (go, end): (Ties, Ties) = crate::kernels::parted(&prune(keep, runs), |&(lo, _)| len(o.index[lo]) > p + at(&skip, lo));
                         done.extend(end);
                         stalled = left_whole(&active, &go);
                         active = go;
@@ -439,7 +439,7 @@ fn by_positions(keep: Prune, o: &mut Order, ties: Ties, len: impl Fn(usize) -> u
     while !active.is_empty() {
         // Rows that end here come first in their runs, and are equal to each other.
         let runs = by_words(o, &active, false, |_, i| (len(i) > p) as u64, None);
-        let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(o.index[lo]) > p);
+        let (go, end): (Ties, Ties) = crate::kernels::parted(&runs, |&(lo, _)| len(o.index[lo]) > p);
         done.extend(end);
         active = if go.is_empty() { go } else { prune(keep, refine(o, &go, p)) };
         p += 1;
@@ -476,7 +476,7 @@ fn by_shared_positions(keep: Prune, o: &mut Order, ties: Ties, len: impl Fn(usiz
             None => by_words(o, &active, false, |_, i| (len(i) > p) as u64, None),
             Some(s) => by_words(o, &active, false, |q, i| (len(i) > p + s[q]) as u64, None),
         };
-        let (go, end): (Ties, Ties) = runs.into_iter().partition(|&(lo, _)| len(o.index[lo]) > p + at(&skip, lo));
+        let (go, end): (Ties, Ties) = crate::kernels::parted(&runs, |&(lo, _)| len(o.index[lo]) > p + at(&skip, lo));
         done.extend(end);
         let next = if go.is_empty() { go.clone() } else { prune(keep, refine(o, &go, p, skip.as_deref())) };
         stalled = left_whole(&go, &next);
