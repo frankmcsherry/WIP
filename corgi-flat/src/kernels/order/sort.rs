@@ -583,22 +583,47 @@ fn by_words(o: &mut Order, ties: &[(usize, usize)], last: bool, word: impl Fn(us
 }
 
 /// Sort `(word, row)` pairs by word, stably: a least significant digit radix sort over the
-/// bytes that vary. The rows travel with their words, so each pass reads in order.
+/// digits that vary. The rows travel with their words, so each pass reads in order.
+///
+/// As corgi's `sort_block`: digits are wider for more pairs (`digit_width`), and a word's digits
+/// are read one of two ways, whichever leaves fewer passes: as the word is, sorting only the
+/// digits that hold a bit some words differ in; or less the least word, sorting only the digits
+/// below the spread. The second is the one for signed values either side of zero, whose order
+/// words differ in every byte.
 fn radix(pairs: &mut Keyed, next: &mut Keyed) {
     let n = pairs.len();
-    let mut counts = [[0usize; 256]; 8];
-    for &(k, _) in pairs.iter() { for (b, c) in counts.iter_mut().enumerate() { c[((k >> (8 * b)) & 0xff) as usize] += 1; } }
+    let (lo, hi, all, any) = pairs.iter().fold((u64::MAX, 0, u64::MAX, 0), |(lo, hi, a, o), &(k, _)| (lo.min(k), hi.max(k), a & k, o | k));
+    if lo >= hi { return; }
+    let d = digit_width(n);
+    let buckets = 1usize << d;
+    let mask = (buckets - 1) as u64;
+    let varying = all ^ any;
+    let mut shifts: Vec<u32> = (0..(64 - varying.leading_zeros()).div_ceil(d)).map(|p| p * d).filter(|&s| (varying >> s) & mask != 0).collect();
+    let spread = (64 - (hi - lo).leading_zeros()).div_ceil(d);
+    let base = if (spread as usize) < shifts.len() { shifts = (0..spread).map(|p| p * d).collect(); lo } else { 0 };
+    let mut counts = vec![0usize; shifts.len() * buckets];
+    for &(k, _) in pairs.iter() {
+        let k = k - base;
+        for (p, &s) in shifts.iter().enumerate() { counts[p * buckets + ((k >> s) & mask) as usize] += 1; }
+    }
     next.clear();
     next.resize(n, (0, 0));
-    for (b, c) in counts.iter_mut().enumerate() {
-        if c.contains(&n) { continue; } // one value in this byte: nothing to move
+    for (p, &s) in shifts.iter().enumerate() {
+        let c = &mut counts[p * buckets..(p + 1) * buckets];
+        if c.contains(&n) { continue; } // one value in this digit: nothing to move
         let mut at = 0;
         for x in c.iter_mut() { let k = *x; *x = at; at += k; }
         for &(k, r) in pairs.iter() {
-            let d = ((k >> (8 * b)) & 0xff) as usize;
-            next[c[d]] = (k, r);
-            c[d] += 1;
+            let b = (((k - base) >> s) & mask) as usize;
+            next[c[b]] = (k, r);
+            c[b] += 1;
         }
         std::mem::swap(pairs, next);
     }
+}
+
+/// Digit width for a radix pass over `n` pairs, as corgi's: at most `n / 16` buckets, so that
+/// clearing and scanning the counts stays under a sixteenth of the work per pass.
+fn digit_width(n: usize) -> u32 {
+    if n >= (1 << 20) { 16 } else if n >= (1 << 15) { 11 } else { 8 }
 }

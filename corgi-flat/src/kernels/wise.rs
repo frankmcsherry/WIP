@@ -233,6 +233,24 @@ impl<'a> Heap<'a> {
                 self.leaf(ColData::f64(out))
             }
             Num::I(k) => {
+                // By a constant, `div` and `rem` need no divide: a shift for a power of two, else a
+                // multiply-high (see `Divisor`). Both truncate toward zero, as `wrapping_div` does.
+                if !left && matches!(op, Bin::Div | Bin::Rem) && k.unsigned_abs() >= 2 && k != i64::MIN {
+                    let rem = matches!(op, Bin::Rem);
+                    if k > 1 && k.count_ones() == 1 {
+                        // A negative dividend is biased by `k - 1` first, so the quotient rounds toward zero.
+                        let s = k.trailing_zeros();
+                        let q = move |x: i64| (x + ((x >> 63) & (k - 1))) >> s;
+                        return if rem { self.map_ints(a, move |x| x - (q(x) << s)) } else { self.map_ints(a, q) };
+                    }
+                    let d = Divisor::new(k);
+                    macro_rules! go {
+                        ($fix:literal) => {
+                            if rem { self.map_ints(a, move |x| x.wrapping_sub(d.div::<$fix>(x).wrapping_mul(k))) } else { self.map_ints(a, move |x| d.div::<$fix>(x)) }
+                        };
+                    }
+                    return match d.fix { 1 => go!(1), -1 => go!(-1), _ => go!(0) };
+                }
                 if self.is_i64(&a) {
                     return with_int_op!(op, f => if left { self.map_i64(a, |x| f(k, x)) } else { self.map_i64(a, |x| f(x, k)) });
                 }
@@ -242,6 +260,14 @@ impl<'a> Heap<'a> {
                 self.leaf(ColData::i64(out))
             }
         }
+    }
+
+    /// `f` on each integer of `a`, read at its own storage, written as `i64`.
+    fn map_ints(&mut self, a: V, f: impl Fn(i64) -> i64) -> V {
+        if self.is_i64(&a) { return self.map_i64(a, f); }
+        let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| xs.iter().map(|&x| f(i64::from(x))).collect());
+        self.release(a);
+        self.leaf(ColData::i64(out))
     }
 
     pub fn neg(&mut self, a: V) -> V {
@@ -608,5 +634,53 @@ fn by_ends(ra: Ends, rb: Ends, ia: &[usize], ib: &[usize], f: impl Fn((usize, us
         (Ends::Col(p), Ends::Affine(q)) => go(col(p), aff(q), ia, ib, f),
         (Ends::Affine(p), Ends::Col(q)) => go(aff(p), col(q), ia, ib, f),
         (Ends::Affine(p), Ends::Affine(q)) => go(aff(p), aff(q), ia, ib, f),
+    }
+}
+
+/// Division of an `i64` by a constant `d` with no divide: the multiplier `m` and shift `s` that make
+/// `x / d` a multiply-high, a shift and a sign correction (Granlund and Montgomery; Hacker's
+/// Delight, figure 10-1), as corgi's `ops/numeric.rs` has it.
+/// Truncating, as `wrapping_div`, for `2 <= |d|` and `d != i64::MIN`.
+#[derive(Clone, Copy)]
+struct Divisor {
+    m: i64,
+    s: u32,
+    /// `x` added (1) or taken (-1) from the high half: `m` came out with the wrong sign for `d`.
+    fix: i64,
+}
+
+impl Divisor {
+    fn new(d: i64) -> Divisor {
+        debug_assert!(d.unsigned_abs() >= 2 && d != i64::MIN);
+        let ad = d.unsigned_abs();
+        let two63 = 1u64 << 63;
+        let t = two63 + ((d as u64) >> 63);
+        // |nc|, the largest multiple of `d`, less one, below 2^63.
+        let anc = t - 1 - t % ad;
+        let mut p = 63;
+        let (mut q1, mut r1) = (two63 / anc, two63 % anc);
+        let (mut q2, mut r2) = (two63 / ad, two63 % ad);
+        loop {
+            p += 1;
+            (q1, r1) = (q1.wrapping_mul(2), r1.wrapping_mul(2));
+            if r1 >= anc { (q1, r1) = (q1.wrapping_add(1), r1 - anc); }
+            (q2, r2) = (q2.wrapping_mul(2), r2.wrapping_mul(2));
+            if r2 >= ad { (q2, r2) = (q2.wrapping_add(1), r2 - ad); }
+            let delta = ad - r2;
+            if !(q1 < delta || (q1 == delta && r1 == 0)) { break; }
+        }
+        let m = q2.wrapping_add(1) as i64;
+        let m = if d < 0 { m.wrapping_neg() } else { m };
+        let fix = if d > 0 && m < 0 { 1 } else if d < 0 && m > 0 { -1 } else { 0 };
+        Divisor { m, s: p - 64, fix }
+    }
+
+    /// `x / d`, with the correction `FIX` (this divisor's `fix`) fixed per loop.
+    #[inline]
+    fn div<const FIX: i64>(self, x: i64) -> i64 {
+        let q = ((self.m as i128 * x as i128) >> 64) as i64;
+        let q = match FIX { 1 => q.wrapping_add(x), -1 => q.wrapping_sub(x), _ => q } >> self.s;
+        // Toward zero: a negative quotient rounds up.
+        q + ((q as u64) >> 63) as i64
     }
 }

@@ -2123,3 +2123,21 @@ mod review_sort {
         }
     }
 }
+
+#[test]
+fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
+    use crate::kernels::wise::{Bin, Num};
+    let mut xs: Vec<i64> = vec![0, 1, -1, 2, -2, 59, 60, 61, -59, -60, -61, i64::MAX, i64::MIN, i64::MIN + 1, i64::MAX - 1];
+    let mut r: u64 = 0x9E3779B97F4A7C15;
+    for _ in 0..2000 { r ^= r << 13; r ^= r >> 7; r ^= r << 17; xs.push(r as i64); xs.push((r as i64) >> (r % 63)); }
+    let ks: Vec<i64> = vec![2, 3, 7, 10, 60, 64, 1 << 32, 1000003, i64::MAX, -2, -3, -60, -64, -(1 << 40), i64::MIN + 1];
+    for &k in &ks {
+        for (op, f) in [(Bin::Div, i64::wrapping_div as fn(i64, i64) -> i64), (Bin::Rem, i64::wrapping_rem)] {
+            let mut h = crate::heap::Heap::new();
+            let a = h.leaf(crate::col::ColData::i64(xs.clone()));
+            let out = h.bin_k(a, op, Num::I(k), false);
+            let want: Vec<i64> = xs.iter().map(|&x| f(x, k)).collect();
+            assert_eq!(h.ints(&out).to_vec(), want, "{op:?} by {k}");
+        }
+    }
+}
