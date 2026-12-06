@@ -420,6 +420,19 @@ impl<'a> Heap<'a> {
         ok && (0..lanes).all(|l| self.hdrs[self.kids[start + l]].rows == next[l])
     }
 
+    /// The shape of `v`, read from its headers: a route has its base's shape.
+    pub fn shape(&self, v: &V) -> Shape { self.shape_of(v.0) }
+
+    fn shape_of(&self, n: usize) -> Shape {
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { kind, .. } => Shape::Leaf(kind),
+            NodeKind::Prod { start, n: k } => Shape::Prod(self.kids[start..start + k].iter().map(|&c| self.shape_of(c)).collect()),
+            NodeKind::Sum { start, n: k, .. } => Shape::Sum(self.kids[start..start + k].iter().map(|&c| self.shape_of(c)).collect()),
+            NodeKind::List { elems, .. } => Shape::List(Box::new(self.shape_of(elems))),
+            NodeKind::Select { base, .. } => self.shape_of(base),
+        }
+    }
+
     /// A zero-row value of `shape`: headers and affine columns only, no allocation in a warm arena.
     pub fn empty(&mut self, shape: &Shape) -> V {
         V(self.empty_of(shape))
@@ -660,6 +673,17 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// Whether two shapes are the same type: integer leaves of any width are one type (`Int`), as
+    /// corgi's are.
+    pub fn same_type(&self, other: &Shape) -> bool {
+        match (self, other) {
+            (Shape::Leaf(a), Shape::Leaf(b)) => a.is_int() == b.is_int(),
+            (Shape::Prod(a), Shape::Prod(b)) | (Shape::Sum(a), Shape::Sum(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_type(y)),
+            (Shape::List(a), Shape::List(b)) => a.same_type(b),
+            _ => false,
+        }
+    }
+
     /// The number of headers a value of this shape has.
     pub fn headers(&self) -> usize {
         match self {

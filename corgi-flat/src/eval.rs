@@ -8,6 +8,7 @@ use crate::col::{Affine, ColData};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use crate::kernels::wise::TypeError;
 use crate::heap::{Const, Heap, V};
 use crate::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
@@ -167,6 +168,21 @@ impl Eval {
     /// Run `p` on `arg` in `h`, consuming `arg`. Once the scratch has grown, a run allocates only
     /// the columns its ops write.
     pub fn run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> V {
+        self.try_run(h, p, arg).unwrap_or_else(|e| panic!("shape error: {}", e.0))
+    }
+
+    /// The program's output shape on input of `shape`, or the first shape error: the program run
+    /// on zero rows, which builds headers and no columns, as corgi types a graph by evaluating it
+    /// on empty columns.
+    pub fn shape_of(&mut self, p: &Program, shape: &crate::heap::Shape) -> Result<crate::heap::Shape, TypeError> {
+        let mut h = Heap::new();
+        let x = h.empty(shape);
+        let out = self.try_run(&mut h, p, x)?;
+        Ok(h.shape(&out))
+    }
+
+    /// [`Eval::run`], with a shape error returned rather than raised.
+    pub fn try_run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> Result<V, TypeError> {
         // This run's frame on each stack: a map's or fold's body runs nested, above its caller's.
         let base = (self.vals.len(), self.uses.len());
         self.uses.extend_from_slice(&p.uses);
@@ -182,7 +198,12 @@ impl Eval {
                 }
                 Step::Op(op, x) => {
                     let x = self.take(h, base, *x);
-                    if self.prof.is_some() { self.timed(h, op, x) } else { self.apply(h, op, x) }
+                    let v = if self.prof.is_some() { self.timed(h, op, x) } else { self.apply(h, op, x) };
+                    match v {
+                        Ok(v) => v,
+                        // The frame is dropped as it stands: the arena is the caller's to discard.
+                        Err(e) => { self.vals.truncate(base.0); self.uses.truncate(base.1); return Err(e); }
+                    }
                 }
             };
             self.vals.push(Some(v));
@@ -192,7 +213,7 @@ impl Eval {
         for v in self.vals.drain(base.0..).flatten() { h.release(v); }
         self.uses.truncate(base.1);
         if let Some(a) = arg { h.release(a); }
-        out
+        Ok(out)
     }
 
     /// Step `i`'s value: moved out on its last read, shared before that.
@@ -203,7 +224,7 @@ impl Eval {
         if *u == 0 { slot.take().expect("read after last use") } else { h.share(slot.as_ref().expect("read after last use")) }
     }
 
-    fn timed(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> V {
+    fn timed(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> Result<V, TypeError> {
         self.prof.as_mut().unwrap().stack.push(Duration::ZERO);
         let t = Instant::now();
         let out = self.apply(h, op, x);
@@ -217,8 +238,14 @@ impl Eval {
         out
     }
 
-    fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> V {
-        match op {
+    fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> Result<V, TypeError> {
+        // A body's shape error, kept while the kernel that runs the body finishes its walk.
+        let mut failed: Option<TypeError> = None;
+        let mut body = |ev: &mut Self, h: &mut Heap<'_>, p: &Program, v: V| -> V {
+            if failed.is_some() { return v; }
+            match ev.try_run(h, p, v) { Ok(o) => o, Err(e) => { failed = Some(e); h.unit(0) } }
+        };
+        let out = match op {
             Op::Id => x,
             // `ref` is a semantic no-op: a route over the whole value would only be resolved later.
             Op::Ref => x,
@@ -230,8 +257,8 @@ impl Eval {
                 // An integer is an affine constant, with no buffer. A float fills a column. Anything
                 // else is one row, routed to every row by constant positions, or copied for a leaf.
                 match c {
-                    Const::Int(k) => return h.affine_leaf(Affine::constant(*k, rows)),
-                    Const::Float(k) => return h.leaf(ColData::f64(vec![*k; rows])),
+                    Const::Int(k) => return Ok(h.affine_leaf(Affine::constant(*k, rows))),
+                    Const::Float(k) => return Ok(h.leaf(ColData::f64(vec![*k; rows]))),
                     _ => {}
                 }
                 let one = h.constant(c);
@@ -244,7 +271,7 @@ impl Eval {
             Op::Unit => { let rows = h.rows(&x); h.release(x); h.unit(rows) }
             Op::Shape(op) => h.apply_shape(op, x),
             Op::Move(op) => h.apply_move(op, x),
-            Op::Wise(op) => h.apply_wise(op, x),
+            Op::Wise(op) => { h.check_wise(op, &x)?; h.apply_wise(op, x) }
             Op::Rows(op) => h.apply_rows(op, x),
             Op::Order(op) => h.apply_order(op, x),
             Op::Call(c) => {
@@ -254,20 +281,21 @@ impl Eval {
                 assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", c.0.name(), h.rows(&out));
                 out
             }
-            Op::Map(body) => h.map_elems(x, |h, e| self.run(h, body, e)),
-            Op::FoldScan(body) => {
+            Op::Map(p) => h.map_elems(x, |h, e| body(self, h, p, e)),
+            Op::FoldScan(p) => {
                 let (seed, list) = h.unpair(x);
-                h.fold_scan_rows(seed, list, |h, pair| self.run(h, body, pair))
+                h.fold_scan_rows(seed, list, |h, pair| body(self, h, p, pair))
             }
             Op::MapSum(arms) => {
                 let lanes: Vec<usize> = arms.iter().map(|(k, _)| *k).collect();
-                h.map_lanes(x, &lanes, |h, i, v| self.run(h, &arms[i].1, v))
+                h.map_lanes(x, &lanes, |h, i, v| body(self, h, &arms[i].1, v))
             }
-            Op::Fold(body) => {
+            Op::Fold(p) => {
                 let (seed, list) = h.unpair(x);
-                h.fold_rows(seed, list, |h, pair| self.run(h, body, pair))
+                h.fold_rows(seed, list, |h, pair| body(self, h, p, pair))
             }
-        }
+        };
+        match failed { Some(e) => Err(e), None => Ok(out) }
     }
 }
 
