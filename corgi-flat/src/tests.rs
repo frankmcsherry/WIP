@@ -2192,3 +2192,35 @@ fn float_results_agree_with_corgi_on_special_values() {
         assert_eq!(crate::bridge::to_corgi(&mut h, &out), want, "{src}");
     }
 }
+
+#[test]
+fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
+    // A range near `i64::MAX` on a row that does not start at element 0 overflowed; a sort limit of
+    // `usize::MAX` overflowed. Both now give corgi's answer.
+    use corgi::Value;
+    let (min, max) = (i64::MIN, i64::MAX);
+    let lists = |rows: &[&[i64]]| {
+        let mut ends = Vec::new();
+        let mut xs = Vec::new();
+        for r in rows { xs.extend_from_slice(r); ends.push(xs.len()); }
+        Value::List(ends.into(), Box::new(Value::i64(xs)))
+    };
+    let triple = |lo: &[i64], hi: &[i64], l: Value| Value::Prod(vec![Value::i64(lo.to_vec()), Value::i64(hi.to_vec()), l]);
+    let gr = "((input.0, input.1) range, input.2) gather";
+    let cases: Vec<(String, Value)> = vec![
+        (gr.into(), triple(&[0, max - 2, -3, 5], &[1, max, 2, 3], lists(&[&[1, 2], &[3, 4], &[5], &[6]]))),
+        (gr.into(), triple(&[min, 0], &[min + 3, 1], lists(&[&[1, 2], &[3, 4]]))),
+        (gr.into(), triple(&[max - 1], &[max], lists(&[&[1, 2]]))),
+        (format!("{gr} fold_add"), triple(&[0, max - 2, 0], &[1, max, 1], lists(&[&[1, 2], &[3, 4], &[5]]))),
+        ("input sort_limit 18446744073709551615".into(), lists(&[&[3, 1, 2], &[], &[5, 4]])),
+    ];
+    for (src, input) in cases {
+        let g = corgi::optimize(&corgi::parse_ml(&src).unwrap());
+        let want = corgi::eval_graph(&g, input.clone());
+        let prog = crate::bridge::translate(&g).unwrap();
+        let mut h = Heap::new();
+        let x = crate::bridge::view(&mut h, &input);
+        let out = crate::eval::Eval::default().run(&mut h, &prog, x);
+        assert_eq!(crate::bridge::to_corgi(&mut h, &out), want, "{src}");
+    }
+}

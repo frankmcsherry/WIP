@@ -195,8 +195,10 @@ impl<'a> Heap<'a> {
         };
         self.release(lo);
         self.release(hi);
+        // A range's width can exceed `i64` (from `i64::MIN` to `i64::MAX`), so it is taken in `i128`.
+        let width = |a: i64, z: i64| (z as i128 - a as i128) as usize;
         let mut total = 0;
-        let out: Vec<usize> = ranges.iter().map(|&(a, z)| { total += (z - a) as usize; total }).collect();
+        let out: Vec<usize> = ranges.iter().map(|&(a, z)| { total += width(a, z); total }).collect();
         let inside = ranges.iter().zip(&rows).all(|(&(a, z), &(s, t))| a >= 0 && z as usize <= t - s);
         let g = if inside {
             let (sa, sl): (Vec<usize>, Vec<usize>) = ranges.iter().zip(&rows).map(|(&(a, z), &(s, _))| (s + a as usize, (z - a) as usize)).unzip();
@@ -204,8 +206,9 @@ impl<'a> Heap<'a> {
         } else {
             let mut at = Vec::with_capacity(total);
             for (&(a, z), &(s, t)) in ranges.iter().zip(&rows) {
-                let (s, t) = (s as i64, t as i64);
-                at.extend((s + a..s + z).map(|p| if p >= s && p < t { p as usize } else { MISS }));
+                // Positions relative to the row, so that nothing is added to a value near the edge.
+                let len = (t - s) as i64;
+                at.extend((a..z).map(|r| if r >= 0 && r < len { s + r as usize } else { MISS }));
             }
             let eh = self.handle(e);
             let g = self.gather_rows(&eh, &at);
