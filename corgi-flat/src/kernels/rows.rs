@@ -23,6 +23,23 @@ pub enum RowsOp {
 pub enum Red { Add, Mul, Min, Max, All, Any }
 
 impl<'a> Heap<'a> {
+    /// The shape rule of each op, read from the operand's headers (see `check_wise`).
+    pub fn check_rows(&self, op: &RowsOp, x: &V) -> Result<(), crate::heap::TypeError> {
+        use crate::heap::TypeError as E;
+        let s = self.sh(x);
+        let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
+        match op {
+            RowsOp::Reduce(r) | RowsOp::Scan(r) => ok(
+                s.elem().and_then(|e| e.leaf()).is_some_and(|k| k.is_int() || !matches!(r, Red::All | Red::Any)),
+                "fold or scan", "a list of Int (or of Float, but for all and any)"),
+            RowsOp::Split(_) | RowsOp::ParseInt => ok(s.elem().is_some_and(|e| e.is_int()), "text", "a list of Int bytes"),
+            RowsOp::Range => ok(s.is_prod_of(2) && s.field(0).is_int() && s.field(1).is_int(), "range", "(Int, Int)"),
+            RowsOp::Iota => ok(s.is_int(), "iota", "Int"),
+        }
+    }
+}
+
+impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
     pub fn apply_rows(&mut self, op: &RowsOp, x: V) -> V {
         match op {

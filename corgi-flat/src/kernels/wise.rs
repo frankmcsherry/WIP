@@ -131,58 +131,39 @@ macro_rules! with_ints_or_zero {
     };
 }
 
-/// A shape error: an operand of the wrong kind or structure. It is what typing a program reports.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TypeError(pub String);
+pub use crate::heap::TypeError;
 
 impl<'a> Heap<'a> {
-    /// The shape rule of each op: what its operand must be, read from the headers alone, so it
-    /// costs the same on zero rows as on many. Checked before the kernel runs, the kernel's own
-    /// reads cannot then fail.
+    /// The shape rule of each op: what its operand must be, read from the headers in place, so it
+    /// costs a few reads whatever the rows. Checked before the kernel runs, the kernel's own reads
+    /// cannot then fail.
     pub fn check_wise(&self, op: &WiseOp, x: &V) -> Result<(), TypeError> {
-        use crate::heap::Shape as S;
-        let err = |m: String| Err(TypeError(m));
-        let shape = self.shape(x);
-        let leaf = |s: &S| -> Option<Kind> { if let S::Leaf(k) = s { Some(*k) } else { None } };
+        let s = self.sh(x);
         let floats_allow = |op: Bin| matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Min | Bin::Max);
-        let fields = |n: usize| -> Result<Vec<S>, TypeError> {
-            match &shape { S::Prod(fs) if fs.len() == n => Ok(fs.clone()), other => Err(TypeError(format!("{op:?}: expected {n} operands, got {other:?}"))) }
-        };
+        let err = |what: &str| TypeError::expected(&format!("{op:?}"), what, s);
         match op {
             WiseOp::Bin(b) => {
-                let fs = fields(2)?;
-                match (leaf(&fs[0]), leaf(&fs[1])) {
+                if !s.is_prod_of(2) { return err("two operands"); }
+                match (s.field(0).leaf(), s.field(1).leaf()) {
                     (Some(x), Some(y)) if x.is_int() && y.is_int() => Ok(()),
                     (Some(Kind::F64), Some(Kind::F64)) if floats_allow(*b) => Ok(()),
-                    _ => err(format!("{b:?}: {:?} and {:?}", fs[0], fs[1])),
+                    _ => err("two Ints or two Floats"),
                 }
             }
-            WiseOp::BinK(b, k, _) => match (leaf(&shape), k) {
+            WiseOp::BinK(b, k, _) => match (s.leaf(), k) {
                 (Some(x), Num::I(_)) if x.is_int() => Ok(()),
                 (Some(Kind::F64), Num::F(_)) if floats_allow(*b) => Ok(()),
-                _ => err(format!("{b:?}: {shape:?} with the constant {k:?}")),
+                _ => err(&format!("a leaf of the kind of {k:?}")),
             },
-            WiseOp::Neg => match leaf(&shape) { Some(_) => Ok(()), None => err(format!("neg: expected a leaf, got {shape:?}")) },
-            WiseOp::ToFloat | WiseOp::Shift(..) => match leaf(&shape) {
-                Some(x) if x.is_int() => Ok(()),
-                _ => err(format!("{op:?}: expected Int, got {shape:?}")),
-            },
-            WiseOp::Cmp(_) => {
-                let fs = fields(2)?;
-                if fs[0].same_type(&fs[1]) { Ok(()) } else { err(format!("{op:?}: shapes differ: {:?} vs {:?}", fs[0], fs[1])) }
-            }
-            WiseOp::CmpK(_, k) => match (leaf(&shape), k) {
+            WiseOp::Neg => if s.leaf().is_some() { Ok(()) } else { err("a leaf") },
+            WiseOp::ToFloat | WiseOp::Shift(..) => if s.is_int() { Ok(()) } else { err("Int") },
+            WiseOp::Cmp(_) => if s.is_prod_of(2) && s.field(0).same_type(s.field(1)) { Ok(()) } else { err("two operands of one type") },
+            WiseOp::CmpK(_, k) => match (s.leaf(), k) {
                 (Some(x), Num::I(_)) if x.is_int() => Ok(()),
                 (Some(Kind::F64), Num::F(_)) => Ok(()),
-                _ => err(format!("{op:?}: {shape:?} with the constant {k:?}")),
+                _ => err(&format!("a leaf of the kind of {k:?}")),
             },
-            WiseOp::Select => {
-                let fs = fields(3)?;
-                match leaf(&fs[0]) {
-                    Some(m) if m.is_int() && fs[1].same_type(&fs[2]) => Ok(()),
-                    _ => err(format!("select: mask {:?}, branches {:?} and {:?}", fs[0], fs[1], fs[2])),
-                }
-            }
+            WiseOp::Select => if s.is_prod_of(3) && s.field(0).is_int() && s.field(1).same_type(s.field(2)) { Ok(()) } else { err("(Int mask, T, T)") },
         }
     }
 }

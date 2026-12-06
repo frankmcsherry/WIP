@@ -109,6 +109,21 @@ fn shape_of_plain(p: &Plain) -> FShape {
     }
 }
 
+/// An ascription's pattern. Flat has no references (`ref` is a route, which has its list's
+/// shape), so a reference pattern checks what it refers to.
+fn pattern(p: &corgi::Pattern) -> crate::eval::Pattern {
+    use crate::eval::Pattern as F;
+    match p {
+        corgi::Pattern::Any => F::Any,
+        corgi::Pattern::Tuple(ps) => F::Tuple(ps.iter().map(pattern).collect()),
+        corgi::Pattern::Int => F::Int,
+        corgi::Pattern::Float => F::Float,
+        corgi::Pattern::List(p) => F::List(Box::new(pattern(p))),
+        corgi::Pattern::Sum(ps) => F::Sum(ps.iter().map(pattern).collect()),
+        corgi::Pattern::Ref(p) => pattern(p),
+    }
+}
+
 pub fn op_of(op: &NumOp, kernels: Kernels) -> Result<Op, String> {
     Ok(match op {
         NumOp::Core(c) => match c {
@@ -130,13 +145,13 @@ pub fn op_of(op: &NumOp, kernels: Kernels) -> Result<Op, String> {
             COp::GatherRange => MoveOp::GatherRange.into(),
             COp::Range => RowsOp::Range.into(),
             COp::Iota => RowsOp::Iota.into(),
-            COp::Inject(t, shapes) => ShapeOp::Inject(*t, shapes.iter().map(|s| s.as_ref().map(flat_shape).unwrap_or(FShape::Prod(vec![]))).collect()).into(),
+            COp::Inject(t, shapes) => ShapeOp::Inject(*t, shapes.iter().map(|s| s.as_ref().map(flat_shape)).collect()).into(),
             COp::Branch(n) => MoveOp::Branch(*n).into(),
             COp::Unwrap => MoveOp::Unwrap.into(),
             COp::Weave => ShapeOp::Weave.into(),
             COp::Unweave => ShapeOp::Unweave.into(),
             COp::Hash => OrderOp::Hash.into(),
-            COp::Pattern(_) => Op::Id,
+            COp::Pattern(p) => Op::Check(pattern(p)),
             COp::Ref => Op::Ref,
             COp::Clone => Op::Clone,
             COp::Len => ShapeOp::Len.into(),

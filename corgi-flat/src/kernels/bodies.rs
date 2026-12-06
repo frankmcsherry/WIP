@@ -4,49 +4,70 @@
 
 use crate::heap::path::Path;
 use crate::heap::{Heap, Lens, NodeKind, MISS, V};
+use crate::heap::TypeError;
 
 impl<'a> Heap<'a> {
+    /// The shape rule of an op with a body, on its operand; the body's own rules are checked
+    /// when it runs (on zero rows too).
+    pub fn check_body(&self, op: &crate::eval::Op, x: &V) -> Result<(), TypeError> {
+        use crate::eval::Op;
+        let s = self.sh(x);
+        match op {
+            Op::Map(_) => if s.elem().is_some() { Ok(()) } else { TypeError::expected("map", "a list", s) },
+            Op::Fold(_) | Op::FoldScan(_) => if s.is_prod_of(2) && s.field(1).elem().is_some() { Ok(()) } else { TypeError::expected("fold", "(seed, list)", s) },
+            Op::MapSum(arms) => {
+                let Some(n) = s.lanes() else { return TypeError::expected("match", "a sum", s) };
+                for (i, (k, _)) in arms.iter().enumerate() {
+                    if *k >= n { return Err(TypeError(format!("match: no variant {k}"))); }
+                    if arms[..i].iter().any(|(j, _)| j == k) { return Err(TypeError(format!("match: duplicate variant {k}"))); }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// A list with `f` applied to its elements, consuming the list. `f` runs once, on the whole
     /// element column. A unique list is rewritten in place (its bounds stay where they are); a
     /// shared one gets a new header, sharing its row ends.
-    pub fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> V) -> V {
+    pub fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
         self.flat(&v);
         let NodeKind::List { ends, elems } = self.hdrs[v.0].kind else { panic!("map_elems of a non-list") };
         if self.hdrs[v.0].refs == 1 {
             // The list's slot hands its count to the elements' handle, and takes the result's.
-            let out = f(self, V(elems));
+            let out = f(self, V(elems))?;
             self.hdrs[v.0].kind = NodeKind::List { ends, elems: out.0 };
-            return v;
+            return Ok(v);
         }
         let e = self.handle(elems);
-        let out = f(self, e);
+        let out = f(self, e)?;
         let w = self.list_like(v.0, out);
         self.release(v);
-        w
+        Ok(w)
     }
 
     /// A sum with `f` applied to the lanes in `arms` (lane `arms[i]` gets `f(i, lane)`); the
     /// tags and the other lanes are kept. A sum held alone is rewritten in place; a shared one
     /// gets a new header, sharing its tags.
-    pub fn map_lanes(&mut self, x: V, arms: &[usize], mut f: impl FnMut(&mut Self, usize, V) -> V) -> V {
+    pub fn map_lanes(&mut self, x: V, arms: &[usize], mut f: impl FnMut(&mut Self, usize, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
         self.flat(&x);
         let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("match on a non-sum") };
         if self.hdrs[x.0].refs == 1 {
             for (i, &k) in arms.iter().enumerate() {
                 // The sum's slot hands its count to the lane's handle, and takes the result's.
-                let out = f(self, i, V(self.kids[start + k]));
+                let out = f(self, i, V(self.kids[start + k]))?;
                 self.kids[start + k] = out.0;
             }
-            return x;
+            return Ok(x);
         }
         let mut lanes = Vec::with_capacity(n);
         for l in 0..n {
             let h = self.handle(self.kids[start + l]);
-            lanes.push(match arms.iter().position(|&k| k == l) { Some(i) => f(self, i, h), None => h });
+            lanes.push(match arms.iter().position(|&k| k == l) { Some(i) => f(self, i, h)?, None => h });
         }
         let out = self.sum_like(x.0, lanes);
         self.release(x);
-        out
+        Ok(out)
     }
 
     // ---- the round engine ----------------------------------------------------------------------
@@ -55,19 +76,28 @@ impl<'a> Heap<'a> {
     /// `body` once on `(state, element t)` for every row that has an element `t`. Rows run longest
     /// first, so the running rows are always a prefix; the rows that finish after a round are cut
     /// from its end. `seed` gives each row's starting state; a row with no elements keeps it.
-    pub fn fold_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> V) -> V {
-        self.fold_core(seed, list, false, body).0
+    pub fn fold_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
+        Ok(self.fold_core(seed, list, false, body)?.0)
     }
 
     /// The fold that also emits: the body maps `(state, element)` to `(state, output)`, and the
     /// result is each row's final state and the list of its outputs (corgi's `FoldScan`).
-    pub fn fold_scan_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> V) -> V {
-        let (state, outs) = self.fold_core(seed, list, true, body);
+    pub fn fold_scan_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
+        let (state, outs) = self.fold_core(seed, list, true, body)?;
         let outs = outs.expect("a scan emits its outputs");
-        self.prod([state, outs])
+        Ok(self.prod([state, outs]))
     }
 
-    fn fold_core(&mut self, seed: V, list: V, emit: bool, mut body: impl FnMut(&mut Self, V) -> V) -> (V, Option<V>) {
+    fn fold_core(&mut self, seed: V, list: V, emit: bool, mut body: impl FnMut(&mut Self, V) -> Result<V, TypeError>) -> Result<(V, Option<V>), TypeError> {
+        // The body must hand back the seed's type, and a scan's body a pair: checked on the first
+        // round, or, when no row has an element, on a run of the body on zero rows (as corgi does,
+        // so that typing on zero rows checks the body too).
+        let who = if emit { "foldscan" } else { "fold" };
+        let check = |h: &Self, seed: &V, after: &V| -> Result<(), TypeError> {
+            let got = h.sh(after);
+            let state = if emit { if got.is_prod_of(2) { got.field(0) } else { return TypeError::expected(&format!("{who} body"), "(state, output)", got) } } else { got };
+            if state.same_type(h.sh(seed)) { Ok(()) } else { Err(TypeError(format!("{who} body: the state is {:?}, the body gives {state:?}", h.sh(seed)))) }
+        };
         // The list read in place: a routed list through its positions, each row's elements a
         // range of the base list's (a miss, the empty row). Rows routed to one base row share its
         // elements, as `cap_list` makes them, and nothing is copied.
@@ -103,18 +133,21 @@ impl<'a> Heap<'a> {
         // No row has an element: every row keeps its seed. A scan's outputs are empty lists, of
         // the shape the body gives on zero rows.
         if running == 0 {
-            let outs = emit.then(|| {
-                let s0 = self.gather_copy(&[&seed], &[], &[]);
-                let e0 = { let e = self.handle(elems); let g = self.gather_copy(&[&e], &[], &[]); self.release(e); g };
-                let p = self.prod([s0, e0]);
-                let out = body(self, p);
+            let s0 = self.gather_copy(&[&seed], &[], &[]);
+            let e0 = { let e = self.handle(elems); let g = self.gather_copy(&[&e], &[], &[]); self.release(e); g };
+            let p = self.prod([s0, e0]);
+            let out = body(self, p)?;
+            check(self, &seed, &out)?;
+            let outs = if emit {
                 let (s, r) = self.unpair(out);
                 self.release(s);
-                out_ends(self, r)
-            });
+                Some(out_ends(self, r))
+            } else { self.release(out); None };
             self.release(list);
-            return (seed, outs);
+            return Ok((seed, outs));
         }
+        // A zero-row copy of the seed, headers only, against which the first round's state is checked.
+        let mut witness = Some(self.gather_copy(&[&seed], &[], &[]));
         let mut next: Vec<usize> = order[..running].iter().map(|&r| starts[r]).collect();
         let zeros = vec![0usize; running];
         let elems = self.handle(elems);
@@ -130,7 +163,8 @@ impl<'a> Heap<'a> {
         while running > 0 {
             let x = self.gather(&[&elems], &zeros[..running], &next);
             let pair = self.prod([state.take().expect("a running state"), x]);
-            let mut after = body(self, pair);
+            let mut after = body(self, pair)?;
+            if let Some(w) = witness.take() { check(self, &w, &after)?; self.release(w); }
             if emit {
                 let (s, r) = self.unpair(after);
                 chunks.push(r);
@@ -172,7 +206,7 @@ impl<'a> Heap<'a> {
         self.release(list);
         for c in chunks { self.release(c); }
         if all_run && done.len() == 1 {
-            return (done.pop().unwrap().1, outs);
+            return Ok((done.pop().unwrap().1, outs));
         }
         let (mut tags, mut offs): (Vec<usize>, Vec<usize>) = (vec![0; rows], (0..rows).collect());
         for (i, (first, piece)) in done.iter().enumerate() {
@@ -188,6 +222,6 @@ impl<'a> Heap<'a> {
         let out = self.gather(&srcs, &tags, &offs);
         if let Some(seed) = seed { self.release(seed); }
         for (_, p) in done { self.release(p); }
-        (out, outs)
+        Ok((out, outs))
     }
 }

@@ -74,6 +74,21 @@ pub enum Run {
 }
 
 impl<'a> Heap<'a> {
+    /// The shape rule of each op, read from the operand's headers (see `check_wise`).
+    pub fn check_order(&self, op: &OrderOp, x: &V) -> Result<(), crate::heap::TypeError> {
+        use crate::heap::TypeError as E;
+        let s = self.sh(x);
+        let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
+        match op {
+            OrderOp::SortBy => ok(s.elem().is_some_and(|e| e.is_prod_of(2)), "sort_by", "a list of (key, value)"),
+            OrderOp::SortLimit(_) | OrderOp::Adjacent => ok(s.elem().is_some(), "sort or adjacent", "a list"),
+            OrderOp::Find => ok(s.is_prod_of(2) && s.field(0).elem().is_some() && s.field(0).same_type(s.field(1)), "find", "(List<X> needles, List<X> haystack)"),
+            OrderOp::Scatter(_) | OrderOp::Hash => Ok(()),
+        }
+    }
+}
+
+impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
     pub fn apply_order(&mut self, op: &OrderOp, x: V) -> V {
         match op {
