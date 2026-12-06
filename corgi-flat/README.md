@@ -68,6 +68,7 @@ How the kernels are held to their shape:
 Known open items:
 
 - Ops that do not read through a route resolve it, one level deep; under `cap_list`, which hands every row a route to one shared list, most list ops still pay per logical element rather than per stored one (fold and foldscan read in place).
+- Small calls have a fixed cost about 300 ns above corgi's: in DDIR's AoC run `gather` is 1.9x corgi (5.0 against 2.6 ms, about 0.3% of the run) on calls of 10 to 85 rows of 6-leaf products, small because AoC's inputs are. Measured on one such call (29 rows): corgi 230 ns; flat 530 ns, of which borrowing the corgi value into a new arena (`view`) is 160, the arena's vectors growing from empty about 110 (starting them at 64 entries removed it, at 40 ns for an arena never used), and the rest gather's bookkeeping per node (a vector per leaf, the tags and children lists). Per row flat is faster: at 1,000 rows 2.7 against 3.6 us. The view goes away when the host holds flat values.
 - A sort of a key with several fields packs leading fields by their ranges, where corgi sorts the first field and checks the rest are already in order within ties: ClickBench q35 is 1.7x corgi.
 
 - Survey refines one field at a time, where corgi merges up to four leaf fields as one tuple key: 1.5x corgi on `(Int, Int)` with sides 1000 to 1.
