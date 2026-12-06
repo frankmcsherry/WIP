@@ -300,6 +300,25 @@ impl<'a> Heap<'a> {
         (start, self.kids.len() - start)
     }
 
+    /// Where the next children will go in the child table: build a product or sum by adding its
+    /// children one at a time ([`Heap::push_kid`]) and then its header ([`Heap::prod_since`]), with
+    /// no other children added in between, so that no list of them is collected first.
+    pub(crate) fn kids_mark(&self) -> usize { self.kids.len() }
+
+    /// Add node `n` as the next child, taking a reference to it.
+    pub(crate) fn push_kid(&mut self, n: usize) {
+        self.hdrs[n].refs += 1;
+        self.kids.push(n);
+    }
+
+    /// A product of the children added since `mark`, which it holds (at least one).
+    pub(crate) fn prod_since(&mut self, mark: usize) -> V {
+        let n = self.kids.len() - mark;
+        assert!(n > 0, "a product needs a field");
+        let rows = self.hdrs[self.kids[mark]].rows;
+        V(self.push(rows, NodeKind::Prod { start: mark, n }))
+    }
+
     pub(crate) fn push_col(&mut self, s: Slot<'a>) -> usize {
         self.cols.push(s);
         self.crefs.push(1);
