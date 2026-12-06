@@ -10,7 +10,7 @@
 
 pub mod census;
 
-use crate::bridge::{plain, translate, view};
+use crate::bridge::{to_corgi, translate, view};
 use crate::eval::{Eval, Program};
 use crate::heap::{Ends, Heap, V};
 use corgi::{Graph, NumOp, Value};
@@ -147,10 +147,11 @@ pub fn eval_graph(g: &Graph<NumOp>, v: Value) -> Value {
             let t = Instant::now();
             let x = view(&mut h, &input);
             let o = Eval::default().run(&mut h, &prog, x);
-            h.flat(&o);
+            // Resolved throughout, as corgi's result is; read back as a corgi value untimed.
+            h.flat_all(&o);
             let tf = t.elapsed();
-            (tf, h.plain(&o))
-        }).map(|(tf, got)| (tf, got == plain(&out)))
+            (tf, to_corgi(&mut h, &o))
+        }).map(|(tf, got)| (tf, got == deref(&out)))
     });
     record("eval", label, rows, tc, flat);
     out
@@ -177,6 +178,17 @@ pub fn hash(v: &Value) -> Vec<u64> {
     out
 }
 
+/// `v` with every reference replaced by the rows it names, as flat's results come back.
+fn deref(v: &Value) -> Value {
+    match v {
+        Value::Prim(_) | Value::Unit(_) => v.clone(),
+        Value::Prod(fs) => Value::Prod(fs.iter().map(deref).collect()),
+        Value::List(b, xs) => Value::List(b.clone(), Box::new(deref(xs))),
+        Value::Sum(t, lanes) => Value::Sum(t.clone(), lanes.iter().map(deref).collect()),
+        Value::Ref(arena, rows) => corgi::arrange::gather(&deref(arena), rows),
+    }
+}
+
 static COMPARE_AT: AtomicU64 = AtomicU64::new(0);
 
 /// corgi's `arrange` module, with the calls the flat engine shadows replaced.
@@ -198,8 +210,8 @@ pub mod arrange {
             let x = view(&mut h, v);
             let o = h.gather_copy(&[&x], &vec![0; idx.len()], idx);
             let tf = t.elapsed();
-            (tf, h.plain(&o))
-        }).map(|(tf, got)| (tf, got == plain(&out))));
+            (tf, to_corgi(&mut h, &o))
+        }).map(|(tf, got)| (tf, got == deref(&out))));
         record("gather", key, idx.len(), tc, flat);
         out
     }
@@ -219,8 +231,8 @@ pub mod arrange {
             let refs: Vec<&V> = xs.iter().collect();
             let o = h.gather_copy(&refs, tags, off);
             let tf = t.elapsed();
-            (tf, h.plain(&o))
-        }).map(|(tf, got)| (tf, got == plain(&out))));
+            (tf, to_corgi(&mut h, &o))
+        }).map(|(tf, got)| (tf, got == deref(&out))));
         record("gather_lanes", key, tags.len(), tc, flat);
         out
     }
