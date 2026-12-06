@@ -2,7 +2,8 @@
 //! arena. Each line times many calls and reports ns per call, at 1 row and at 64 rows, so that the
 //! cost that does not depend on rows can be told from the cost per row.
 //!
-//! `callbench` (`CB_ONLY=<text>` runs only the programs whose name holds it)
+//! `callbench` (`CB_ONLY=<text>` runs only the programs whose name holds it; `CB_ARENA=1` runs
+//! only the new-arena-per-call lines, with a chunk held outside the arena)
 
 use corgi::Value;
 use corgi_flat::bridge::{to_flat, translate};
@@ -52,7 +53,82 @@ fn flat_call(src: &str, input: &Value) -> f64 {
 fn ints(n: usize) -> Value { Value::i64((0..n as i64).map(|i| (i * 7919) % 1000).collect()) }
 fn sorted(n: usize) -> Value { Value::i64((0..n as i64).collect()) }
 
+/// A chunk held outside any arena, as DDIR's trace would hold it: `(keys, vals, times, diffs)`,
+/// keys `(hash, key)` sorted, two time lanes, `n` rows.
+fn chunk(n: usize) -> (Value, Value) {
+    let hash: Vec<i64> = (0..n as i64).map(|i| i * 1_000_003).collect();
+    let key: Vec<i64> = (0..n as i64).map(|i| (i * 7919) % 100_000).collect();
+    let keys = Value::Prod(vec![Value::i64(hash), Value::i64(key)]);
+    let full = Value::Prod(vec![
+        keys.clone(),
+        Value::i64((0..n as i64).collect()),
+        Value::Prod(vec![Value::i64(vec![3; n]), Value::i64(vec![0; n])]),
+        Value::i64(vec![1; n]),
+    ]);
+    (keys, full)
+}
+
+/// Best of five, ns per call, each call in a new arena: `call` borrows what it needs from values
+/// held outside the arena.
+fn per_fresh_call(calls: usize, mut call: impl FnMut()) -> f64 {
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t = Instant::now();
+        for _ in 0..calls { call(); }
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    best * 1e9 / calls as f64
+}
+
+/// A new arena per call, borrowing a chunk's columns: the arena alone, the view of the whole
+/// chunk, and a find of `k` sorted keys in the chunk's keys.
+fn arena_per_call() {
+    use corgi_flat::bridge::view;
+    println!("\n| new arena per call, chunk held outside | chunk rows | rust | flat |\n|---|---:|---:|---:|");
+    for n in [1usize << 10, 1 << 16, 1 << 20] {
+        let (keys, full) = chunk(n);
+        let t = per_fresh_call(CALLS, || { let h = Heap::new(); std::hint::black_box(&h); });
+        println!("| arena only | {n} | | {t:.0} |");
+        let t = per_fresh_call(CALLS, || { let mut h = Heap::new(); let v = view(&mut h, &full); std::hint::black_box(&v); h.release(v); });
+        println!("| arena + view of (keys, vals, times, diffs) | {n} | | {t:.0} |");
+        for k in [1usize, 64, 4096, 65536].into_iter().filter(|&k| k <= n) {
+            let calls = (4_000_000 / (k + 200)).clamp(5, CALLS);
+            // Needles: every (n / k)-th key, so sorted and distinct, as a block of keys would be.
+            let picks: Vec<usize> = (0..k).map(|i| i * (n / k)).collect();
+            let Value::Prod(fs) = &keys else { unreachable!() };
+            let col = |f: &Value| -> Vec<i64> { let mut h = Heap::new(); let v = to_flat(&mut h, f); h.ints(&v).to_vec() };
+            let (hs, ks) = (col(&fs[0]), col(&fs[1]));
+            let needles = Value::Prod(vec![Value::i64(picks.iter().map(|&i| hs[i]).collect()), Value::i64(picks.iter().map(|&i| ks[i]).collect())]);
+            let t = per_fresh_call(calls, || {
+                let mut h = Heap::new();
+                let (nv, hv) = (view(&mut h, &needles), view(&mut h, &keys));
+                let (nl, hl) = (h.list_with(vec![k], nv), h.list_with(vec![n], hv));
+                let x = h.prod([nl, hl]);
+                let o = h.find(x);
+                h.release(o);
+            });
+            println!("| arena + find of {k} (hash, key) needles in the keys, ns per needle | {n} | | {:.1} |", t / k as f64);
+            // Plain Rust, for scale: a binary search of the hash lane per needle, then the key
+            // compared inside the equal-hash range (the host's way today).
+            let t = per_fresh_call(calls, || {
+                let mut out = Vec::with_capacity(k);
+                for &i in &picks {
+                    let (hn, kn) = (hs[i], ks[i]);
+                    let lo = hs.partition_point(|&x| x < hn);
+                    let hi = lo + hs[lo..].partition_point(|&x| x == hn);
+                    let a = lo + ks[lo..hi].partition_point(|&x| x < kn);
+                    let b = a + ks[a..hi].partition_point(|&x| x == kn);
+                    out.push((a, b));
+                }
+                std::hint::black_box(out);
+            });
+            println!("| plain Rust: binary search of the hash lane, {k} needles, ns per needle | {n} | {:.1} | |", t / k as f64);
+        }
+    }
+}
+
 fn main() {
+    if std::env::var("CB_ARENA").is_ok() { arena_per_call(); return; }
     println!("ns per call, warm arena, best of five batches of {CALLS} calls.\n");
     println!("| call | rows | corgi | flat |\n|---|---:|---:|---:|");
     for n in [1usize, 64] {
