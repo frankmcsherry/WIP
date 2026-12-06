@@ -194,10 +194,10 @@ impl<'a> Heap<'a> {
         let ends: Vec<i64> = self.ends(x.0).iter().map(|z| z as i64).collect();
         let (perm, _, _) = self.sort_limited(e, &Ends::Col(&ends), false, Some(k));
         let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
-        let mut a = 0;
+        let mut a = 0usize;
         for &z in &ends {
             let z = z as usize;
-            keep.extend(perm[a..(a + k).min(z)].iter().copied());
+            keep.extend(perm[a..a.saturating_add(k).min(z)].iter().copied());
             out.push(keep.len());
             a = z;
         }
