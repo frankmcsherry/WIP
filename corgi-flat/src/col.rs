@@ -265,6 +265,12 @@ impl std::fmt::Debug for ColData {
     }
 }
 
+/// A computed float, with a NaN made the one positive quiet NaN: a NaN's sign and payload are
+/// whatever the hardware gives, so a result keeps none of them (corgi's rule). Input data keeps
+/// every bit.
+#[inline]
+pub fn canon(x: f64) -> f64 { if x.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { x } }
+
 /// A float's order key: its bits, flipped so that unsigned order is the float's total order.
 pub fn key(f: f64) -> u64 {
     let b = f.to_bits();

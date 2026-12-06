@@ -2167,3 +2167,28 @@ fn to_corgi_puts_sum_lanes_in_row_order() {
     let want = corgi::Value::sum(vec![1, 0, 1], vec![corgi::Value::i64(vec![11]), corgi::Value::i64(vec![22, 20])]);
     assert_eq!(crate::bridge::to_corgi(&mut h, &s), want);
 }
+
+#[test]
+fn float_results_agree_with_corgi_on_special_values() {
+    // A computed NaN loses its sign and payload in both engines; inputs keep every bit.
+    use corgi::Value;
+    let specials = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN, -f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
+    let (a, b): (Vec<f64>, Vec<f64>) = specials.iter().flat_map(|&x| specials.iter().map(move |&y| (x, y))).unzip();
+    let pairs = Value::Prod(vec![Value::f64(a.clone()), Value::f64(b)]);
+    let lists = Value::List(vec![3, 6, 9, 12, 15, 18, 21, 24, 27].into(), Box::new(Value::f64(a[..27].to_vec())));
+    for (src, input) in [
+        ("let (x, y) = input in (x, y) add", &pairs), ("let (x, y) = input in (x, y) sub", &pairs),
+        ("let (x, y) = input in (x, y) mul", &pairs), ("let (x, y) = input in (x, y) div", &pairs),
+        ("let (x, y) = input in (x, 1.5) add", &pairs), ("let (x, y) = input in x neg", &pairs),
+        ("let (x, y) = input in (x, y) min", &pairs), ("input fold_add", &lists), ("input fold_mul", &lists),
+        ("input scan_add", &lists), ("input scan_mul", &lists),
+    ] {
+        let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
+        let want = corgi::eval_graph(&g, input.clone());
+        let prog = crate::bridge::translate(&g).unwrap();
+        let mut h = Heap::new();
+        let x = crate::bridge::view(&mut h, input);
+        let out = crate::eval::Eval::default().run(&mut h, &prog, x);
+        assert_eq!(crate::bridge::to_corgi(&mut h, &out), want, "{src}");
+    }
+}

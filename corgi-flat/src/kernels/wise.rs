@@ -6,7 +6,7 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::col::{key, Affine, ColData, ColRef, Elem, Kind};
+use crate::col::{canon, key, Affine, ColData, ColRef, Elem, Kind};
 use crate::{with_int_slice, with_ints};
 use crate::heap::{slot_mut, Ends, Heap, NodeKind, Slot, NONE, V};
 use crate::heap::path::Path;
@@ -90,14 +90,14 @@ macro_rules! with_int_op {
     };
 }
 
-/// [`with_int_op`] for floats. Min and max follow the total order of the floats' keys, as corgi's do.
+/// [`with_int_op`] for floats; arithmetic gives [`canon`]'s NaN. Min and max follow the total order of the floats' keys, as corgi's do.
 macro_rules! with_float_op {
     ($op:expr, $f:ident => $body:expr) => {
         match $op {
-            Bin::Add => { let $f = |a: f64, b: f64| a + b; $body }
-            Bin::Sub => { let $f = |a: f64, b: f64| a - b; $body }
-            Bin::Mul => { let $f = |a: f64, b: f64| a * b; $body }
-            Bin::Div => { let $f = |a: f64, b: f64| a / b; $body }
+            Bin::Add => { let $f = |a: f64, b: f64| canon(a + b); $body }
+            Bin::Sub => { let $f = |a: f64, b: f64| canon(a - b); $body }
+            Bin::Mul => { let $f = |a: f64, b: f64| canon(a * b); $body }
+            Bin::Div => { let $f = |a: f64, b: f64| canon(a / b); $body }
             Bin::Min => { let $f = |a: f64, b: f64| if key(a) <= key(b) { a } else { b }; $body }
             Bin::Max => { let $f = |a: f64, b: f64| if key(a) >= key(b) { a } else { b }; $body }
             other => panic!("{other:?} on floats"),
@@ -272,7 +272,7 @@ impl<'a> Heap<'a> {
 
     pub fn neg(&mut self, a: V) -> V {
         if self.is_float(&a) {
-            let out: Vec<f64> = self.floats(&a).iter().map(|&x| -x).collect();
+            let out: Vec<f64> = self.floats(&a).iter().map(|&x| canon(-x)).collect();
             self.release(a);
             return self.leaf(ColData::f64(out));
         }

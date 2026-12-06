@@ -1,7 +1,7 @@
 //! Family 4: kernels per list row. Folds, scans and splits walk the row ends and work on each
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
-use crate::col::{key, ColData, ColRef};
+use crate::col::{canon, key, ColData, ColRef};
 use crate::with_int_slice;
 use crate::heap::{slot_mut, Ends, Heap, NodeKind, Slot, TagsIn, V};
 
@@ -50,8 +50,8 @@ impl<'a> Heap<'a> {
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
             ColData::f64(match r {
-                Red::Add => per_row(xs, &ends, |s| s.iter().fold(0.0, |p, &q| p + q)),
-                Red::Mul => per_row(xs, &ends, |s| s.iter().fold(1.0, |p, &q| p * q)),
+                Red::Add => per_row(xs, &ends, |s| canon(s.iter().fold(0.0, |p, &q| p + q))),
+                Red::Mul => per_row(xs, &ends, |s| canon(s.iter().fold(1.0, |p, &q| p * q))),
                 Red::Min => per_row(xs, &ends, |s| s.iter().copied().min_by_key(|&q| key(q)).unwrap_or(0.0)),
                 Red::Max => per_row(xs, &ends, |s| s.iter().copied().max_by_key(|&q| key(q)).unwrap_or(0.0)),
                 Red::All | Red::Any => panic!("all/any of floats"),
@@ -80,22 +80,22 @@ impl<'a> Heap<'a> {
         let out = if self.is_float(&e) {
             let xs = self.floats(&e);
             ColData::f64(match r {
-                Red::Add => scan_rows(xs, &ends, |p, q| p + q),
-                Red::Mul => scan_rows(xs, &ends, |p, q| p * q),
-                Red::Min => scan_rows(xs, &ends, |p, q| if key(q) < key(p) { q } else { p }),
-                Red::Max => scan_rows(xs, &ends, |p, q| if key(q) > key(p) { q } else { p }),
+                Red::Add => scan_rows(xs, &ends, 0.0, |p, q| canon(p + q)),
+                Red::Mul => scan_rows(xs, &ends, 1.0, |p, q| canon(p * q)),
+                Red::Min => scan_rows(xs, &ends, f64::from_bits(0x7fff_ffff_ffff_ffff), |p, q| if key(q) < key(p) { q } else { p }),
+                Red::Max => scan_rows(xs, &ends, f64::from_bits(u64::MAX), |p, q| if key(q) > key(p) { q } else { p }),
                 Red::All | Red::Any => panic!("all/any of floats"),
             })
         } else {
             let xs = self.ints(&e);
             match r {
-                Red::Add => ColData::i64(scan_rows(&xs, &ends, |p, q| p.wrapping_add(q))),
-                Red::Mul => ColData::i64(scan_rows(&xs, &ends, |p, q| p.wrapping_mul(q))),
-                Red::Min => ColData::i64(scan_rows(&xs, &ends, |p, q| p.min(q))),
-                Red::Max => ColData::i64(scan_rows(&xs, &ends, |p, q| p.max(q))),
+                Red::Add => ColData::i64(scan_rows(&xs, &ends, 0, |p, q| p.wrapping_add(q))),
+                Red::Mul => ColData::i64(scan_rows(&xs, &ends, 1, |p, q| p.wrapping_mul(q))),
+                Red::Min => ColData::i64(scan_rows(&xs, &ends, i64::MAX, |p, q| p.min(q))),
+                Red::Max => ColData::i64(scan_rows(&xs, &ends, i64::MIN, |p, q| p.max(q))),
                 Red::All | Red::Any => {
                     let bits: Vec<u8> = xs.iter().map(|&q| (q != 0) as u8).collect();
-                    ColData::u8(if r == Red::All { scan_rows(&bits, &ends, |p, q| p.min(q)) } else { scan_rows(&bits, &ends, |p, q| p.max(q)) })
+                    ColData::u8(if r == Red::All { scan_rows(&bits, &ends, 1, |p, q| p.min(q)) } else { scan_rows(&bits, &ends, 0, |p, q| p.max(q)) })
                 }
             }
         };
@@ -124,19 +124,19 @@ impl<'a> Heap<'a> {
             if float {
                 let xs: &mut [f64] = slot_mut(&mut slot).expect("checked writable");
                 match r {
-                    Red::Add => scan_rows_in_place(xs, &ends, |p, q| p + q),
-                    Red::Mul => scan_rows_in_place(xs, &ends, |p, q| p * q),
-                    Red::Min => scan_rows_in_place(xs, &ends, |p, q| if key(q) < key(p) { q } else { p }),
-                    Red::Max => scan_rows_in_place(xs, &ends, |p, q| if key(q) > key(p) { q } else { p }),
+                    Red::Add => scan_rows_in_place(xs, &ends, 0.0, |p, q| canon(p + q)),
+                    Red::Mul => scan_rows_in_place(xs, &ends, 1.0, |p, q| canon(p * q)),
+                    Red::Min => scan_rows_in_place(xs, &ends, f64::from_bits(0x7fff_ffff_ffff_ffff), |p, q| if key(q) < key(p) { q } else { p }),
+                    Red::Max => scan_rows_in_place(xs, &ends, f64::from_bits(u64::MAX), |p, q| if key(q) > key(p) { q } else { p }),
                     Red::All | Red::Any => unreachable!(),
                 }
             } else {
                 let xs: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
                 match r {
-                    Red::Add => scan_rows_in_place(xs, &ends, |p, q| p.wrapping_add(q)),
-                    Red::Mul => scan_rows_in_place(xs, &ends, |p, q| p.wrapping_mul(q)),
-                    Red::Min => scan_rows_in_place(xs, &ends, |p, q| p.min(q)),
-                    Red::Max => scan_rows_in_place(xs, &ends, |p, q| p.max(q)),
+                    Red::Add => scan_rows_in_place(xs, &ends, 0, |p, q| p.wrapping_add(q)),
+                    Red::Mul => scan_rows_in_place(xs, &ends, 1, |p, q| p.wrapping_mul(q)),
+                    Red::Min => scan_rows_in_place(xs, &ends, i64::MAX, |p, q| p.min(q)),
+                    Red::Max => scan_rows_in_place(xs, &ends, i64::MIN, |p, q| p.max(q)),
                     Red::All | Red::Any => unreachable!(),
                 }
             }
@@ -239,28 +239,23 @@ fn per_row<T, U>(xs: &[T], ends: &Ends, f: impl Fn(&[T]) -> U) -> Vec<U> {
 
 /// [`scan_rows`] written over `xs` itself. The running value stays in a register: reading it
 /// back from the element just written measured up to three times slower on long rows.
-fn scan_rows_in_place<T: Copy>(xs: &mut [T], ends: &Ends, f: impl Fn(T, T) -> T) {
+fn scan_rows_in_place<T: Copy>(xs: &mut [T], ends: &Ends, id: T, f: impl Fn(T, T) -> T) {
     let mut a = 0;
     for z in ends.iter() {
-        if a < z {
-            let mut acc = xs[a];
-            for x in &mut xs[a + 1..z] { acc = f(acc, *x); *x = acc; }
-        }
+        let mut acc = id;
+        for x in &mut xs[a..z] { acc = f(acc, *x); *x = acc; }
         a = z;
     }
 }
 
-/// Each row's inclusive prefix fold of `xs` by `f`: a row's first element, then `f` of the
-/// running value and each next element.
-fn scan_rows<T: Copy>(xs: &[T], ends: &Ends, f: impl Fn(T, T) -> T) -> Vec<T> {
+/// Each row's inclusive prefix fold of `xs` by `f`, from `id` in every row, as corgi folds: for
+/// floats `0.0 + x` is not always `x` (a negative zero, a NaN), so the identity is applied too.
+fn scan_rows<T: Copy>(xs: &[T], ends: &Ends, id: T, f: impl Fn(T, T) -> T) -> Vec<T> {
     let mut out = Vec::with_capacity(xs.len());
     let mut a = 0;
     for z in ends.iter() {
-        if a < z {
-            let mut acc = xs[a];
-            out.push(acc);
-            for &q in &xs[a + 1..z] { acc = f(acc, q); out.push(acc); }
-        }
+        let mut acc = id;
+        for &q in &xs[a..z] { acc = f(acc, q); out.push(acc); }
         a = z;
     }
     out
