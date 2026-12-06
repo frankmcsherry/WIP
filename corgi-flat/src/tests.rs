@@ -1106,7 +1106,9 @@ mod sort_random {
     mod review {
         use super::{picks, Rng, Sh};
         use crate::col::{key, Affine, ColData, ColRef};
-        use crate::heap::{Heap, NodeKind, TagsIn, MISS, NONE, V};
+        use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
+        use crate::kernels::order::Run;
+        use crate::kernels::rows::Red;
 
         /// A row as plain Rust, ordered structurally by the derived `Ord`.
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1256,6 +1258,174 @@ mod sort_random {
                         if val(&h, s.id(), q) == expect[i] { assert_eq!(hq, hc[i], "case {case} {sh:?}: a source row and its gathered copy hash differently"); }
                     } }
                 }
+            }
+        }
+
+        /// Row ends: `rows` rows over `n` elements, some of them empty.
+        fn cuts(r: &mut Rng, n: usize, rows: usize) -> Vec<usize> {
+            let mut e: Vec<usize> = (1..rows).map(|_| r.below(n as u64 + 1) as usize).collect();
+            e.sort_unstable();
+            e.push(n);
+            e
+        }
+
+        /// The rows of `v` at `ps` (a miss reads as the default), sorted, as a route or a copy,
+        /// sometimes through one more route; `ps` is left in the sorted order.
+        fn sorted_rows(h: &mut Heap, r: &mut Rng, v: &V, ps: &mut [usize]) -> V {
+            ps.sort_by_key(|&p| val(h, v.id(), p));
+            let k = ps.len();
+            let g = if r.below(2) == 0 { h.gather(&[v], &vec![0; k], ps) } else { h.gather_copy(&[v], &vec![0; k], ps) };
+            if r.below(3) == 0 { routed(h, r, g, k) } else { g }
+        }
+
+        /// A list of `v`'s rows at `ps` over the row ends `ends`, each row sorted when `sort` is
+        /// set, sometimes read through a route; and its rows in the model.
+        fn list_of(h: &mut Heap, r: &mut Rng, v: &V, ps: &mut [usize], ends: &[usize], sort: bool) -> (V, Vec<Vec<Val>>) {
+            let mut a = 0;
+            let mut rows = Vec::with_capacity(ends.len());
+            for &z in ends {
+                if sort { ps[a..z].sort_by_key(|&p| val(h, v.id(), p)); }
+                rows.push(ps[a..z].iter().map(|&p| val(h, v.id(), p)).collect());
+                a = z;
+            }
+            let k = ps.len();
+            let el = if r.below(2) == 0 { h.gather(&[v], &vec![0; k], ps) } else { h.gather_copy(&[v], &vec![0; k], ps) };
+            let l = h.list_with(ends.to_vec(), el);
+            (if r.below(3) == 0 { routed(h, r, l, ends.len()) } else { l }, rows)
+        }
+
+        /// The maximal runs of two sorted sequences, as survey reports them.
+        fn runs_of(a: &[Val], b: &[Val]) -> Vec<Run> {
+            let (mut i, mut j, mut out) = (0, 0, Vec::new());
+            while i < a.len() || j < b.len() {
+                let (si, sj) = (i, j);
+                if j == b.len() || (i < a.len() && a[i] < b[j]) {
+                    while i < a.len() && (j == b.len() || a[i] < b[j]) { i += 1; }
+                    out.push(Run::A(si, i));
+                } else if i == a.len() || b[j] < a[i] {
+                    while j < b.len() && (i == a.len() || b[j] < a[i]) { j += 1; }
+                    out.push(Run::B(sj, j));
+                } else {
+                    let x = a[i].clone();
+                    while i < a.len() && a[i] == x { i += 1; }
+                    while j < b.len() && b[j] == x { j += 1; }
+                    out.push(Run::Both(si, i, sj, j));
+                }
+            }
+            out
+        }
+
+        /// Sort within segments, sort_limit, survey, find and scatter against the model, over
+        /// values with routes and misses at every level and leaves at every storage (from the
+        /// December 5 review). `REVIEW_CASES` sets the number of cases.
+        #[test]
+        fn review_order_kernels_agree_with_model() {
+            let mut r = Rng(0x0dde_7e57_5eed_2026);
+            let cases: usize = std::env::var("REVIEW_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(12000);
+            for case in 0..cases {
+                let sh = shape(&mut r, 3);
+                let n = 1 + r.below(25) as usize;
+                let mut h = Heap::new();
+                let v = value(&mut h, &mut r, &sh, n);
+                let rows: Vec<Val> = (0..n).map(|i| val(&h, v.id(), i)).collect();
+                let ctx = format!("case {case} {sh:?} n {n}");
+
+                // Sort within segments: the stable order of each segment, and where its runs start.
+                let segs = 1 + r.below(3) as usize;
+                let ends = cuts(&mut r, n, segs);
+                let ends_i: Vec<i64> = ends.iter().map(|&z| z as i64).collect();
+                let (perm, starts) = h.sort_rows(&v, Ends::Col(&ends_i));
+                let (mut ep, mut es, mut a) = (Vec::new(), Vec::new(), 0);
+                for &z in &ends {
+                    let mut s: Vec<usize> = (a..z).collect();
+                    s.sort_by(|&i, &j| rows[i].cmp(&rows[j]));
+                    for q in 0..s.len() { es.push(q == 0 || rows[s[q]] != rows[s[q - 1]]); }
+                    ep.extend(s);
+                    a = z;
+                }
+                assert_eq!(perm, ep, "{ctx}: sort_rows over {ends:?}, the permutation");
+                assert_eq!(starts, es, "{ctx}: sort_rows over {ends:?}, the run starts");
+
+                // Sort limit: each row's first k elements in order.
+                let k = r.below(5) as usize;
+                let lr = 1 + r.below(4) as usize;
+                let mut ps = { let k = r.below(20) as usize; picks(&mut r, k, n) };
+                let le = cuts(&mut r, ps.len(), lr);
+                let (x, model) = list_of(&mut h, &mut r, &v, &mut ps, &le, false);
+                let out = h.sort_limit(x, k);
+                for (i, m) in model.iter().enumerate() {
+                    let mut m = m.clone();
+                    m.sort();
+                    m.truncate(k);
+                    assert_eq!(val(&h, out.id(), i), Val::L(m), "{ctx}: sort_limit {k}, row {i}");
+                }
+                h.release(out);
+
+                // Survey: two sorted selections of the rows.
+                let (mut pa, mut pb) = ({ let k = r.below(20) as usize; picks(&mut r, k, n) }, { let k = r.below(20) as usize; picks(&mut r, k, n) });
+                let sa = sorted_rows(&mut h, &mut r, &v, &mut pa);
+                let sb = sorted_rows(&mut h, &mut r, &v, &mut pb);
+                let (ma, mb): (Vec<Val>, Vec<Val>) = (pa.iter().map(|&p| val(&h, v.id(), p)).collect(), pb.iter().map(|&p| val(&h, v.id(), p)).collect());
+                assert_eq!(h.survey(&sa, &sb), runs_of(&ma, &mb), "{ctx}: survey of {ma:?} and {mb:?}");
+                h.release(sa);
+                h.release(sb);
+
+                // Find: each needle's equal range in its row of a sorted haystack.
+                let fr = 1 + r.below(4) as usize;
+                let mut ph = { let k = r.below(20) as usize; picks(&mut r, k, n) };
+                let he = cuts(&mut r, ph.len(), fr);
+                let (hay, hm) = list_of(&mut h, &mut r, &v, &mut ph, &he, true);
+                let mut pn = { let k = r.below(12) as usize; picks(&mut r, k, n) };
+                let ne = cuts(&mut r, pn.len(), fr);
+                let (nds, nm) = list_of(&mut h, &mut r, &v, &mut pn, &ne, false);
+                let x = h.prod([nds, hay]);
+                let out = h.find(x);
+                for i in 0..fr {
+                    let exp = nm[i].iter().map(|x| {
+                        let lo = hm[i].iter().filter(|y| *y < x).count() as i64;
+                        let hi = hm[i].iter().filter(|y| *y <= x).count() as i64;
+                        Val::T(vec![Val::I(lo), Val::I(hi)])
+                    }).collect();
+                    assert_eq!(val(&h, out.id(), i), Val::L(exp), "{ctx}: find, row {i}: needles {:?} in {:?}", nm[i], hm[i]);
+                }
+                h.release(out);
+
+                // Scatter: each row's distinct keys in the order they first occur, with their totals.
+                let sr = 1 + r.below(4) as usize;
+                let mut pk = { let k = r.below(20) as usize; picks(&mut r, k, n) };
+                let se = cuts(&mut r, pk.len(), sr);
+                let (keys, km) = list_of(&mut h, &mut r, &v, &mut pk, &se, false);
+                let m = pk.len();
+                let fields = 1 + r.below(2) as usize;
+                let vals: Vec<Vec<i64>> = (0..fields).map(|_| (0..m).map(|_| r.below(9) as i64 - 4).collect()).collect();
+                let leaves: Vec<V> = vals.iter().map(|c| h.leaf(ColData::i64(c.clone()))).collect();
+                let vv = if fields == 1 { leaves.into_iter().next().unwrap() } else { h.prod(leaves) };
+                let vl = h.list_with(se.clone(), vv);
+                let (red, f): (Red, fn(i64, i64) -> i64) = match r.below(3) {
+                    0 => (Red::Add, |a, b| a + b),
+                    1 => (Red::Min, |a, b| a.min(b)),
+                    _ => (Red::Max, |a, b| a.max(b)),
+                };
+                let x = h.prod([keys, vl]);
+                let out = h.scatter(x, red);
+                let mut a = 0;
+                for (i, row) in km.iter().enumerate() {
+                    let mut groups: Vec<(Val, Vec<i64>)> = Vec::new();
+                    for (q, key) in row.iter().enumerate() {
+                        let e: Vec<i64> = vals.iter().map(|c| c[a + q]).collect();
+                        match groups.iter_mut().find(|g| g.0 == *key) {
+                            Some(g) => for (t, x) in g.1.iter_mut().zip(&e) { *t = f(*t, *x); },
+                            None => groups.push((key.clone(), e)),
+                        }
+                    }
+                    a += row.len();
+                    let exp = groups.into_iter().map(|(key, t)| {
+                        let total = if fields == 1 { Val::I(t[0]) } else { Val::T(t.into_iter().map(Val::I).collect()) };
+                        Val::T(vec![key, total])
+                    }).collect();
+                    assert_eq!(val(&h, out.id(), i), Val::L(exp), "{ctx}: scatter {red:?}, row {i}: keys {row:?}");
+                }
+                h.release(out);
             }
         }
 

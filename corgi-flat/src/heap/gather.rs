@@ -138,7 +138,7 @@ impl<'a> Heap<'a> {
                 per_source(ids.len(), Ends::Col(&[]), |i| self.ends(ids[i]), |views| {
                     let mut acc = 0i64;
                     for i in 0..tags.len() {
-                        let (a, z) = (starts[i], starts[i] + lens.at(i));
+                        let a = starts[i];
                         let e = views[tags[i]];
                         if misses && a >= self.hdrs[ids[tags[i]]].rows {
                             // A missed row: no elements.
@@ -147,6 +147,8 @@ impl<'a> Heap<'a> {
                             el.push(0);
                             continue;
                         }
+                        // After the test for a miss, whose start may be `usize::MAX`.
+                        let z = a + lens.at(i);
                         let (ra, rz) = if a == z { (0, 0) } else { (e.start(a), e.end(z - 1)) };
                         if !uniform {
                             let shift = acc - ra as i64;

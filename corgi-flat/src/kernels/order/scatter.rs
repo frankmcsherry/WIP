@@ -138,7 +138,8 @@ fn number_by_hash(hashes: &[u64], ends: &[usize]) -> Groups {
             let mut s = (h >> (64 - bits)) as usize;
             while table[s].1 != 0 && table[s].0 != h { s = (s + 1) & mask; }
             let new = table[s].1 == 0;
-            let grp = std::hint::select_unpredictable(new, base + nu, table[s].1 - 1);
+            // Both sides are computed: for an empty slot the seen group is `0 - 1`, and not taken.
+            let grp = std::hint::select_unpredictable(new, base + nu, table[s].1.wrapping_sub(1));
             of[e] = grp;
             table[s] = (h, grp + 1);
             first[nf] = e;
