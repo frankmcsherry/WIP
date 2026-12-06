@@ -688,6 +688,45 @@ mod eval_tests {
         b.finish(o)
     }
 
+    /// A fold and a scan over a routed list (rows that share base rows, and misses) read the base
+    /// list in place: the route is still a route afterwards, as `cap_list` leaves it for a list
+    /// shared by every row.
+    #[test]
+    fn fold_reads_a_routed_list_in_place() {
+        // `(s, xs) foldscan ((acc, x) -> ((acc, x) add, (acc, x) add))`: running sums.
+        let scan = {
+            let mut body = Builder::default();
+            let p = body.input();
+            let s = body.op(WiseOp::Bin(Bin::Add), p);
+            let o = body.tuple(&[s, s]);
+            let body = body.finish(o);
+            let mut b = Builder::default();
+            let i = b.input();
+            let o = b.op(Op::FoldScan(body), i);
+            b.finish(o)
+        };
+        for prog in [fold_sum(), scan] {
+            let mut h = Heap::new();
+            let base = list(&mut h, &[&[1, 2, 3], &[], &[10, 20]]);
+            // Rows: base rows 0, 2, a miss, 0, 1, 2.
+            let routed = h.gather_rows(&base, &[0, 2, usize::MAX, 0, 1, 2]);
+            assert!(matches!(h.header(&routed).kind, crate::heap::NodeKind::Select { .. }), "the list is a route");
+            let held = h.share(&routed);
+            let seed = h.leaf(ColData::i64(vec![100, 200, 300, 400, 500, 600]));
+            let v = h.prod([seed, routed]);
+            let out = eval(&mut h, &prog, v);
+            assert!(matches!(h.header(&held).kind, crate::heap::NodeKind::Select { .. }), "the fold resolved the route");
+            match h.plain(&out) {
+                Plain::Ints(s) => assert_eq!(s, vec![106, 230, 300, 406, 500, 630]),
+                Plain::Tuple(f) => {
+                    assert_eq!(f[0], Plain::Ints(vec![106, 230, 300, 406, 500, 630]));
+                    assert_eq!(f[1], Plain::List(vec![3, 5, 5, 8, 8, 10], Box::new(Plain::Ints(vec![101, 103, 106, 210, 230, 401, 403, 406, 610, 630]))));
+                }
+                p => panic!("unexpected {p:?}"),
+            }
+        }
+    }
+
     #[test]
     fn fold_rows_of_different_lengths() {
         let mut h = Heap::new();

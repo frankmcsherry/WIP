@@ -2,7 +2,8 @@
 //! whole element column, a `match` once per lane of a sum, and `fold` and `foldscan` once per
 //! round: the round engine, [`Heap::fold_core`].
 
-use crate::heap::{Heap, Lens, NodeKind, V};
+use crate::heap::path::Path;
+use crate::heap::{Heap, Lens, NodeKind, MISS, V};
 
 impl<'a> Heap<'a> {
     /// A list with `f` applied to its elements, consuming the list. `f` runs once, on the whole
@@ -67,12 +68,28 @@ impl<'a> Heap<'a> {
     }
 
     fn fold_core(&mut self, seed: V, list: V, emit: bool, mut body: impl FnMut(&mut Self, V) -> V) -> (V, Option<V>) {
-        self.flat(&list);
-        let NodeKind::List { elems, .. } = self.hdrs[list.0].kind else { panic!("fold of a non-list") };
+        // The list read in place: a routed list through its positions, each row's elements a
+        // range of the base list's (a miss, the empty row). Rows routed to one base row share its
+        // elements, as `cap_list` makes them, and nothing is copied.
         let rows = self.hdrs[list.0].rows;
-        let (mut starts, mut row_lens) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
-        let mut lo = 0;
-        for e in self.ends(list.0).iter() { starts.push(lo); row_lens.push(e - lo); lo = e; }
+        let (elems, starts, row_lens) = {
+            let (bl, bp) = self.through(list.0, &Path::top());
+            let NodeKind::List { elems, .. } = self.hdrs[bl].kind else { panic!("fold of a non-list") };
+            let be = self.ends(bl);
+            let (mut starts, mut row_lens) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+            for b in bp.map(&(0..rows).collect::<Vec<_>>()) {
+                let (a, z) = if b == MISS { (0, 0) } else { (be.start(b), be.end(b)) };
+                starts.push(a);
+                row_lens.push(z - a);
+            }
+            (elems, starts, row_lens)
+        };
+        // The outputs of a scan take the list's row lengths, without resolving its route.
+        let out_ends = |h: &mut Self, g: V| -> V {
+            let mut acc = 0;
+            let ends = row_lens.iter().map(|&l| { acc += l; acc }).collect();
+            h.list_with(ends, g)
+        };
         // Rank: longest first, ties in row order.
         let in_order = row_lens.windows(2).all(|w| w[0] >= w[1]);
         let order: Vec<usize> = if in_order { (0..rows).collect() } else {
@@ -93,7 +110,7 @@ impl<'a> Heap<'a> {
                 let out = body(self, p);
                 let (s, r) = self.unpair(out);
                 self.release(s);
-                self.list_like(list.0, r)
+                out_ends(self, r)
             });
             self.release(list);
             return (seed, outs);
@@ -150,7 +167,7 @@ impl<'a> Heap<'a> {
             }
             let refs: Vec<&V> = chunks.iter().collect();
             let g = self.gather_copy(&refs, &tags, &offs);
-            self.list_like(list.0, g)
+            out_ends(self, g)
         });
         self.release(list);
         for c in chunks { self.release(c); }
