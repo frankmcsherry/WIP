@@ -27,9 +27,11 @@ impl Plain {
                 let mut rank = vec![0; tags.len()];
                 let mut seen = vec![0; lanes.len()];
                 for (i, &t) in tags.iter().enumerate() { rank[i] = seen[t]; seen[t] += 1; }
-                let picked: Vec<usize> = at.iter().map(|&i| tags[i]).collect();
+                // A miss is the default: lane 0, at its default.
+                let tag = |i: usize| tags.get(i).copied().unwrap_or(0);
+                let picked: Vec<usize> = at.iter().map(|&i| tag(i)).collect();
                 let lanes = (0..lanes.len()).map(|l| {
-                    let offs: Vec<usize> = at.iter().filter(|&&i| tags[i] == l).map(|&i| rank[i]).collect();
+                    let offs: Vec<usize> = at.iter().filter(|&&i| tag(i) == l).map(|&i| rank.get(i).copied().unwrap_or(usize::MAX)).collect();
                     lanes[l].pick(&offs)
                 }).collect();
                 Plain::Sum(picked, lanes)
@@ -51,7 +53,8 @@ impl Plain {
 }
 
 impl<'a> Heap<'a> {
-    /// The whole value as plain vectors, for comparing results.
+    /// The whole value as plain vectors, for comparing results. A route is read by reading its
+    /// whole base and picking from it, so `flat_all` first when the base may be large.
     pub fn plain(&self, v: &V) -> Plain { self.plain_of(v.0) }
 
     fn plain_of(&self, n: usize) -> Plain {

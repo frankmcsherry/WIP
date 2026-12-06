@@ -1,10 +1,11 @@
 //! Routes: a node that names rows of another node instead of holding them
 //! ([`NodeKind::Select`]). A gather from one non-leaf source makes one; ops that do not look
-//! through routes resolve them in place with [`Heap::flat`], which is a gather.
+//! through routes resolve them in place with [`Heap::flat`], one level deep: leaves are copied,
+//! and everything else becomes a route.
 
-use crate::col::{ColData, ColRef, Kind};
+use crate::col::{Affine, ColData, ColRef, Kind};
 use crate::with_ints;
-use crate::heap::{Ends, Header, Heap, Lens, NodeKind, Slot, NONE, V};
+use crate::heap::{Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
 
 impl<'a> Heap<'a> {
     /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
@@ -13,7 +14,8 @@ impl<'a> Heap<'a> {
         match self.hdrs[v.0].kind { NodeKind::Select { base, positions } => Some((base, positions)), _ => None }
     }
 
-    /// Make `v` a plain node, resolving a route into a copy of the rows it names. The copy
+    /// Make `v` a plain node, resolving a route into the rows it names, one level deep (see
+    /// `one_level`): leaves are copied, and what is below a non-leaf stays routed. The result
     /// replaces the route's header in place, so every holder of `v` sees it and later reads
     /// do not resolve again. Ops that do not look through routes call this first.
     pub fn flat(&mut self, v: &V) { self.flat_node(v.0) }
@@ -36,12 +38,76 @@ impl<'a> Heap<'a> {
     pub(crate) fn flat_node(&mut self, n: usize) {
         let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
         let offs = self.positions_of(positions);
-        let m = self.gather_runs(&[base], &vec![0; offs.len()], &offs, Lens::All(1));
+        let m = match self.one_level(base, positions, &offs) {
+            Some(m) => m,
+            None => self.gather_runs(&[base], &vec![0; offs.len()], &offs, Lens::All(1)),
+        };
         // The copy's header moves into the route's slot; its own slot is left unreachable.
         self.hdrs[n].kind = self.hdrs[m].kind;
         self.hdrs[m] = Header { rows: 0, refs: 0, kind: NodeKind::Prod { start: 0, n: 0 } };
         self.release_node(base);
         self.release_node(positions);
+    }
+
+    /// The rows a route names, resolved one level: a product's fields, a list's elements and a
+    /// sum's lanes become routes into the base's, unless they are leaves, which are copied.
+    /// So resolving never copies what lies below a non-leaf, which may be large and shared.
+    /// `None` for a leaf, or a list of leaves, which [`Heap::gather_runs`] copies by spans.
+    fn one_level(&mut self, base: usize, positions: usize, offs: &[usize]) -> Option<usize> {
+        let rows = offs.len();
+        match self.hdrs[base].kind {
+            NodeKind::Prod { start, n } => {
+                // Every field that is not a leaf shares `positions`.
+                let kids: Vec<usize> = (start..start + n).map(|i| self.kids[i]).collect();
+                let out: Vec<usize> = kids.into_iter().map(|k| self.route(k, positions)).collect();
+                let (start, n) = self.push_kids(out);
+                Some(self.push(rows, NodeKind::Prod { start, n }))
+            }
+            NodeKind::List { elems, .. } if !matches!(self.hdrs[elems].kind, NodeKind::Leaf { .. }) => {
+                // A miss is an empty row.
+                let be = self.ends(base);
+                let (mut ends, mut at, mut acc) = (Vec::with_capacity(rows), Vec::new(), 0);
+                for &p in offs {
+                    let (a, z) = be.span(p);
+                    at.extend(a as i64..z as i64);
+                    acc += z - a;
+                    ends.push(acc);
+                }
+                let pos = self.push_leaf_i64(at);
+                let e = self.route(elems, pos);
+                self.release_node(pos);
+                Some(self.list_with(ends, V(e)).0)
+            }
+            NodeKind::Sum { start, n, .. } => {
+                // Each row's lane and offset; a miss is lane 0 at a miss, which reads its default.
+                let (lane_of, within) = self.lanes_of(base, offs);
+                let mut picks: Vec<Vec<i64>> = vec![Vec::new(); n];
+                let mut new_offs = Vec::with_capacity(rows);
+                for (&l, &w) in lane_of.iter().zip(&within) {
+                    new_offs.push(picks[l].len() as i64);
+                    picks[l].push(if w == MISS { -1 } else { w as i64 });
+                }
+                let one_lane = (0..n).find(|&l| picks[l].len() == rows);
+                let lanes: Vec<usize> = (start..start + n).map(|i| self.kids[i]).collect();
+                let mut out = Vec::with_capacity(n);
+                for (l, p) in lanes.into_iter().zip(picks) {
+                    let pos = self.push_leaf_i64(p);
+                    out.push(self.route(l, pos));
+                    self.release_node(pos);
+                }
+                // Every row in one lane is a constant tag, at the row numbers, as a gather makes it.
+                let (t, o) = match one_lane {
+                    Some(l) => (self.push_affine(Affine::constant(l as i64, rows)), self.push_affine(Affine::iota(rows))),
+                    None => (
+                        self.push_col(Slot::Local(ColData::u8(lane_of.iter().map(|&l| l as u8).collect()))),
+                        self.push_col(Slot::Local(ColData::i64(new_offs))),
+                    ),
+                };
+                let (start, n) = self.push_kids(out);
+                Some(self.push(rows, NodeKind::Sum { tags: t, offs: o, start, n, in_order: true }))
+            }
+            _ => None,
+        }
     }
 
     /// Rows `positions` of node `base`, as a new node (count 1): a route, or for a leaf a copy.

@@ -306,6 +306,11 @@ impl<'a> Heap<'a> {
         let mut lanes = Vec::with_capacity(n);
         for rows in &rows_of { lanes.push(self.gather_rows(&data, rows)); }
         self.release(data);
+        // Every row in one lane is a constant tag, as a gather makes it, so that `unwrap` and
+        // others read the lane as it is.
+        if let Some(l) = (0..n).find(|&l| rows_of[l].len() == t.len()) {
+            return self.sum(TagsIn::Const { tag: l, rows: t.len() }, lanes);
+        }
         self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs }, lanes)
     }
 
