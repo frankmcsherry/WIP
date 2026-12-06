@@ -420,6 +420,10 @@ impl<'a> Heap<'a> {
         ok && (0..lanes).all(|l| self.hdrs[self.kids[start + l]].rows == next[l])
     }
 
+    /// The shape of `v` read from its headers in place, for the ops' shape rules: no tree is
+    /// built, so a rule costs a few header reads on every call.
+    pub fn sh(&self, v: &V) -> Sh<'_> { Sh { hdrs: &self.hdrs, kids: &self.kids, n: v.0 } }
+
     /// The shape of `v`, read from its headers: a route has its base's shape.
     pub fn shape(&self, v: &V) -> Shape { self.shape_of(v.0) }
 
@@ -659,6 +663,90 @@ impl<'a> Heap<'a> {
         self.crefs.clear();
         self.hdrs.clear();
         self.kids.clear();
+    }
+}
+
+/// A value's shape, read from the arena's headers in place (see [`Heap::sh`]). A route reads as
+/// its base.
+#[derive(Clone, Copy)]
+pub struct Sh<'h> {
+    hdrs: &'h [Header],
+    kids: &'h [usize],
+    n: usize,
+}
+
+impl<'h> Sh<'h> {
+    fn at(self, n: usize) -> Sh<'h> { Sh { n, ..self } }
+    fn kind(self) -> NodeKind {
+        match self.hdrs[self.n].kind { NodeKind::Select { base, .. } => self.at(base).kind(), k => k }
+    }
+    /// A list's elements.
+    pub fn elem(self) -> Option<Sh<'h>> { if let NodeKind::List { elems, .. } = self.kind() { Some(self.at(elems)) } else { None } }
+    /// A product's number of fields.
+    pub fn arity(self) -> Option<usize> { if let NodeKind::Prod { n, .. } = self.kind() { Some(n) } else { None } }
+    /// Whether this is a product of exactly `n` fields.
+    pub fn is_prod_of(self, n: usize) -> bool { self.arity() == Some(n) }
+    /// Field `i` of a product (which must have it).
+    pub fn field(self, i: usize) -> Sh<'h> {
+        let NodeKind::Prod { start, n } = self.kind() else { panic!("field of a non-product") };
+        assert!(i < n);
+        self.at(self.kids[start + i])
+    }
+    /// A sum's number of lanes.
+    pub fn lanes(self) -> Option<usize> { if let NodeKind::Sum { n, .. } = self.kind() { Some(n) } else { None } }
+    /// Lane `i` of a sum (which must have it).
+    pub fn lane(self, i: usize) -> Sh<'h> {
+        let NodeKind::Sum { start, .. } = self.kind() else { panic!("lane of a non-sum") };
+        self.at(self.kids[start + i])
+    }
+    /// A leaf's storage.
+    pub fn leaf(self) -> Option<Kind> { if let NodeKind::Leaf { kind, .. } = self.kind() { Some(kind) } else { None } }
+    /// An integer leaf (`Int`), of either width.
+    pub fn is_int(self) -> bool { self.leaf().is_some_and(Kind::is_int) }
+    /// Whether two shapes are the same type (see [`Shape::same_type`]).
+    pub fn same_type(self, o: Sh<'_>) -> bool {
+        match (self.kind(), o.kind()) {
+            (NodeKind::Leaf { kind: a, .. }, NodeKind::Leaf { kind: b, .. }) => a.is_int() == b.is_int(),
+            (NodeKind::Prod { n: a, .. }, NodeKind::Prod { n: b, .. }) => a == b && (0..a).all(|i| self.field(i).same_type(o.field(i))),
+            (NodeKind::Sum { n: a, .. }, NodeKind::Sum { n: b, .. }) => a == b && (0..a).all(|i| self.lane(i).same_type(o.lane(i))),
+            (NodeKind::List { elems: a, .. }, NodeKind::List { elems: b, .. }) => self.at(a).same_type(o.at(b)),
+            _ => false,
+        }
+    }
+    /// Whether the shape is `s`'s type.
+    pub fn is_type(self, s: &Shape) -> bool {
+        match (self.kind(), s) {
+            (NodeKind::Leaf { kind, .. }, Shape::Leaf(k)) => kind.is_int() == k.is_int(),
+            (NodeKind::Prod { n, .. }, Shape::Prod(fs)) => n == fs.len() && fs.iter().enumerate().all(|(i, f)| self.field(i).is_type(f)),
+            (NodeKind::Sum { n, .. }, Shape::Sum(ls)) => n == ls.len() && ls.iter().enumerate().all(|(i, l)| self.lane(i).is_type(l)),
+            (NodeKind::List { elems, .. }, Shape::List(e)) => self.at(elems).is_type(e),
+            _ => false,
+        }
+    }
+    /// The shape as a tree, for a message.
+    pub fn shape(self) -> Shape {
+        match self.kind() {
+            NodeKind::Leaf { kind, .. } => Shape::Leaf(kind),
+            NodeKind::Prod { n, .. } => Shape::Prod((0..n).map(|i| self.field(i).shape()).collect()),
+            NodeKind::Sum { n, .. } => Shape::Sum((0..n).map(|i| self.lane(i).shape()).collect()),
+            NodeKind::List { elems, .. } => Shape::List(Box::new(self.at(elems).shape())),
+            NodeKind::Select { .. } => unreachable!("a route reads as its base"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Sh<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self.shape()) }
+}
+
+/// A shape error: an operand of the wrong kind or structure. It is what typing a program reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeError(pub String);
+
+impl TypeError {
+    /// `who` expected `what` and was given a value of shape `got`.
+    pub fn expected<T>(who: &str, what: &str, got: impl std::fmt::Debug) -> Result<T, TypeError> {
+        Err(TypeError(format!("{who}: expected {what}, got {got:?}")))
     }
 }
 

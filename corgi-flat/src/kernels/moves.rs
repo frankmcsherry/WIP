@@ -23,6 +23,40 @@ pub enum MoveOp {
 }
 
 impl<'a> Heap<'a> {
+    /// The shape rule of each op, read from the operand's headers (see `check_wise`).
+    pub fn check_move(&self, op: &MoveOp, x: &V) -> Result<(), crate::heap::TypeError> {
+        use crate::heap::{Sh, TypeError as E};
+        let s = self.sh(x);
+        let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
+        let pair = s.is_prod_of(2);
+        // Positions: any shape whose leaves are integers.
+        fn positions(p: Sh) -> bool {
+            if let Some(k) = p.leaf() { return k.is_int(); }
+            if let Some(e) = p.elem() { return positions(e); }
+            if let Some(n) = p.arity() { return (0..n).all(|i| positions(p.field(i))); }
+            p.lanes().is_some_and(|n| (0..n).all(|i| positions(p.lane(i))))
+        }
+        match op {
+            MoveOp::Filter => ok(s.elem().is_some_and(|e| e.is_prod_of(2) && e.field(0).is_int()), "filter", "a list of (Int mask, X)"),
+            MoveOp::Append => ok(
+                s.arity().is_some_and(|n| n > 0 && s.field(0).elem().is_some_and(|e0| (0..n).all(|i| s.field(i).elem().is_some_and(|e| e.same_type(e0))))),
+                "append", "a product of lists of one type"),
+            MoveOp::CapList => ok(pair && s.field(1).elem().is_some(), "cap_list", "(X, List<Y>)"),
+            MoveOp::CapSum => ok(pair && s.field(1).lanes().is_some(), "cap_sum", "(X, Sum)"),
+            MoveOp::Gather => ok(pair && positions(s.field(0)) && s.field(1).elem().is_some(), "gather", "(integer positions, List<T>)"),
+            MoveOp::GatherRange => ok(
+                pair && s.field(0).is_prod_of(2) && s.field(0).field(0).is_int() && s.field(0).field(1).is_int() && s.field(1).elem().is_some(),
+                "gather", "((Int, Int), List<T>)"),
+            MoveOp::Branch(n) => {
+                if *n == 0 || *n > 256 { return Err(E(format!("branch: {n} lanes"))); }
+                ok(pair && s.field(1).is_int(), "branch", "(X, Int tags)")
+            }
+            MoveOp::Unwrap => ok(s.lanes().is_some_and(|n| n > 0 && (0..n).all(|i| s.lane(i).same_type(s.lane(0)))), "unwrap", "a sum whose lanes have one type"),
+        }
+    }
+}
+
+impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
     pub fn apply_move(&mut self, op: &MoveOp, x: V) -> V {
         match op {

@@ -8,7 +8,7 @@ use crate::col::{Affine, ColData};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use crate::kernels::wise::TypeError;
+use crate::heap::TypeError;
 use crate::heap::{Const, Heap, V};
 use crate::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
@@ -44,6 +44,37 @@ pub enum Op {
     MapSum(Vec<(usize, Program)>),
     /// A host kernel, supplied from outside flat (DDIR's `call`).
     Call(Call),
+    /// An ascription: the value is passed on unchanged if its shape fits the pattern, and is a
+    /// shape error otherwise.
+    Check(Pattern),
+}
+
+/// A shape with holes, as an ascription states it (corgi's `Pattern`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pattern {
+    /// Anything.
+    Any,
+    Tuple(Vec<Pattern>),
+    Int,
+    Float,
+    List(Box<Pattern>),
+    Sum(Vec<Pattern>),
+}
+
+impl Pattern {
+    /// Whether `s` fits the pattern; if not, which part of the pattern fails, and on what.
+    pub fn check(&self, s: crate::heap::Sh<'_>) -> Result<(), TypeError> {
+        let fits = match self {
+            Pattern::Any => return Ok(()),
+            Pattern::Tuple(ps) if s.arity() == Some(ps.len()) => return ps.iter().enumerate().try_for_each(|(i, p)| p.check(s.field(i))),
+            Pattern::Sum(ps) if s.lanes() == Some(ps.len()) => return ps.iter().enumerate().try_for_each(|(i, p)| p.check(s.lane(i))),
+            Pattern::List(p) => match s.elem() { Some(e) => return p.check(e), None => false },
+            Pattern::Int => s.is_int(),
+            Pattern::Float => s.leaf().is_some_and(|k| !k.is_int()),
+            _ => false,
+        };
+        if fits { Ok(()) } else { Err(TypeError(format!("the pattern {self:?} does not fit {s:?}"))) }
+    }
 }
 
 /// A host kernel: a function on columns supplied from outside flat, written against the arena's
@@ -239,18 +270,16 @@ impl Eval {
     }
 
     fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> Result<V, TypeError> {
-        // A body's shape error, kept while the kernel that runs the body finishes its walk.
-        let mut failed: Option<TypeError> = None;
-        let mut body = |ev: &mut Self, h: &mut Heap<'_>, p: &Program, v: V| -> V {
-            if failed.is_some() { return v; }
-            match ev.try_run(h, p, v) { Ok(o) => o, Err(e) => { failed = Some(e); h.unit(0) } }
-        };
         let out = match op {
             Op::Id => x,
+            Op::Check(p) => { p.check(h.sh(&x))?; x }
             // `ref` is a semantic no-op: a route over the whole value would only be resolved later.
             Op::Ref => x,
             Op::Clone => { h.flat(&x); x }
-            Op::Field(i) => h.field(x, *i),
+            Op::Field(i) => {
+                if h.sh(&x).arity().is_none_or(|n| *i >= n) { return crate::heap::TypeError::expected("field", &format!("a product of more than {i} fields"), h.sh(&x)); }
+                h.field(x, *i)
+            }
             Op::Lit(c) => {
                 let rows = h.rows(&x);
                 h.release(x);
@@ -269,11 +298,11 @@ impl Eval {
                 out
             }
             Op::Unit => { let rows = h.rows(&x); h.release(x); h.unit(rows) }
-            Op::Shape(op) => h.apply_shape(op, x),
-            Op::Move(op) => h.apply_move(op, x),
+            Op::Shape(op) => { h.check_shape(op, &x)?; h.apply_shape(op, x) }
+            Op::Move(op) => { h.check_move(op, &x)?; h.apply_move(op, x) }
             Op::Wise(op) => { h.check_wise(op, &x)?; h.apply_wise(op, x) }
-            Op::Rows(op) => h.apply_rows(op, x),
-            Op::Order(op) => h.apply_order(op, x),
+            Op::Rows(op) => { h.check_rows(op, &x)?; h.apply_rows(op, x) }
+            Op::Order(op) => { h.check_order(op, &x)?; h.apply_order(op, x) }
             Op::Call(c) => {
                 let rows = h.rows(&x);
                 h.flat_all(&x);
@@ -281,21 +310,24 @@ impl Eval {
                 assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", c.0.name(), h.rows(&out));
                 out
             }
-            Op::Map(p) => h.map_elems(x, |h, e| body(self, h, p, e)),
+            Op::Map(p) => { h.check_body(op, &x)?; return h.map_elems(x, |h, e| self.try_run(h, p, e)) }
             Op::FoldScan(p) => {
+                h.check_body(op, &x)?;
                 let (seed, list) = h.unpair(x);
-                h.fold_scan_rows(seed, list, |h, pair| body(self, h, p, pair))
+                return h.fold_scan_rows(seed, list, |h, pair| self.try_run(h, p, pair));
             }
             Op::MapSum(arms) => {
+                h.check_body(op, &x)?;
                 let lanes: Vec<usize> = arms.iter().map(|(k, _)| *k).collect();
-                h.map_lanes(x, &lanes, |h, i, v| body(self, h, &arms[i].1, v))
+                return h.map_lanes(x, &lanes, |h, i, v| self.try_run(h, &arms[i].1, v));
             }
             Op::Fold(p) => {
+                h.check_body(op, &x)?;
                 let (seed, list) = h.unpair(x);
-                h.fold_rows(seed, list, |h, pair| body(self, h, p, pair))
+                return h.fold_rows(seed, list, |h, pair| self.try_run(h, p, pair));
             }
         };
-        match failed { Some(e) => Err(e), None => Ok(out) }
+        Ok(out)
     }
 }
 

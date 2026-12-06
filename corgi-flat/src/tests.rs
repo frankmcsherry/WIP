@@ -2225,45 +2225,65 @@ fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
     }
 }
 
-/// Typing by running on zero rows, for the ops whose rules are written (`check_wise`): flat's
-/// typer and corgi's agree on which programs are ill-typed, and on the output type of the rest.
-#[test]
-fn wise_ops_type_as_corgi_types_them() {
+/// Typing by running on zero rows, flat's against corgi's: every op word applied to inputs of
+/// many shapes, and ascriptions. They must agree on which programs are ill-typed, and on the
+/// output type of the rest. Not covered: corgi's `Ref` type, which flat does not have (`ref`
+/// then `map` or `sort` is a type error in corgi and not in flat), and host ops.
+mod typing {
     use corgi::Shape as C;
-    let (i, f) = (C::Int, C::Float);
-    let l = |s: C| C::List(Box::new(s));
-    let p = |fs: &[C]| C::Prod(fs.to_vec());
-    let unary_shapes = vec![i.clone(), f.clone(), l(i.clone()), p(&[i.clone(), i.clone()])];
-    let pair_shapes = vec![
-        p(&[i.clone(), i.clone()]), p(&[f.clone(), f.clone()]), p(&[i.clone(), f.clone()]), p(&[f.clone(), i.clone()]),
-        p(&[l(i.clone()), l(i.clone())]), p(&[i.clone(), l(i.clone())]), p(&[p(&[i.clone(), f.clone()]), p(&[i.clone(), f.clone()])]),
-        p(&[p(&[i.clone(), f.clone()]), p(&[f.clone(), i.clone()])]),
-    ];
-    let triple_shapes = vec![
-        p(&[i.clone(), i.clone(), i.clone()]), p(&[i.clone(), f.clone(), f.clone()]), p(&[f.clone(), i.clone(), i.clone()]),
-        p(&[i.clone(), i.clone(), f.clone()]), p(&[i.clone(), l(i.clone()), l(i.clone())]), p(&[l(i.clone()), i.clone(), i.clone()]),
-    ];
-    let unary = ["input neg", "input to_float", "(input, 2) add", "(input, 2.5) mul", "(input, 2) rem", "(input, 2.5) rem",
-        "(input, 3) lt", "(input, 2.5) ge", "(input, 7) and", "input shl_b64 3", "(input, 2) div"];
-    let binary = ["add", "sub", "mul", "div", "rem", "min", "max", "xor", "or", "lt", "eq", "ne"];
-    let mut cases: Vec<(String, C)> = Vec::new();
-    for src in unary { for s in &unary_shapes { cases.push((src.into(), s.clone())); } }
-    for op in binary { for s in &pair_shapes { cases.push((format!("(input.0, input.1) {op}"), s.clone())); } }
-    for s in &triple_shapes { cases.push(("(input.0, input.1, input.2) select".into(), s.clone())); }
-    let (mut agree, mut typed) = (0, 0);
-    for (src, shape) in &cases {
-        let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
-        let want = corgi::shape_of(&g, shape);
-        let prog = crate::bridge::translate(&g).unwrap();
-        let got = crate::eval::Eval::default().shape_of(&prog, &crate::bridge::flat_shape(shape));
-        match (&want, &got) {
-            (Err(_), Err(_)) => {}
-            (Ok(w), Ok(g)) => { assert!(crate::bridge::flat_shape(w).same_type(g), "{src} on {shape}: corgi {w}, flat {g:?}"); typed += 1; }
-            _ => panic!("{src} on {shape}: corgi {want:?}, flat {got:?}"),
-        }
-        agree += 1;
+    use crate::bridge::{flat_shape, translate};
+    use crate::eval::Eval;
+
+    fn shapes() -> Vec<C> {
+        let (i, f) = (C::Int, C::Float);
+        let l = |s: C| C::List(Box::new(s));
+        let p = |fs: &[C]| C::Prod(fs.to_vec());
+        let s = |fs: &[C]| C::Sum(fs.to_vec());
+        vec![
+            i.clone(), f.clone(), l(i.clone()), l(f.clone()), l(l(i.clone())), l(p(&[i.clone(), i.clone()])), l(p(&[i.clone(), f.clone()])),
+            l(p(&[f.clone(), i.clone()])), l(p(&[i.clone(), l(i.clone())])), l(s(&[i.clone(), f.clone()])), l(s(&[i.clone(), i.clone()])),
+            p(&[i.clone(), i.clone()]), p(&[i.clone(), f.clone()]), p(&[f.clone(), f.clone()]), p(&[i.clone(), l(i.clone())]), p(&[f.clone(), l(i.clone())]),
+            p(&[l(i.clone()), l(i.clone())]), p(&[l(i.clone()), l(f.clone())]), p(&[l(i.clone()), i.clone()]), p(&[l(i.clone())]),
+            p(&[l(i.clone()), l(l(i.clone()))]), p(&[l(i.clone()), l(i.clone()), l(i.clone())]), p(&[i.clone(), s(&[i.clone(), f.clone()])]),
+            p(&[p(&[i.clone(), i.clone()]), l(i.clone())]), p(&[p(&[i.clone(), f.clone()]), l(i.clone())]), p(&[l(i.clone()), p(&[i.clone(), i.clone()])]),
+            s(&[i.clone(), f.clone()]), s(&[i.clone(), i.clone()]), s(&[l(i.clone()), l(i.clone())]), p(&[i.clone(), i.clone(), i.clone()]),
+            l(p(&[l(i.clone()), i.clone()])), p(&[l(f.clone()), l(f.clone())]),
+            C::Unit, l(C::Unit), p(&[C::Unit, l(i.clone())]), l(l(f.clone())), l(p(&[f.clone(), f.clone()])), s(&[C::Unit, i.clone()]),
+            p(&[i.clone(), l(f.clone())]), l(p(&[i.clone(), i.clone(), i.clone()])), p(&[l(p(&[i.clone(), i.clone()])), l(p(&[i.clone(), i.clone()]))]),
+        ]
     }
-    eprintln!("wise typing: {agree} cases agree, {typed} well-typed, {} ill-typed", agree - typed);
-    assert_eq!(agree, cases.len());
-    assert!(typed > 0 && typed < cases.len(), "both well- and ill-typed cases: {typed} of {}", cases.len());
+
+    fn programs() -> Vec<&'static str> {
+        vec![
+            "input : int", "input : float", "input : List(int)", "input : List(_)", "input : (int, _)", "input : (_, List(int))", "input : ()", "input : List((int, int))", "input : (float, float)", "enum N = I int | F float in input inject I", "enum N = I int | F float in input inject F", "enum O = None () | Some in input inject Some", "input ref len", "input ref clone map (x -> x)", "input len", "(input.0, input.1) add", "(input.0, input.1) sub", "(input.0, input.1) div", "(input.0, input.1) rem", "(input.0, input.1) min", "(input.0, input.1) xor", "(input.0, input.1) lt", "(input.0, input.1) eq", "(input.0, input.1, input.2) select", "input neg", "input to_float", "(input, 2) add", "(input, 2.5) mul", "(input, 2) rem", "(input, 2.5) rem", "(input, 3) lt", "(input, 2.5) ge", "(input, 7) and", "input shl_b64 3", "input enlist", "input zip", "input transpose", "input flatten", "input chunk 2", "input cut", "input unweave",
+            "input filter", "input append", "input cap_list", "input cap_sum", "input gather", "input get", "input branch 2", "input unwrap",
+            "input range", "input iota", "input unit", "input hash", "input sort_by", "input sort_limit 3", "input adjacent", "input find",
+            "input fold_add", "input fold_mul", "input fold_min", "input fold_all", "input scan_add", "input scan_max", "input scan_any",
+            "input split \",\"", "input chunk 0", "input branch 3", "input enlist zip", "input enlist append", "input map (x -> x.0)", "input map (x -> (x.0, x.1) lt)", "input map (x -> x len)", "input map (x -> x fold_add)", "input cap_list map ((a, b) -> (a, b) add)", "input sort_by map ((k, v, r) -> (k, r) add)", "(input.0 enlist, input.1) find", "input transpose zip", "input unweave", "input map (x -> x unit)", "input hash", "(input, input) cap_list", "input unit enlist", "input iota fold_max", "(input, 0) gather", "input parse_int", "input.0", "input.1", "input.2", "input ref", "input clone", "input sort",
+            "input map (x -> x)", "input map (x -> (x, 1) add)", "input match (0 (x -> x), 1 (x -> x))", "input match (0 (x -> (x, 1) add))",
+            "let (s, xs) = input in (s, xs) fold ((a, x) -> (a, x) add)", "let (s, xs) = input in (s, xs) foldscan ((a, x) -> ((a, x) add, a))",
+            "((input.0, input.1) range, input.2) gather",
+        ]
+    }
+
+    #[test]
+    fn typing_agrees_with_corgi_over_ops_and_shapes() {
+        let (mut n, mut typed, mut bad) = (0, 0, Vec::new());
+        for src in programs() {
+            let g = corgi::optimize(&corgi::parse_ml(src).unwrap_or_else(|e| panic!("{src}: {e}")));
+            let prog = translate(&g).unwrap();
+            for shape in shapes() {
+                n += 1;
+                let want = corgi::shape_of(&g, &shape);
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Eval::default().shape_of(&prog, &flat_shape(&shape))));
+                match (&want, &got) {
+                    (Err(_), Ok(Err(_))) => {}
+                    (Ok(w), Ok(Ok(g))) if flat_shape(w).same_type(g) => typed += 1,
+                    _ => bad.push(format!("`{src}` on {shape}: corgi {want:?}, flat {:?}", got.map_err(|_| "panicked"))),
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {n} disagree:\n{}", bad.len(), bad.join("\n"));
+        assert!(typed > n / 10 && typed < n, "both well- and ill-typed cases: {typed} of {n}");
+    }
 }
