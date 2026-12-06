@@ -1,12 +1,12 @@
 //! The bridge from corgi to the flat evaluator, for the `conform` and `corpus` binaries and the
 //! shadow ([`crate::shadow`]):
 //! a corgi graph translated op by op into a flat program, corgi values built into an arena, and
-//! corgi values as plain vectors for comparison.
+//! corgi values as plain vectors for comparison, and flat values back as corgi values.
 
 use corgi::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
-use crate::col::{ColData, Kind};
+use crate::col::{ColData, ColRef, Kind};
 use crate::eval::{Builder, Call, Op, Program};
-use crate::heap::{BoundsIn, Const, Heap, Shape as FShape, TagsIn, V};
+use crate::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
 use crate::inspect::Plain;
 use crate::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
 use crate::kernels::wise::{Bin, Num, Pred as P, Shift};
@@ -25,14 +25,26 @@ pub type Kernels<'k> = &'k dyn Fn(&str) -> Option<Call>;
 /// [`translate`], with `kernels` giving flat's kernel for each host op the graph calls.
 pub fn translate_with(g: &Graph<NumOp>, kernels: Kernels) -> Result<Program, String> {
     let mut b = Builder::default();
+    // Each corgi node's flat node: one corgi op may take several flat ones.
+    let mut at: Vec<usize> = Vec::with_capacity(g.node_count());
     for node in g.nodes() {
-        match node {
-            NodeRef::Input => { b.input(); }
-            NodeRef::Tuple(xs) => { b.tuple(xs); }
-            NodeRef::Op(op, x) => { let o = op_of(op, kernels)?; b.op(o, x); }
-        }
+        let n = match node {
+            NodeRef::Input => b.input(),
+            NodeRef::Tuple(xs) => b.tuple(&xs.iter().map(|&x| at[x]).collect::<Vec<_>>()),
+            // `xs eq c` with `c` a constant list of leaves (corgi's optimizer makes it from
+            // `(xs, [..]) eq`): the list as a literal, which every row routes to, compared.
+            NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(ne, c)), x) => {
+                let elems = Value::Prim(c.clone());
+                let list = Value::List(vec![elems.len()].into(), Box::new(elems));
+                let lit = b.op(Op::Lit(const_of(&plain(&list), 0)), at[x]);
+                let pair = b.tuple(&[at[x], lit]);
+                b.op(WiseOp::Cmp(if *ne { P::Ne } else { P::Eq }), pair)
+            }
+            NodeRef::Op(op, x) => { let o = op_of(op, kernels)?; b.op(o, at[x]) }
+        };
+        at.push(n);
     }
-    Ok(b.finish(g.output()))
+    Ok(b.finish(at[g.output()]))
 }
 
 pub fn num(s: &Scalar) -> Num {
@@ -254,6 +266,58 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
             h.release(at);
             out
         }
+    }
+}
+
+/// The flat value `v` as a corgi value, for a host that still holds `corgi::Value` while it
+/// moves off it (DDIR): every route is resolved, affine columns are written out, and a sum's
+/// lanes are put in row order, as corgi's offsets assume. Temporary: it goes with `Value`.
+pub fn to_corgi(h: &mut Heap, v: &V) -> Value {
+    h.flat_all(v);
+    corgi_of(h, v.id())
+}
+
+fn corgi_of(h: &mut Heap, n: usize) -> Value {
+    let rows = h.hdrs[n].rows;
+    match h.hdrs[n].kind {
+        NodeKind::Leaf { col, kind } if col == NONE => match kind {
+            Kind::U8 => Value::u8(Vec::new()),
+            Kind::F64 => Value::f64(Vec::new()),
+            Kind::I64 => Value::i64(Vec::new()),
+        },
+        NodeKind::Leaf { col, .. } => match h.col(col) {
+            ColRef::I64(s) => Value::i64(s.to_vec()),
+            ColRef::U8(s) => Value::u8(s.to_vec()),
+            ColRef::F64(s) => Value::f64(s.to_vec()),
+            ColRef::Affine(f) => Value::i64(f.to_vec()),
+        },
+        NodeKind::Prod { n: 0, .. } => Value::Unit(rows),
+        NodeKind::Prod { start, n: k } => {
+            let kids: Vec<usize> = h.kids[start..start + k].to_vec();
+            Value::Prod(kids.into_iter().map(|kid| corgi_of(h, kid)).collect())
+        }
+        NodeKind::List { elems, .. } => {
+            let ends = h.ends(n).to_vec();
+            Value::List(ends.into(), Box::new(corgi_of(h, elems)))
+        }
+        NodeKind::Sum { start, n: k, in_order, .. } => {
+            // Lane `l` in corgi is its rows in row order; flat's offsets may name them in any
+            // order, and a lane may hold rows no tag names.
+            let (tags, offs) = h.tag_columns(n);
+            let lanes: Vec<usize> = h.kids[start..start + k].to_vec();
+            let lanes = lanes.into_iter().enumerate().map(|(l, lane)| {
+                if in_order { return corgi_of(h, lane); }
+                let at: Vec<usize> = tags.iter().zip(&offs).filter(|(t, _)| **t == l).map(|(_, &o)| o).collect();
+                let src = h.handle(lane);
+                let g = h.gather_copy(&[&src], &vec![0; at.len()], &at);
+                h.release(src);
+                let out = corgi_of(h, g.id());
+                h.release(g);
+                out
+            }).collect();
+            Value::sum(tags, lanes)
+        }
+        NodeKind::Select { .. } => unreachable!("resolved by flat_all"),
     }
 }
 

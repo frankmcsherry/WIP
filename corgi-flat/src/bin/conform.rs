@@ -6,7 +6,7 @@
 //! `conform` runs every case; `conform NAME` runs the cases whose name contains NAME;
 //! `conform --time` also times both at 65,536 rows.
 
-use corgi_flat::bridge::{plain, to_flat, translate};
+use corgi_flat::bridge::{plain, to_corgi, to_flat, translate, view};
 use corgi::{Shape, Value};
 use corgi_flat::eval::Eval;
 use corgi_flat::heap::Heap;
@@ -61,6 +61,12 @@ fn cases() -> Vec<(&'static str, &'static str, Shape)> {
         ("field", "input.1", pair(ints(), list(ints()))),
         ("ref-clone", "input map (x -> x ref) map (x -> x clone)", list(list(ints()))),
         ("unit", "input unit", ints()),
+        // `eq` and `ne` with a constant list, which corgi's optimizer makes `ListImm`.
+        ("list-imm-eq", "(input, [1]) eq", list(ints())),
+        ("list-imm-ne", "([0, -2], input) ne", list(ints())),
+        ("list-imm-empty", "(input, [] : List(int)) eq", list(ints())),
+        ("list-imm-text", "(input, \"ab\") eq", text()),
+        ("list-imm-float", "(input, [0.5]) eq", list(floats())),
         ("lit", "(input, 7)", ints()),
         ("enlist", "input enlist", ints()),
         ("zip", "(input.0, input.1) zip", pair(list(ints()), list(ints()))),
@@ -154,13 +160,22 @@ fn check(name: &str, src: &str, shape: &Shape, time: bool) -> Result<String, Str
     let mut rng = Rng(0x9e3779b97f4a7c15 ^ name.len() as u64);
     for rows in [0usize, 1, 7, 100] {
         let input = random(&mut rng, shape, rows);
-        let expect = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plain(&corgi::eval_graph(&g, input.clone()))))
+        let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| corgi::eval_graph(&g, input.clone())))
             .map_err(|_| "corgi panicked".to_string())?;
+        let expect = plain(&want);
         let mut h = Heap::new();
         let v = to_flat(&mut h, &input);
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let out = Eval::default().run(&mut h, &prog, v); h.flat(&out); h.plain(&out) }))
-            .map_err(|_| format!("flat panicked at {rows} rows"))?;
+        let (got, back) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let out = Eval::default().run(&mut h, &prog, v);
+            h.flat(&out);
+            (h.plain(&out), to_corgi(&mut h, &out))
+        })).map_err(|_| format!("flat panicked at {rows} rows"))?;
         if got != expect { return Err(format!("differs at {rows} rows: corgi {expect:?}, flat {got:?}").chars().take(400).collect()); }
+        // The result read back as a corgi value, and the input borrowed and read back, are corgi's.
+        if back != want { return Err(format!("to_corgi differs at {rows} rows: corgi {want:?}, flat {back:?}").chars().take(400).collect()); }
+        let mut h = Heap::new();
+        let v = view(&mut h, &input);
+        if to_corgi(&mut h, &v) != input { return Err(format!("view and to_corgi do not round-trip at {rows} rows")); }
     }
     if !time { return Ok("ok".into()); }
     let rows = 65_536;

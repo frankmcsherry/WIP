@@ -2141,3 +2141,29 @@ fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
         }
     }
 }
+
+#[test]
+fn a_list_literal_compare_translates() {
+    // corgi's optimizer makes `(xs, [..]) eq` one `ListImm` node, which flat runs as the literal,
+    // routed to every row, and the comparison.
+    use corgi::{CmpOp, NodeRef, NumOp, Value};
+    let g = corgi::optimize(&corgi::parse_ml("(input, [1, 2]) eq").unwrap());
+    assert!(g.nodes().any(|n| matches!(n, NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(..)), _))));
+    let prog = crate::bridge::translate(&g).unwrap();
+    let input = Value::List(vec![2, 2, 4, 6].into(), Box::new(Value::i64(vec![1, 2, 1, 2, 2, 1])));
+    let mut h = Heap::new();
+    let x = crate::bridge::view(&mut h, &input);
+    let out = crate::eval::Eval::default().run(&mut h, &prog, x);
+    assert_eq!(h.ints(&out).to_vec(), vec![1, 0, 1, 0]);
+}
+
+#[test]
+fn to_corgi_puts_sum_lanes_in_row_order() {
+    // Rows: lane 1 at 2, lane 0 at 1, lane 1 at 0; lane 0 holds a row no tag names.
+    use crate::heap::TagsIn;
+    let mut h = Heap::new();
+    let (l0, l1) = (ints(&mut h, &[10, 11]), ints(&mut h, &[20, 21, 22]));
+    let s = h.sum(TagsIn::Column { tags: vec![1, 0, 1], offs: vec![2, 1, 0] }, [l0, l1]);
+    let want = corgi::Value::sum(vec![1, 0, 1], vec![corgi::Value::i64(vec![11]), corgi::Value::i64(vec![22, 20])]);
+    assert_eq!(crate::bridge::to_corgi(&mut h, &s), want);
+}
