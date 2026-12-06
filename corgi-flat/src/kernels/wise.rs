@@ -131,6 +131,43 @@ macro_rules! with_ints_or_zero {
     };
 }
 
+pub use crate::heap::TypeError;
+
+impl<'a> Heap<'a> {
+    /// The shape rule of each op: what its operand must be, read from the headers in place, so it
+    /// costs a few reads whatever the rows. Checked before the kernel runs, the kernel's own reads
+    /// cannot then fail.
+    pub fn check_wise(&self, op: &WiseOp, x: &V) -> Result<(), TypeError> {
+        let s = self.sh(x);
+        let floats_allow = |op: Bin| matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Min | Bin::Max);
+        let err = |what: &str| TypeError::expected(&format!("{op:?}"), what, s);
+        match op {
+            WiseOp::Bin(b) => {
+                if !s.is_prod_of(2) { return err("two operands"); }
+                match (s.field(0).leaf(), s.field(1).leaf()) {
+                    (Some(x), Some(y)) if x.is_int() && y.is_int() => Ok(()),
+                    (Some(Kind::F64), Some(Kind::F64)) if floats_allow(*b) => Ok(()),
+                    _ => err("two Ints or two Floats"),
+                }
+            }
+            WiseOp::BinK(b, k, _) => match (s.leaf(), k) {
+                (Some(x), Num::I(_)) if x.is_int() => Ok(()),
+                (Some(Kind::F64), Num::F(_)) if floats_allow(*b) => Ok(()),
+                _ => err(&format!("a leaf of the kind of {k:?}")),
+            },
+            WiseOp::Neg => if s.leaf().is_some() { Ok(()) } else { err("a leaf") },
+            WiseOp::ToFloat | WiseOp::Shift(..) => if s.is_int() { Ok(()) } else { err("Int") },
+            WiseOp::Cmp(_) => if s.is_prod_of(2) && s.field(0).same_type(s.field(1)) { Ok(()) } else { err("two operands of one type") },
+            WiseOp::CmpK(_, k) => match (s.leaf(), k) {
+                (Some(x), Num::I(_)) if x.is_int() => Ok(()),
+                (Some(Kind::F64), Num::F(_)) => Ok(()),
+                _ => err(&format!("a leaf of the kind of {k:?}")),
+            },
+            WiseOp::Select => if s.is_prod_of(3) && s.field(0).is_int() && s.field(1).same_type(s.field(2)) { Ok(()) } else { err("(Int mask, T, T)") },
+        }
+    }
+}
+
 impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
     pub fn apply_wise(&mut self, op: &WiseOp, x: V) -> V {

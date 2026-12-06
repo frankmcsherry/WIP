@@ -18,10 +18,46 @@ pub enum ShapeOp {
     Chunk(usize),
     Cut,
     /// Into lane `t` of a sum whose lanes have these shapes.
-    Inject(usize, Vec<Shape>),
+    Inject(usize, Vec<Option<Shape>>),
     /// A list of sums as its tags and a list per lane, and back.
     Unweave,
     Weave,
+}
+
+impl<'a> Heap<'a> {
+    /// The shape rule of each op, read from the operand's headers (see `check_wise`).
+    pub fn check_shape(&self, op: &ShapeOp, x: &V) -> Result<(), crate::heap::TypeError> {
+        use crate::heap::TypeError as E;
+        let s = self.sh(x);
+        let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
+        let all_fields = |f: &dyn Fn(crate::heap::Sh) -> bool| s.arity().is_some_and(|n| n > 0 && (0..n).all(|i| f(s.field(i))));
+        match op {
+            ShapeOp::Len => ok(s.elem().is_some(), "len", "a list"),
+            ShapeOp::Enlist => Ok(()),
+            ShapeOp::Zip => ok(all_fields(&|f| f.elem().is_some()), "zip", "a product of lists"),
+            ShapeOp::Transpose => ok(s.elem().and_then(|e| e.arity()).is_some_and(|n| n > 0), "transpose", "a list of products"),
+            ShapeOp::Flatten => ok(s.elem().and_then(|e| e.elem()).is_some(), "flatten", "a list of lists"),
+            ShapeOp::Chunk(k) => { ok(s.elem().is_some(), "chunk", "a list")?; if *k == 0 { Err(E("chunk: the width must be positive".into())) } else { Ok(()) } }
+            ShapeOp::Cut => ok(s.elem().is_some_and(|e| e.is_prod_of(2) && e.field(0).is_int()), "cut", "a list of (Int mask, X)"),
+            ShapeOp::Inject(t, lanes) => {
+                if *t >= lanes.len() || lanes.len() > 256 { return Err(E(format!("inject: lane {t} of {}", lanes.len()))); }
+                // The lane the payload fills may be undeclared, and takes the payload's shape; any
+                // other lane must be declared, as it is built empty.
+                for (l, lane) in lanes.iter().enumerate() {
+                    match lane {
+                        Some(d) if l == *t && !s.is_type(d) => return Err(E(format!("inject: lane {t} is declared {d:?}, got {s:?}"))),
+                        None if l != *t => return Err(E(format!("inject: lane {l} has no shape"))),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            ShapeOp::Unweave => ok(s.elem().and_then(|e| e.lanes()).is_some(), "unweave", "a list of sums"),
+            ShapeOp::Weave => ok(
+                s.arity().is_some_and(|n| (2..=257).contains(&n) && s.field(0).elem().is_some_and(|t| t.is_int()) && (1..n).all(|i| s.field(i).elem().is_some())),
+                "weave", "(List<Int> tags, List<A>, ..)"),
+        }
+    }
 }
 
 impl<'a> Heap<'a> {
@@ -74,21 +110,27 @@ impl<'a> Heap<'a> {
     pub fn zip(&mut self, x: V) -> V {
         self.flat(&x);
         let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("zip of a non-product") };
-        let lists: Vec<usize> = self.kids[start..start + n].to_vec();
         let rows = self.hdrs[x.0].rows;
-        let elems: Vec<usize> = lists.iter().map(|&l| self.elems_of(l)).collect();
-        if lists.is_empty() {
+        if n == 0 {
             self.release(x);
             let u = self.unit(0);
             return self.list_with(vec![0; rows], u);
         }
-        if lists.windows(2).all(|w| self.ends(w[0]).same(&self.ends(w[1]))) {
-            let fields: Vec<V> = elems.iter().map(|&e| self.handle(e)).collect();
-            let p = self.prod(fields);
-            let out = self.list_like(lists[0], p);
+        // The lists resolved first, so that what follows only reads them: each by its index in
+        // the child table, with nothing collected.
+        for i in 0..n { let l = self.kids[start + i]; self.flat_node(l); }
+        let elems = |h: &Self, i: usize| match h.hdrs[h.kids[start + i]].kind { NodeKind::List { elems, .. } => elems, _ => panic!("zip of a non-list") };
+        if (1..n).all(|i| self.ends(self.kids[start + i - 1]).same(&self.ends(self.kids[start + i]))) {
+            // The elements under the first list's row ends: one header, and a child entry each.
+            let mark = self.kids_mark();
+            for i in 0..n { let e = elems(self, i); self.push_kid(e); }
+            let p = self.prod_since(mark);
+            let out = self.list_like(self.kids[start], p);
             self.release(x);
             return out;
         }
+        let lists: Vec<usize> = self.kids[start..start + n].to_vec();
+        let elems: Vec<usize> = (0..n).map(|i| elems(self, i)).collect();
         // Each row keeps its shortest list's length; every field's elements are copied.
         let keep: Vec<usize> = {
             let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
@@ -110,15 +152,22 @@ impl<'a> Heap<'a> {
         let e = self.elems_of(x.0);
         self.flat_node(e);
         let NodeKind::Prod { n, .. } = self.hdrs[e].kind else { panic!("transpose of a list of non-products") };
-        let mut out = Vec::with_capacity(n);
-        for f in 0..n {
-            let eh = self.handle(e);
-            let field = self.field(eh, f);
-            out.push(self.list_like(x.0, field));
-        }
         let rows = self.hdrs[x.0].rows;
+        if n == 0 { self.release(x); return self.unit(rows); }
+        // Each field as a list under the input's row ends, its header written and its number
+        // added as the next child: nothing collected.
+        self.flat_node(x.0);
+        let mark = self.kids_mark();
+        for f in 0..n {
+            let NodeKind::Prod { start, .. } = self.hdrs[e].kind else { unreachable!() };
+            let field = self.kids[start + f];
+            self.hdrs[field].refs += 1;
+            let l = self.list_like(x.0, V(field));
+            // The list's header takes the field's reference; the product takes the list's.
+            self.kids.push(l.0);
+        }
         self.release(x);
-        if out.is_empty() { self.unit(rows) } else { self.prod(out) }
+        self.prod_since(mark)
     }
 
     /// `List<List<X>>` → `List<X>`: the inner elements, under new row ends.
@@ -183,10 +232,10 @@ impl<'a> Heap<'a> {
     }
 
     /// `X` → a sum whose rows are all in lane `tag`; the other lanes are empty of their shapes.
-    pub fn inject(&mut self, x: V, tag: usize, lanes: &[Shape]) -> V {
+    pub fn inject(&mut self, x: V, tag: usize, lanes: &[Option<Shape>]) -> V {
         let rows = self.rows(&x);
         let mut x = Some(x);
-        let vs: Vec<V> = lanes.iter().enumerate().map(|(l, s)| if l == tag { x.take().unwrap() } else { self.empty(s) }).collect();
+        let vs: Vec<V> = lanes.iter().enumerate().map(|(l, s)| if l == tag { x.take().unwrap() } else { self.empty(s.as_ref().expect("a lane the payload does not fill is declared")) }).collect();
         self.sum(TagsIn::Const { tag, rows }, vs)
     }
 
