@@ -27,7 +27,7 @@ A node owns nothing; every field is an index.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
 - `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module besides `shadow` that depends on corgi.
-- `shadow`: drop-in replacements for corgi's `eval_graph`, `hash` and `arrange` calls, which return corgi's answer and, with `FLAT_SHADOW=<file>`, also run the flat engine, compare, and time both. `shadow::census` counts a host's resident columns by role (`FLAT_CENSUS=<file>`).
+- `shadow`: drop-in replacements for corgi's `eval_graph`, `hash` and `arrange` calls, which return corgi's answer and, with `FLAT_SHADOW=<file>`, also run the flat engine, compare, and time both.
 
 ## Checking and measuring
 
@@ -39,8 +39,7 @@ For timings, build with `cargo build --profile measure --bins` and run the same 
 - `target/release/corpus --check`: corgi's algorithm corpus (`../corgi/benches/algorithms`), flat against corgi and the reference; without `--check` it also times both; `--profile` gives time per op.
 - `target/release/corpus --programs`: corgi's `programs/*.col`, results only.
 - `CORGI_CLICKBENCH=DIR target/release/clickflat [--check] [--profile] [--split]`: corgi's ClickBench queries on both engines, with DIR made by `../corgi/benches/clickbench/prepare.py`.
-- `target/release/arrbench [ROWS]`: the arrangement calls DDIR makes most (gather, group bounds, survey, hash, sort) on `(Int, Text, Text)`, and survey also on `(Int, Int)` and on sides 1000 to 1.
-- `target/release/sortbench [ROWS [SEGMENT]]`: the arrangement sort on several key shapes.
+- `target/release/rustbench [LOG2_ROWS [FILTER]]`: each kernel family (sort, group, survey, find, gather, hash) on several row types, against plain Rust on the natural row type, cells over 2x marked; then the fixed cost of a call (`calls` runs only that).
 
 ## Status
 

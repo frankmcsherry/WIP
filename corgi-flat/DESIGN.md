@@ -4,6 +4,8 @@ This note says what sort, group bounds, survey and find must cost, and how each 
 A bound is a property the code must have, whatever the data; a method is how one case meets it.
 The bounds come first because the worst failures so far were methods that looked right and broke a bound nobody had written down.
 
+Measurements below name the binary that took them; `allocbench`, `branchbench`, `callbench`, `findbench` and `surveybench` were one-off tools, removed on December 6 and kept in git history.
+
 ## The failure this guards against
 
 Every factor over 100x seen so far was one mechanism.

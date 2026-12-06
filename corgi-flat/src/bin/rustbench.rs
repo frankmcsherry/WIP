@@ -7,7 +7,12 @@
 //!
 //! The target: neither engine more than 2x the Rust time in any cell. Cells over 2x are marked.
 //!
-//! `rustbench [LOG2_ROWS [FILTER]]` (default 18); best of five; ns per row.
+//! A second table gives the fixed cost of one call, which per-row figures hide: whole programs at
+//! 1 and 64 rows on both engines, and a new arena borrowing a value held outside it, as a host
+//! that calls once per batch pays.
+//!
+//! `rustbench [LOG2_ROWS [FILTER]]` (default 18); best of five; ns per row. A FILTER of `calls`
+//! runs only the second table.
 
 use corgi::Value;
 use corgi_flat::bridge::{plain, to_flat};
@@ -376,4 +381,56 @@ fn main() {
 
     println!("\n{} cells over 2x:", rep.over.len());
     for o in &rep.over { println!("- {o}"); }
+    if filter.is_empty() || filter == "calls" { calls(); }
+}
+
+// ---- the fixed cost of a call ----------------------------------------------------------------
+
+const CALLS: usize = 20_000;
+
+/// Best of five batches of `CALLS` calls, ns per call.
+fn per_call(mut call: impl FnMut()) -> f64 {
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t = Instant::now();
+        for _ in 0..CALLS { call(); }
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    best * 1e9 / CALLS as f64
+}
+
+fn calls() {
+    use corgi_flat::bridge::{translate, view};
+    use corgi_flat::eval::Eval;
+    println!("\nThe fixed cost of a call: ns per call, best of five batches of {CALLS}; each flat call in a new arena, borrowing its input (`view`).\n");
+    println!("| call | rows | corgi | flat |\n|---|---:|---:|---:|");
+    let ints = |n: usize| Value::i64((0..n as i64).map(|i| (i * 7919) % 1000).collect());
+    for n in [1usize, 64] {
+        let x = ints(n);
+        let pair = Value::Prod(vec![ints(n), ints(n)]);
+        for (name, src, input) in [
+            ("program: input", "input", &x),
+            ("program: one add", "(input, 1) add", &x),
+            ("program: eight adds", "((((((((input, 1) add, 2) add, 3) add, 4) add, 5) add, 6) add, 7) add, 8) add", &x),
+            ("program: sort", "input enlist sort", &x),
+            ("program: find, needles in one row", "let (a, b) = input in (a enlist, b enlist) find", &pair),
+        ] {
+            let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
+            let p = corgi::Program::from_graph(g.clone());
+            let prog = translate(&g).unwrap();
+            let mut ev = Eval::default();
+            let c = per_call(|| { std::hint::black_box(p.run(input.clone())); });
+            let f = per_call(|| { let mut h = Heap::new(); let v = view(&mut h, input); let o = ev.run(&mut h, &prog, v); h.flat_all(&o); std::hint::black_box(&h); });
+            println!("| {name} | {n} | {c:.0} | {f:.0} |");
+        }
+    }
+    // A host's batch: a value of seven columns held outside any arena, as a trace holds a chunk.
+    for n in [1usize << 10, 1 << 20] {
+        let col = |k: i64| Value::i64((0..n as i64).map(|i| i * k).collect());
+        let chunk = Value::Prod(vec![Value::Prod(vec![col(1_000_003), col(7919)]), col(1), Value::Prod(vec![col(0), col(0)]), col(0), col(1)]);
+        let a = per_call(|| { let h = Heap::new(); std::hint::black_box(&h); });
+        let v = per_call(|| { let mut h = Heap::new(); let x = view(&mut h, &chunk); std::hint::black_box(&x); });
+        println!("| a new arena | {n} | | {a:.0} |");
+        println!("| a new arena, and a view of 7 columns | {n} | | {v:.0} |");
+    }
 }

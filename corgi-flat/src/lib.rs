@@ -8,9 +8,9 @@
 //! - [`kernels`]: the ops, one file per family.
 //! - [`eval`]: programs of ops, and the evaluator that runs them.
 //! - [`inspect`]: values as plain vectors and text, for tests and the harness.
-//! - [`bridge`]: corgi graphs and values into the flat engine, for the harnesses (the one module
-//!   that depends on corgi), and [`shadow`], which runs the flat engine beside corgi inside a host
-//!   and counts the host's resident columns ([`shadow::census`]).
+//! - [`bridge`]: corgi graphs and values into the flat engine, and flat values back as corgi
+//!   values (the one module that depends on corgi), and [`shadow`], which runs the flat engine
+//!   beside corgi inside a host.
 
 // `with_int_slice` compiles one loop per storage, reading each element through `i64::from`; for
 // the `i64` storage that conversion is the identity, which is what the loop is written to allow.
