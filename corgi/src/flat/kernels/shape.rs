@@ -2,9 +2,9 @@
 //! they are; `zip`, `chunk` and `unweave` copy them only when rows disagree in length, leave a
 //! remainder, or hold a lane's rows out of element order.
 
-use crate::col::ColData;
-use crate::col::Affine;
-use crate::heap::{BoundsIn, Ends, Heap, Lens, NodeKind, Shape, TagsIn, V};
+use crate::flat::col::ColData;
+use crate::flat::col::Affine;
+use crate::flat::heap::{BoundsIn, Ends, Heap, Lens, NodeKind, Shape, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -26,11 +26,11 @@ pub enum ShapeOp {
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_shape(&self, op: &ShapeOp, x: &V) -> Result<(), crate::heap::TypeError> {
-        use crate::heap::TypeError as E;
+    pub fn check_shape(&self, op: &ShapeOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+        use crate::flat::heap::TypeError as E;
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
-        let all_fields = |f: &dyn Fn(crate::heap::Sh) -> bool| s.arity().is_some_and(|n| n > 0 && (0..n).all(|i| f(s.field(i))));
+        let all_fields = |f: &dyn Fn(crate::flat::heap::Sh) -> bool| s.arity().is_some_and(|n| n > 0 && (0..n).all(|i| f(s.field(i))));
         match op {
             ShapeOp::Len => ok(s.elem().is_some(), "len", "a list"),
             ShapeOp::Enlist => Ok(()),

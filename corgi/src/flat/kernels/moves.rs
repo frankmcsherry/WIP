@@ -3,9 +3,9 @@
 //! themselves, with no positions written: `append` of lists of leaves, and `gather_in` by rows of
 //! positions into a list of leaves.
 
-use crate::col::{ColData, ColRef};
-use crate::heap::{Ends, Heap, Lens, NodeKind, TagsIn, MISS, NONE, V};
-use crate::with_int_slice;
+use crate::flat::col::{ColData, ColRef};
+use crate::flat::heap::{Ends, Heap, Lens, NodeKind, TagsIn, MISS, NONE, V};
+use crate::flat::col::with_int_slice;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -24,8 +24,8 @@ pub enum MoveOp {
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_move(&self, op: &MoveOp, x: &V) -> Result<(), crate::heap::TypeError> {
-        use crate::heap::{Sh, TypeError as E};
+    pub fn check_move(&self, op: &MoveOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+        use crate::flat::heap::{Sh, TypeError as E};
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
         let pair = s.is_prod_of(2);

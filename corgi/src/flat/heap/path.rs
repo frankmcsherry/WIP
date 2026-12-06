@@ -7,9 +7,9 @@
 //! the rows a level reads and at the storage each column has, so that nothing is built per row
 //! and nothing is resolved or widened whole.
 
-use crate::col::ColRef;
-use crate::heap::{Ends, Heap, NodeKind, MISS};
-use crate::with_ints;
+use crate::flat::col::ColRef;
+use crate::flat::heap::{Ends, Heap, NodeKind, MISS};
+use crate::flat::col::with_ints;
 
 /// One row map.
 #[derive(Clone, Copy)]

@@ -3,13 +3,13 @@
 //! a corgi graph translated op by op into a flat program, corgi values built into an arena, and
 //! corgi values as plain vectors for comparison, and flat values back as corgi values.
 
-use corgi::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
-use crate::col::{ColData, ColRef, Kind};
-use crate::eval::{Builder, Call, Op, Program};
-use crate::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
-use crate::inspect::Plain;
-use crate::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
-use crate::kernels::wise::{Bin, Num, Pred as P, Shift};
+use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
+use crate::flat::col::{ColData, ColRef, Kind};
+use crate::flat::eval::{Builder, Call, Op, Program};
+use crate::flat::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
+use crate::flat::inspect::Plain;
+use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
+use crate::flat::kernels::wise::{Bin, Num, Pred as P, Shift};
 
 // ---- translation ---------------------------------------------------------------------------
 
@@ -59,8 +59,8 @@ pub fn bin(b: &BinOp) -> Bin {
     match b { BinOp::Add => Bin::Add, BinOp::Sub => Bin::Sub, BinOp::Mul => Bin::Mul, BinOp::Div => Bin::Div, BinOp::Rem => Bin::Rem }
 }
 
-pub fn bits(b: &corgi::BitOp) -> Bin {
-    use corgi::BitOp as B;
+pub fn bits(b: &crate::BitOp) -> Bin {
+    use crate::BitOp as B;
     match b { B::AddB64 => Bin::Add, B::SubB64 => Bin::Sub, B::MulB64 => Bin::Mul, B::And => Bin::And, B::Or => Bin::Or, B::Xor => Bin::Xor }
 }
 
@@ -111,16 +111,16 @@ fn shape_of_plain(p: &Plain) -> FShape {
 
 /// An ascription's pattern. Flat has no references (`ref` is a route, which has its list's
 /// shape), so a reference pattern checks what it refers to.
-fn pattern(p: &corgi::Pattern) -> crate::eval::Pattern {
-    use crate::eval::Pattern as F;
+fn pattern(p: &crate::Pattern) -> crate::flat::eval::Pattern {
+    use crate::flat::eval::Pattern as F;
     match p {
-        corgi::Pattern::Any => F::Any,
-        corgi::Pattern::Tuple(ps) => F::Tuple(ps.iter().map(pattern).collect()),
-        corgi::Pattern::Int => F::Int,
-        corgi::Pattern::Float => F::Float,
-        corgi::Pattern::List(p) => F::List(Box::new(pattern(p))),
-        corgi::Pattern::Sum(ps) => F::Sum(ps.iter().map(pattern).collect()),
-        corgi::Pattern::Ref(p) => pattern(p),
+        crate::Pattern::Any => F::Any,
+        crate::Pattern::Tuple(ps) => F::Tuple(ps.iter().map(pattern).collect()),
+        crate::Pattern::Int => F::Int,
+        crate::Pattern::Float => F::Float,
+        crate::Pattern::List(p) => F::List(Box::new(pattern(p))),
+        crate::Pattern::Sum(ps) => F::Sum(ps.iter().map(pattern).collect()),
+        crate::Pattern::Ref(p) => pattern(p),
     }
 }
 
@@ -168,8 +168,8 @@ pub fn op_of(op: &NumOp, kernels: Kernels) -> Result<Op, String> {
             ArithOp::BitsImm(b, k) => WiseOp::BinK(bits(b), Num::I(*k), false).into(),
             ArithOp::ImmBits(k, b) => WiseOp::BinK(bits(b), Num::I(*k), true).into(),
             ArithOp::Shift(s, n) => WiseOp::Shift(match s {
-                corgi::ShiftOp::ShlB64 => Shift::Shl, corgi::ShiftOp::ShrB64 => Shift::Shr,
-                corgi::ShiftOp::RotlB64 => Shift::Rotl, corgi::ShiftOp::RotrB64 => Shift::Rotr,
+                crate::ShiftOp::ShlB64 => Shift::Shl, crate::ShiftOp::ShrB64 => Shift::Shr,
+                crate::ShiftOp::RotlB64 => Shift::Rotl, crate::ShiftOp::RotrB64 => Shift::Rotr,
             }, *n).into(),
             ArithOp::Neg => WiseOp::Neg.into(),
             ArithOp::ToFloat => WiseOp::ToFloat.into(),
@@ -203,7 +203,7 @@ pub fn op_of(op: &NumOp, kernels: Kernels) -> Result<Op, String> {
 
 // ---- values ----------------------------------------------------------------------------------
 
-pub fn is_int(v: &Value) -> bool { matches!(corgi::shape_of_value(v), Shape::Int) }
+pub fn is_int(v: &Value) -> bool { matches!(crate::shape_of_value(v), Shape::Int) }
 
 /// A corgi value, built into the arena.
 pub fn to_flat(h: &mut Heap, v: &Value) -> V {
@@ -240,14 +240,14 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
 /// headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
 /// the one copy: corgi holds a float as its order key, the arena as the float.
 pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
-    use corgi::arrange::{borrowed_leaf, sum_columns, Leaf};
-    use crate::col::Lane;
+    use crate::arrange::{borrowed_leaf, sum_columns, Leaf};
+    use crate::flat::col::Lane;
     let words = |xs: &'a [usize]| -> &'a [i64] { bytemuck::cast_slice(xs) };
     match v {
         Value::Prim(_) => match borrowed_leaf(v) {
             Some(Leaf::I64(xs)) => h.leaf(Lane::I64(xs)),
             Some(Leaf::U8(xs)) => h.leaf(Lane::U8(xs)),
-            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| corgi::arrange::f64_of_key(w)).collect())),
+            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| crate::arrange::f64_of_key(w)).collect())),
             None => to_flat(h, v),
         },
         Value::Unit(n) => h.unit(*n),
@@ -255,8 +255,8 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
         Value::List(b, xs) => {
             let e = view(h, xs);
             match b {
-                corgi::Bounds::Offsets(ends) => h.list(BoundsIn::Ends(Lane::I64(words(ends.as_slice())).into()), e),
-                corgi::Bounds::Stride(k, rows) => h.list(BoundsIn::Stride { k: *k, rows: *rows }, e),
+                crate::Bounds::Offsets(ends) => h.list(BoundsIn::Ends(Lane::I64(words(ends.as_slice())).into()), e),
+                crate::Bounds::Stride(k, rows) => h.list(BoundsIn::Stride { k: *k, rows: *rows }, e),
             }
         }
         Value::Sum(tags, lanes) => {
@@ -266,7 +266,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
                 None => {
                     let n = v.len();
                     let t = match tags {
-                        corgi::Tags::Const(tag, rows) => TagsIn::Const { tag: *tag, rows: *rows },
+                        crate::Tags::Const(tag, rows) => TagsIn::Const { tag: *tag, rows: *rows },
                         _ => TagsIn::Column { tags: (0..n).map(|i| tags.tag_at(i) as u8).collect(), offs: (0..n).map(|i| tags.offset_at(i) as i64).collect() },
                     };
                     h.sum(t, ls)
@@ -284,7 +284,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
     }
 }
 
-/// The flat value `v` as a corgi value, for a host that still holds `corgi::Value` while it
+/// The flat value `v` as a corgi value, for a host that still holds `crate::Value` while it
 /// moves off it (DDIR): every route is resolved, affine columns are written out, and a sum's
 /// lanes are put in row order, as corgi's offsets assume. Temporary: it goes with `Value`.
 pub fn to_corgi(h: &mut Heap, v: &V) -> Value {

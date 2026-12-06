@@ -6,9 +6,9 @@
 //! DIR is made by `corgi/benches/clickbench/prepare.py`, whose column format is read here as there.
 
 use corgi::{Program, Value};
-use corgi_flat::bridge::{plain, translate, view};
-use corgi_flat::eval::Eval;
-use corgi_flat::heap::Heap;
+use corgi::flat::bridge::{plain, translate, view};
+use corgi::flat::eval::Eval;
+use corgi::flat::heap::Heap;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};

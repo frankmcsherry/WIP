@@ -15,8 +15,8 @@
 //! runs only the second table.
 
 use corgi::Value;
-use corgi_flat::bridge::{plain, to_flat};
-use corgi_flat::heap::{Ends, Heap};
+use corgi::flat::bridge::{plain, to_flat};
+use corgi::flat::heap::{Ends, Heap};
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
@@ -269,8 +269,8 @@ fn find<T: Row>(rep: &mut Report, name: &str, hay: &[T], needles: &[T]) {
 }
 
 /// `List<(Int, Int)>` of one row, as pairs.
-fn ranges(p: &corgi_flat::inspect::Plain) -> Vec<(i64, i64)> {
-    use corgi_flat::inspect::Plain;
+fn ranges(p: &corgi::flat::inspect::Plain) -> Vec<(i64, i64)> {
+    use corgi::flat::inspect::Plain;
     let row = match p { Plain::List(_, v) => v.as_ref(), other => other };
     match row {
         Plain::Tuple(f) => match (&f[0], &f[1]) { (Plain::Ints(lo), Plain::Ints(hi)) => lo.iter().copied().zip(hi.iter().copied()).collect(), _ => Vec::new() },
@@ -311,7 +311,7 @@ fn hash<T: Row>(rep: &mut Report, name: &str, rows: &[T]) {
 }
 
 /// Time a flat call on a fresh arena holding `v`, the import outside the timing.
-fn time_flat<R>(v: &Value, mut f: impl FnMut(&mut Heap, &corgi_flat::heap::V) -> R) -> (f64, R) {
+fn time_flat<R>(v: &Value, mut f: impl FnMut(&mut Heap, &corgi::flat::heap::V) -> R) -> (f64, R) {
     let mut h = Heap::new();
     let x = to_flat(&mut h, v);
     time(|| f(&mut h, &x))
@@ -400,8 +400,8 @@ fn per_call(mut call: impl FnMut()) -> f64 {
 }
 
 fn calls() {
-    use corgi_flat::bridge::{translate, view};
-    use corgi_flat::eval::Eval;
+    use corgi::flat::bridge::{translate, view};
+    use corgi::flat::eval::Eval;
     println!("\nThe fixed cost of a call: ns per call, best of five batches of {CALLS}; each flat call in a new arena, borrowing its input (`view`).\n");
     println!("| call | rows | corgi | flat |\n|---|---:|---:|---:|");
     let ints = |n: usize| Value::i64((0..n as i64).map(|i| (i * 7919) % 1000).collect());

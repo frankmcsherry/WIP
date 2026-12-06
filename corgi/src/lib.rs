@@ -27,6 +27,7 @@ pub mod bytes;
 pub(crate) mod demand;
 pub(crate) mod engine;
 pub mod explain;
+pub mod flat;
 pub(crate) mod frontend;
 pub(crate) mod graph;
 pub(crate) mod hash;

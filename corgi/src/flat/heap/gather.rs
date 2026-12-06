@@ -4,9 +4,9 @@
 //! source that is not a leaf makes a route rather than a copy. Resolving a route is a gather, so
 //! routes and gather depend on each other, and both live in the arena's module.
 
-use crate::{by_kind, with_ints};
-use crate::col::{Affine, ColData, ColRef, Kind};
-use crate::heap::{Ends, Heap, NodeKind, Slot, MISS, NONE, V};
+use crate::flat::col::{by_kind, with_ints};
+use crate::flat::col::{Affine, ColData, ColRef, Kind};
+use crate::flat::heap::{Ends, Heap, NodeKind, Slot, MISS, NONE, V};
 use std::borrow::Cow;
 use std::sync::Arc;
 

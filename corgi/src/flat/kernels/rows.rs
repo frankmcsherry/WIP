@@ -1,9 +1,9 @@
 //! Family 4: kernels per list row. Folds, scans and splits walk the row ends and work on each
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
-use crate::col::{canon, key, ColData, ColRef};
-use crate::with_int_slice;
-use crate::heap::{slot_mut, Ends, Heap, NodeKind, Slot, TagsIn, V};
+use crate::flat::col::{canon, key, ColData, ColRef};
+use crate::flat::col::with_int_slice;
+use crate::flat::heap::{slot_mut, Ends, Heap, NodeKind, Slot, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -24,8 +24,8 @@ pub enum Red { Add, Mul, Min, Max, All, Any }
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_rows(&self, op: &RowsOp, x: &V) -> Result<(), crate::heap::TypeError> {
-        use crate::heap::TypeError as E;
+    pub fn check_rows(&self, op: &RowsOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+        use crate::flat::heap::TypeError as E;
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
         match op {

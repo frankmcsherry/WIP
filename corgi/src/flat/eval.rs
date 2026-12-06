@@ -4,13 +4,13 @@
 //! step's value is moved to its last reader and shared (one increment) with the others, so an op
 //! that receives the only handle to a column may write it in place.
 
-use crate::col::{Affine, ColData};
+use crate::flat::col::{Affine, ColData};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use crate::heap::TypeError;
-use crate::heap::{Const, Heap, V};
-use crate::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
+use crate::flat::heap::TypeError;
+use crate::flat::heap::{Const, Heap, V};
+use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
 /// One operation on one input value: the structural core, one family of kernels, or a body.
 #[derive(Clone, Debug)]
@@ -63,7 +63,7 @@ pub enum Pattern {
 
 impl Pattern {
     /// Whether `s` fits the pattern; if not, which part of the pattern fails, and on what.
-    pub fn check(&self, s: crate::heap::Sh<'_>) -> Result<(), TypeError> {
+    pub fn check(&self, s: crate::flat::heap::Sh<'_>) -> Result<(), TypeError> {
         let fits = match self {
             Pattern::Any => return Ok(()),
             Pattern::Tuple(ps) if s.arity() == Some(ps.len()) => return ps.iter().enumerate().try_for_each(|(i, p)| p.check(s.field(i))),
@@ -205,7 +205,7 @@ impl Eval {
     /// The program's output shape on input of `shape`, or the first shape error: the program run
     /// on zero rows, which builds headers and no columns, as corgi types a graph by evaluating it
     /// on empty columns.
-    pub fn shape_of(&mut self, p: &Program, shape: &crate::heap::Shape) -> Result<crate::heap::Shape, TypeError> {
+    pub fn shape_of(&mut self, p: &Program, shape: &crate::flat::heap::Shape) -> Result<crate::flat::heap::Shape, TypeError> {
         let mut h = Heap::new();
         let x = h.empty(shape);
         let out = self.try_run(&mut h, p, x)?;
@@ -277,7 +277,7 @@ impl Eval {
             Op::Ref => x,
             Op::Clone => { h.flat(&x); x }
             Op::Field(i) => {
-                if h.sh(&x).arity().is_none_or(|n| *i >= n) { return crate::heap::TypeError::expected("field", &format!("a product of more than {i} fields"), h.sh(&x)); }
+                if h.sh(&x).arity().is_none_or(|n| *i >= n) { return crate::flat::heap::TypeError::expected("field", &format!("a product of more than {i} fields"), h.sh(&x)); }
                 h.field(x, *i)
             }
             Op::Lit(c) => {
