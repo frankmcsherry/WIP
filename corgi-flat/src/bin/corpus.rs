@@ -19,10 +19,10 @@ mod common_data;
 /// What the case files import as `crate::common`: the benchmark's helpers, and this `run_case`.
 mod common {
     pub use crate::bench_common::{bytes_col, int_lists, Cfg, Rng};
-    use corgi_flat::bridge::{plain, to_flat, translate};
+    use corgi::flat::bridge::{plain, to_flat, translate};
     use corgi::{Program, Value};
-    use corgi_flat::eval::Eval;
-    use corgi_flat::heap::Heap;
+    use corgi::flat::eval::Eval;
+    use corgi::flat::heap::Heap;
     use std::time::Instant;
 
     /// Best time in seconds of `f` over at least 3 runs and about 0.3 s; `setup` is untimed.
@@ -39,7 +39,7 @@ mod common {
     }
 
     /// Each engine's ops by own time, side by side, for one run of the program.
-    fn profile(name: &str, rows: usize, p: &Program, prog: &corgi_flat::eval::Program, input: &Value) {
+    fn profile(name: &str, rows: usize, p: &Program, prog: &corgi::flat::eval::Program, input: &Value) {
         #[cfg(feature = "cprofile")]
         let corgi: Vec<(String, u64, std::time::Duration)> = {
             corgi::explain::profile::reset();
@@ -180,13 +180,13 @@ fn programs() {
         }
         let g = corgi::optimize(&corgi::parse_ml(&src).unwrap_or_else(|e| panic!("{name}: {e}")));
         let input = corgi::Value::i64(vec![n]);
-        let expect = corgi_flat::bridge::plain(&corgi::eval_graph(&g, input.clone()));
-        let result = match corgi_flat::bridge::translate(&g) {
+        let expect = corgi::flat::bridge::plain(&corgi::eval_graph(&g, input.clone()));
+        let result = match corgi::flat::bridge::translate(&g) {
             Err(op) => format!("unsupported: {op}"),
             Ok(prog) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut h = corgi_flat::heap::Heap::new();
-                let v = corgi_flat::bridge::to_flat(&mut h, &input);
-                let out = corgi_flat::eval::Eval::default().run(&mut h, &prog, v);
+                let mut h = corgi::flat::heap::Heap::new();
+                let v = corgi::flat::bridge::to_flat(&mut h, &input);
+                let out = corgi::flat::eval::Eval::default().run(&mut h, &prog, v);
                 h.flat(&out);
                 h.plain(&out)
             })) {

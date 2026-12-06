@@ -28,9 +28,9 @@ pub use gather::Lens;
 mod routes;
 pub(crate) mod path;
 
-use crate::col::{Affine, Col, ColData, ColRef, Elem, Kind, Lane};
+use crate::flat::col::{Affine, Col, ColData, ColRef, Elem, Kind, Lane};
 
-use crate::with_ints;
+use crate::flat::col::with_ints;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -46,7 +46,7 @@ pub const MISS: usize = usize::MAX;
 #[derive(Clone, Copy, Debug)]
 pub struct Header {
     pub rows: usize,
-    /// Handles and parent slots that point at this node. In a [`Term`](crate::term::Term), parent slots only.
+    /// Handles and parent slots that point at this node. In a [`Term`](crate::flat::term::Term), parent slots only.
     pub refs: usize,
     pub kind: NodeKind,
 }
@@ -71,7 +71,7 @@ pub enum NodeKind {
     /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
     /// leaf, which routes into different fields of one product share. The route holds a
     /// reference to each. Sort, survey, find, group bounds, `signs` and gather read through it at
-    /// the rows they need ([`crate::heap::path::Path`], or the positions directly); the other ops
+    /// the rows they need ([`crate::flat::heap::path::Path`], or the positions directly); the other ops
     /// resolve it into a plain node first ([`Heap::flat`]); a few, such as [`Heap::field`] and
     /// `len`, look through it with [`Heap::peek`].
     Select { base: usize, positions: usize },

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+# the flat evaluator borrows corgi's `usize` columns as `i64` without copying them
+bytemuck = "1.25"
 # optional: `Shape` (de)serializes, so a host can carry corgi types inside its own serialized IR.
 serde = { version = "1", features = ["derive"], optional = true }
 

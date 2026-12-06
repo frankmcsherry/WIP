@@ -12,10 +12,10 @@
 //! distinct keys shares a hash, the numbering is redone by sorting the keys, which is exact. Each
 //! field of the values then reduces into one slot per number, in one pass.
 
-use crate::col::{key, ColData, ColRef, Kind};
-use crate::heap::{Ends, Heap, NodeKind, NONE, V};
-use crate::kernels::rows::Red;
-use crate::with_int_slice;
+use crate::flat::col::{key, ColData, ColRef, Kind};
+use crate::flat::heap::{Ends, Heap, NodeKind, NONE, V};
+use crate::flat::kernels::rows::Red;
+use crate::flat::col::with_int_slice;
 use super::Pairs;
 
 /// Each element's group, numbered across rows; the first element of each group; and each row's
@@ -46,7 +46,7 @@ impl<'a> Heap<'a> {
         let hashes = self.hash_node(ke);
         let g = number_by_hash(&hashes, ends);
         // Every element against its group's first element: equal throughout, unless a hash collides.
-        let (a, b): (Vec<usize>, Vec<usize>) = crate::kernels::where_kept(hashes.len(), |e| g.first[g.of[e]] != e).into_iter().map(|e| (e, g.first[g.of[e]])).unzip();
+        let (a, b): (Vec<usize>, Vec<usize>) = crate::flat::kernels::where_kept(hashes.len(), |e| g.first[g.of[e]] != e).into_iter().map(|e| (e, g.first[g.of[e]])).unzip();
         let mut differs = vec![0u8; a.len()];
         self.pairs_differ(ke, Pairs::Explicit(&a, &b), &mut differs);
         if differs.contains(&1) { self.number_by_sort(ke, ends) } else { g }
@@ -179,10 +179,10 @@ fn empty_totals(float: bool, r: Red, slots: usize) -> ColData {
 
 #[cfg(test)]
 mod tests {
-    use crate::col::ColData;
-    use crate::heap::{BoundsIn, Heap};
-    use crate::inspect::Plain;
-    use crate::kernels::rows::Red;
+    use crate::flat::col::ColData;
+    use crate::flat::heap::{BoundsIn, Heap};
+    use crate::flat::inspect::Plain;
+    use crate::flat::kernels::rows::Red;
     use std::collections::HashMap;
 
     /// A key `(Int, Text)` and its total `(Int, Float)`.

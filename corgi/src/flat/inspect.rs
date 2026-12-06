@@ -1,7 +1,7 @@
 //! Inspection, for tests and the harness: a value as plain vectors ([`Plain`]), and a row as text.
 
-use crate::col::{ColRef, Kind};
-use crate::heap::{Heap, NodeKind, MISS, NONE, V};
+use crate::flat::col::{ColRef, Kind};
+use crate::flat::heap::{Heap, NodeKind, MISS, NONE, V};
 
 /// A value as plain vectors: integer columns, lists as row ends and elements, and tuples.
 #[derive(Clone, Debug, PartialEq, Eq)]

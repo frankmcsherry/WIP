@@ -1,7 +1,7 @@
 //! The content hash, identical to corgi's.
 
-use crate::col::{key, ColRef};
-use crate::heap::{Heap, NodeKind, NONE};
+use crate::flat::col::{key, ColRef};
+use crate::flat::heap::{Heap, NodeKind, NONE};
 use super::foldhash;
 
 impl<'a> Heap<'a> {

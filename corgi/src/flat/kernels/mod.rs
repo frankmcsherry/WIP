@@ -2,7 +2,7 @@
 //! but `bodies` opens with its ops as programs name them, and the method that applies one; the
 //! body ops are the evaluator's own (`eval::Op`), since they run programs.
 //!
-//! Kernels depend on the arena ([`crate::heap`]) and not the reverse. Across families, only `order`
+//! Kernels depend on the arena ([`crate::flat::heap`]) and not the reverse. Across families, only `order`
 //! uses another's code: `wise`'s structural comparison, for `adjacent`, and `rows`'s monoids, for
 //! `scatter`.
 //!

@@ -3,9 +3,9 @@
 //! through routes resolve them in place with [`Heap::flat`], one level deep: leaves are copied,
 //! and everything else becomes a route.
 
-use crate::col::{Affine, ColData, ColRef, Kind};
-use crate::with_ints;
-use crate::heap::{Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
+use crate::flat::col::{Affine, ColData, ColRef, Kind};
+use crate::flat::col::with_ints;
+use crate::flat::heap::{Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
 
 impl<'a> Heap<'a> {
     /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.

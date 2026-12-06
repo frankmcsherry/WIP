@@ -13,10 +13,10 @@
 //! - [`hash`] is the content hash, through [`foldhash`];
 //! - [`scatter`] is the keyed reductions, on the hash and `differ`.
 
-use crate::col::{key, ColData, Kind};
-use crate::heap::path::Path;
-use crate::kernels::rows::Red;
-use crate::heap::{Ends, Heap, NodeKind, MISS, V};
+use crate::flat::col::{key, ColData, Kind};
+use crate::flat::heap::path::Path;
+use crate::flat::kernels::rows::Red;
+use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
 use sort::{Prune, Ties};
 
 /// The sign bit. An integer's order word is its bits with the sign bit flipped, so that unsigned
@@ -28,10 +28,10 @@ const SIGN: u64 = 1 << 63;
 macro_rules! with_words {
     ($c:expr, |$w:ident| $body:expr) => {
         match $c {
-            $crate::col::ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::kernels::order::SIGN; $body }
-            $crate::col::ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::kernels::order::SIGN; $body }
-            $crate::col::ColRef::F64(s) => { let $w = |i: usize| $crate::col::key(s[i]); $body }
-            $crate::col::ColRef::Affine(f) => { let $w = |i: usize| f.at(i) as u64 ^ $crate::kernels::order::SIGN; $body }
+            $crate::flat::col::ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::flat::kernels::order::SIGN; $body }
+            $crate::flat::col::ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::flat::kernels::order::SIGN; $body }
+            $crate::flat::col::ColRef::F64(s) => { let $w = |i: usize| $crate::flat::col::key(s[i]); $body }
+            $crate::flat::col::ColRef::Affine(f) => { let $w = |i: usize| f.at(i) as u64 ^ $crate::flat::kernels::order::SIGN; $body }
         }
     };
 }
@@ -75,8 +75,8 @@ pub enum Run {
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_order(&self, op: &OrderOp, x: &V) -> Result<(), crate::heap::TypeError> {
-        use crate::heap::TypeError as E;
+    pub fn check_order(&self, op: &OrderOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+        use crate::flat::heap::TypeError as E;
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
         match op {
@@ -135,7 +135,7 @@ impl<'a> Heap<'a> {
             for z in ends.iter() { out.extend(std::iter::repeat_n(a, z.saturating_sub(a))); a = a.max(z); }
             out
         } else { Vec::new() };
-        let prune = |ties: Ties| -> Ties { let k = limit.unwrap(); crate::kernels::kept(&ties, |&(lo, _)| lo - seg[lo] < k) };
+        let prune = |ties: Ties| -> Ties { let k = limit.unwrap(); crate::flat::kernels::kept(&ties, |&(lo, _)| lo - seg[lo] < k) };
         let keep: Prune = if limit.is_some() { Some(&prune) } else { None };
         let ties = sort::prune(keep, ties);
         let (_, sorted) = self.sort_at(n, None, &mut sort::Order { labels: &mut labels, index: &mut index }, ties, sort::Ask { keep, emit, last: true });
@@ -305,11 +305,11 @@ impl<'a> Heap<'a> {
         let NodeKind::List { elems: ne, .. } = self.hdrs[nd.0].kind else { return None };
         let NodeKind::List { elems: he, .. } = self.hdrs[hs.0].kind else { return None };
         let col = |n: usize| match self.hdrs[n].kind {
-            NodeKind::Leaf { col, .. } if col != crate::heap::NONE => Some(self.col(col)),
+            NodeKind::Leaf { col, .. } if col != crate::flat::heap::NONE => Some(self.col(col)),
             _ => None,
         };
         let (nends, hends) = (self.ends(nd.0), self.ends(hs.0));
-        use crate::col::ColRef;
+        use crate::flat::col::ColRef;
         match (col(ne)?, col(he)?) {
             (ColRef::I64(nv), ColRef::I64(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
             (ColRef::U8(nv), ColRef::U8(hv)) => Some(find_rows(&nends, &hends, nv, hv)),

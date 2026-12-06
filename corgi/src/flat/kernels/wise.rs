@@ -6,10 +6,10 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::col::{canon, key, Affine, ColData, ColRef, Elem, Kind};
-use crate::{with_int_slice, with_ints};
-use crate::heap::{slot_mut, Ends, Heap, NodeKind, Slot, NONE, V};
-use crate::heap::path::Path;
+use crate::flat::col::{canon, key, Affine, ColData, ColRef, Elem, Kind};
+use crate::flat::col::{with_int_slice, with_ints};
+use crate::flat::heap::{slot_mut, Ends, Heap, NodeKind, Slot, NONE, V};
+use crate::flat::heap::path::Path;
 use std::hint::select_unpredictable;
 
 /// The family's ops, as programs name them.
@@ -131,7 +131,7 @@ macro_rules! with_ints_or_zero {
     };
 }
 
-pub use crate::heap::TypeError;
+pub use crate::flat::heap::TypeError;
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op: what its operand must be, read from the headers in place, so it
@@ -563,7 +563,7 @@ impl<'a> Heap<'a> {
                 let mut out = vec![0i8; n];
                 for f in 0..k {
                     // Only the pairs still tied need the next field.
-                    let tied: Vec<usize> = crate::kernels::where_kept(n, |i| out[i] == 0);
+                    let tied: Vec<usize> = crate::flat::kernels::where_kept(n, |i| out[i] == 0);
                     if tied.is_empty() { break; }
                     let (ta, tb): (Vec<usize>, Vec<usize>) = tied.iter().map(|&i| (ia[i], ib[i])).unzip();
                     let s = self.signs(self.kids[sa + f], self.kids[sb + f], &ta, &tb);
@@ -648,7 +648,7 @@ impl<'a> Heap<'a> {
         let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
         let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
         for l in 0..lanes {
-            let same: Vec<usize> = crate::kernels::where_kept(n, |k| (out[k] == 0) & (ta[k].0 == l));
+            let same: Vec<usize> = crate::flat::kernels::where_kept(n, |k| (out[k] == 0) & (ta[k].0 == l));
             if same.is_empty() { continue; }
             let (pa, pb): (Vec<usize>, Vec<usize>) = same.iter().map(|&k| (ta[k].1, tb[k].1)).unzip();
             let s = self.signs(self.kids[sa + l], self.kids[sb + l], &pa, &pb);

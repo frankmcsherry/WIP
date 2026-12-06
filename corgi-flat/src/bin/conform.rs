@@ -6,10 +6,10 @@
 //! `conform` runs every case; `conform NAME` runs the cases whose name contains NAME;
 //! `conform --time` also times both at 65,536 rows.
 
-use corgi_flat::bridge::{plain, to_corgi, to_flat, translate, view};
+use corgi::flat::bridge::{plain, to_corgi, to_flat, translate, view};
 use corgi::{Shape, Value};
-use corgi_flat::eval::Eval;
-use corgi_flat::heap::Heap;
+use corgi::flat::eval::Eval;
+use corgi::flat::heap::Heap;
 use std::time::Instant;
 
 // ---- values ----------------------------------------------------------------------------------
@@ -158,9 +158,9 @@ fn check(name: &str, src: &str, shape: &Shape, time: bool) -> Result<String, Str
     let g = corgi::optimize(&g);
     let prog = translate(&g).map_err(|op| format!("unsupported: {op}"))?;
     // Typed as corgi types it, by running on zero rows: the same output type.
-    let typed = Eval::default().shape_of(&prog, &corgi_flat::bridge::flat_shape(shape)).map_err(|e| format!("flat type error: {}", e.0))?;
+    let typed = Eval::default().shape_of(&prog, &corgi::flat::bridge::flat_shape(shape)).map_err(|e| format!("flat type error: {}", e.0))?;
     let want = corgi::shape_of(&g, shape).map_err(|e| format!("corgi type error: {e}"))?;
-    if !corgi_flat::bridge::flat_shape(&want).same_type(&typed) { return Err(format!("types differ: corgi {want}, flat {typed:?}")); }
+    if !corgi::flat::bridge::flat_shape(&want).same_type(&typed) { return Err(format!("types differ: corgi {want}, flat {typed:?}")); }
     let mut rng = Rng(0x9e3779b97f4a7c15 ^ name.len() as u64);
     for rows in [0usize, 1, 7, 100] {
         let input = random(&mut rng, shape, rows);

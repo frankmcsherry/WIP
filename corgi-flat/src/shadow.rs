@@ -9,10 +9,10 @@
 //! the flat engine runs; corgi's time is kept for all calls and for the sampled ones apart.
 
 
-use crate::bridge::{to_corgi, translate_with, view};
-use crate::eval::Call;
-use crate::eval::{Eval, Program};
-use crate::heap::{Ends, Heap, V};
+use corgi::flat::bridge::{to_corgi, translate_with, view};
+use corgi::flat::eval::Call;
+use corgi::flat::eval::{Eval, Program};
+use corgi::flat::heap::{Ends, Heap, V};
 use corgi::{Graph, NumOp, Value};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -293,7 +293,7 @@ pub mod arrange {
             let tf = t.elapsed();
             (tf, runs)
         }).map(|(tf, runs)| {
-            use crate::kernels::order::Run;
+            use corgi::flat::kernels::order::Run;
             let agree = runs.len() == out.len() && runs.iter().zip(&out).all(|(r, g)| match (r, g) {
                 (Run::A(p, q), GroupRun::A(s, t)) | (Run::B(p, q), GroupRun::B(s, t)) => (p, q) == (s, t),
                 (Run::Both(p, q, r, u), GroupRun::Both(s, t, v, w)) => (p, q, r, u) == (s, t, v, w),

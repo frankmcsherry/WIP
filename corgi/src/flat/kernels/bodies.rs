@@ -2,15 +2,15 @@
 //! whole element column, a `match` once per lane of a sum, and `fold` and `foldscan` once per
 //! round: the round engine, [`Heap::fold_core`].
 
-use crate::heap::path::Path;
-use crate::heap::{Heap, Lens, NodeKind, MISS, V};
-use crate::heap::TypeError;
+use crate::flat::heap::path::Path;
+use crate::flat::heap::{Heap, Lens, NodeKind, MISS, V};
+use crate::flat::heap::TypeError;
 
 impl<'a> Heap<'a> {
     /// The shape rule of an op with a body, on its operand; the body's own rules are checked
     /// when it runs (on zero rows too).
-    pub fn check_body(&self, op: &crate::eval::Op, x: &V) -> Result<(), TypeError> {
-        use crate::eval::Op;
+    pub fn check_body(&self, op: &crate::flat::eval::Op, x: &V) -> Result<(), TypeError> {
+        use crate::flat::eval::Op;
         let s = self.sh(x);
         match op {
             Op::Map(_) => if s.elem().is_some() { Ok(()) } else { TypeError::expected("map", "a list", s) },

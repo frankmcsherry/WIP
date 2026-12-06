@@ -2,8 +2,8 @@
 //! its columns as `Arc`s: what a chunk would store. [`Heap::extract`] makes one and
 //! [`Heap::import`] brings one back. Nothing else in the crate depends on this module.
 
-use crate::col::Col;
-use crate::heap::{Header, Heap, NodeKind, Slot, NONE, V};
+use crate::flat::col::Col;
+use crate::flat::heap::{Header, Heap, NodeKind, Slot, NONE, V};
 use std::collections::HashMap;
 use std::sync::Arc;
 

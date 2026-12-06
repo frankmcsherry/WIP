@@ -2,10 +2,10 @@
 //! and scatter's check of its hash numbering. Equality only, not order (for order, see `wise`'s
 //! `signs`).
 
-use crate::col::{key, ColRef, Kind};
-use crate::with_ints;
-use crate::heap::path::Step;
-use crate::heap::{Ends, Heap, NodeKind, MISS, NONE};
+use crate::flat::col::{key, ColRef, Kind};
+use crate::flat::col::with_ints;
+use crate::flat::heap::path::Step;
+use crate::flat::heap::{Ends, Heap, NodeKind, MISS, NONE};
 use std::hint::select_unpredictable;
 
 /// The pairs of rows [`Heap::pairs_differ`] compares: pair `k` is rows `(k, k + 1)` of the node
@@ -43,7 +43,7 @@ fn neighbours<T: PartialEq>(d: &mut [u8], e: Ends, s: &[T]) {
 /// difference.) Reading spans for marked pairs too, compared as empty, measured 1.5 times slower
 /// where an earlier field had marked most pairs.
 fn slices<T: PartialEq>(d: &mut [u8], s: &[T], ab: impl Fn(usize) -> ((usize, usize), (usize, usize))) {
-    for k in crate::kernels::where_kept(d.len(), |k| d[k] == 0) {
+    for k in crate::flat::kernels::where_kept(d.len(), |k| d[k] == 0) {
         let (x, y) = ab(k);
         d[k] = (s[x.0..x.1] != s[y.0..y.1]) as u8;
     }
@@ -137,7 +137,7 @@ impl<'a> Heap<'a> {
         let tag = |x: Option<usize>| x.unwrap_or(0);
         for (dk, &(x, y)) in d.iter_mut().zip(&tg) { *dk |= (tag(x) != tag(y)) as u8; }
         for l in 0..lanes {
-            let live: Vec<usize> = crate::kernels::where_kept(d.len(), |k| (d[k] == 0) & (tag(tg[k].0) == l));
+            let live: Vec<usize> = crate::flat::kernels::where_kept(d.len(), |k| (d[k] == 0) & (tag(tg[k].0) == l));
             if live.is_empty() { continue; }
             let (la, lb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (of[k].0.unwrap_or(MISS), of[k].1.unwrap_or(MISS))).unzip();
             let mut sub = vec![0u8; live.len()];
@@ -172,7 +172,7 @@ impl<'a> Heap<'a> {
             match self.col(col) {
                 ColRef::I64(s) => slices(d, s, ab),
                 ColRef::U8(s) => slices(d, s, ab),
-                c => with_words!(c, |w| for k in crate::kernels::where_kept(d.len(), |k| d[k] == 0) {
+                c => with_words!(c, |w| for k in crate::flat::kernels::where_kept(d.len(), |k| d[k] == 0) {
                     // Only the pairs not yet marked, as in `slices`.
                     let (x, y) = ab(k);
                     d[k] = !(x.0..x.1).map(w).eq((y.0..y.1).map(w)) as u8;
@@ -183,7 +183,7 @@ impl<'a> Heap<'a> {
         // Rows of anything else: lengths, then position by position over the pairs still
         // equal.
         for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
-        let mut live: Vec<usize> = crate::kernels::where_kept(d.len(), |k| (d[k] == 0) & (len(a(k)) > 0));
+        let mut live: Vec<usize> = crate::flat::kernels::where_kept(d.len(), |k| (d[k] == 0) & (len(a(k)) > 0));
         let mut p = 0;
         while !live.is_empty() {
             let (pa, pb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (span(a(k)).0 + p, span(b(k)).0 + p)).unzip();
@@ -191,7 +191,7 @@ impl<'a> Heap<'a> {
             self.pairs_differ(elems, Pairs::Explicit(&pa, &pb), &mut sub);
             for (&k, s) in live.iter().zip(&sub) { d[k] |= s; }
             p += 1;
-            live = crate::kernels::kept(&live, |&k| (d[k] == 0) & (len(a(k)) > p));
+            live = crate::flat::kernels::kept(&live, |&k| (d[k] == 0) & (len(a(k)) > p));
         }
     }
 }

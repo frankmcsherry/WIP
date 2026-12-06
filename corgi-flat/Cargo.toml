@@ -3,11 +3,10 @@ name = "corgi-flat"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "A candidate flat header representation for corgi values (design spike)."
+description = "Checks and measurements of corgi's flat evaluator against corgi's own (harnesses, not a library)."
 
 [dependencies]
 mimalloc = { version = "0.1.48", optional = true }
-bytemuck = "1.25"
 corgi = { path = "../corgi" }
 
 [features]

@@ -21,12 +21,14 @@ dependencies = [
 [[package]]
 name = "corgi"
 version = "0.1.0"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "corgi-flat"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "corgi",
  "mimalloc",
 ]

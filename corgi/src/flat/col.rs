@@ -7,9 +7,9 @@
 //!
 //! An integer column is stored as `i64`, as `u8`, or affine. The ways to read one, by how much of
 //! it a kernel reads:
-//! - [`with_int_slice!`](crate::with_int_slice): every element, as a slice at the column's own storage, in a loop
+//! - [`with_int_slice!`](crate::flat::col::with_int_slice): every element, as a slice at the column's own storage, in a loop
 //!   compiled per storage (an affine column is written out first).
-//! - [`with_ints!`](crate::with_ints): elements at rows the kernel names, through a reader compiled per storage.
+//! - [`with_ints!`](crate::flat::col::with_ints): elements at rows the kernel names, through a reader compiled per storage.
 //! - [`ColRef::map_ints`]: every element through a function, collected.
 //! - [`ColRef::int`]: one element, matching the storage on each call.
 //! - `Heap::ints`: every element as `i64`, borrowed or widened into a copy.
@@ -116,14 +116,13 @@ elems! { i64 => I64, u8 => U8, f64 => F64 }
 
 /// Bind `$f` to a reader of an integer column's elements, `$f(i)` the `i`th as an `i64`, and
 /// evaluate `$body`: the storage is matched once, and the body's loop is compiled per storage.
-#[macro_export]
 macro_rules! with_ints {
     ($c:expr, |$f:ident| $body:expr) => {
         match $c {
-            $crate::col::ColRef::I64(s) => { let $f = |i: usize| s[i]; $body }
-            $crate::col::ColRef::U8(s) => { let $f = |i: usize| s[i] as i64; $body }
-            $crate::col::ColRef::Affine(a) => { let $f = |i: usize| a.at(i); $body }
-            $crate::col::ColRef::F64(_) => panic!("integers expected, found floats"),
+            $crate::flat::col::ColRef::I64(s) => { let $f = |i: usize| s[i]; $body }
+            $crate::flat::col::ColRef::U8(s) => { let $f = |i: usize| s[i] as i64; $body }
+            $crate::flat::col::ColRef::Affine(a) => { let $f = |i: usize| a.at(i); $body }
+            $crate::flat::col::ColRef::F64(_) => panic!("integers expected, found floats"),
         }
     };
 }
@@ -131,29 +130,29 @@ macro_rules! with_ints {
 /// Bind `$xs` to an integer column as a slice at its own storage (`&[i64]` or `&[u8]`; an affine
 /// column is written out), and evaluate `$body`, which reads elements through `i64::from`: the
 /// storage is matched once, and the body's loop is compiled per storage, with no widening copy.
-#[macro_export]
 macro_rules! with_int_slice {
     ($c:expr, |$xs:ident| $body:expr) => {
         match $c {
-            $crate::col::ColRef::I64($xs) => $body,
-            $crate::col::ColRef::U8($xs) => $body,
-            $crate::col::ColRef::Affine(a) => { let v = a.to_vec(); let $xs = &v[..]; $body }
-            $crate::col::ColRef::F64(_) => panic!("integers expected, found floats"),
+            $crate::flat::col::ColRef::I64($xs) => $body,
+            $crate::flat::col::ColRef::U8($xs) => $body,
+            $crate::flat::col::ColRef::Affine(a) => { let v = a.to_vec(); let $xs = &v[..]; $body }
+            $crate::flat::col::ColRef::F64(_) => panic!("integers expected, found floats"),
         }
     };
 }
 
 /// Run `$body` with `$T` bound to the element type that `$kind` names.
-#[macro_export]
 macro_rules! by_kind {
     ($kind:expr, $T:ident => $body:expr) => {
         match $kind {
-            $crate::col::Kind::I64 => { type $T = i64; $body }
-            $crate::col::Kind::U8 => { type $T = u8; $body }
-            $crate::col::Kind::F64 => { type $T = f64; $body }
+            $crate::flat::col::Kind::I64 => { type $T = i64; $body }
+            $crate::flat::col::Kind::U8 => { type $T = u8; $body }
+            $crate::flat::col::Kind::F64 => { type $T = f64; $body }
         }
     };
 }
+
+pub(crate) use {by_kind, with_int_slice, with_ints};
 
 impl Lane<'_> {
     /// Keep the first `n` elements.

@@ -1,5 +1,5 @@
-use crate::col::{parcel, ColData, Kind};
-use crate::heap::{BoundsIn, Heap, Shape, TagsIn, V};
+use crate::flat::col::{parcel, ColData, Kind};
+use crate::flat::heap::{BoundsIn, Heap, Shape, TagsIn, V};
 use std::sync::Arc;
 
 /// `v + k` on an `i64` leaf, and whether it was written in place.
@@ -52,7 +52,7 @@ fn gather_matches_picks_across_sources() {
 
 #[test]
 fn gather_by_runs_matches_gather_by_rows() {
-    use crate::heap::Lens;
+    use crate::flat::heap::Lens;
     let mut h = Heap::new();
     let s0 = sample(&mut h, 1);
     let s1 = sample(&mut h, 7);
@@ -82,7 +82,7 @@ fn gather_of_one_lane_keeps_constant_tags_and_strides() {
     let l = h.list(BoundsIn::Stride { k: 2, rows: 3 }, e);
     let g = h.gather(&[&l], &[0, 0], &[2, 0]);
     h.flat(&g);
-    assert!(matches!(h.ends(g.id()), crate::heap::Ends::Affine(f) if (f.a, f.b) == (2, 2)));
+    assert!(matches!(h.ends(g.id()), crate::flat::heap::Ends::Affine(f) if (f.a, f.b) == (2, 2)));
     assert_eq!(h.show_row(&g, 0), "[5, 6]");
     assert_eq!(h.show_row(&g, 1), "[1, 2]");
 }
@@ -181,13 +181,13 @@ fn floats_gather_and_travel() {
     let term = h.extract(g);
     let mut j = Heap::new();
     let v = j.import(&term);
-    assert_eq!(j.plain(&v), crate::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
+    assert_eq!(j.plain(&v), crate::flat::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
 }
 
 /// The column holding a list's row ends.
 fn ends_col(h: &Heap, v: &V) -> usize {
     match h.header(v).kind {
-        crate::heap::NodeKind::List { ends, .. } => ends,
+        crate::flat::heap::NodeKind::List { ends, .. } => ends,
         k => panic!("a list with row ends expected, found {k:?}"),
     }
 }
@@ -240,7 +240,7 @@ fn gather_range_reads_through_a_route_without_resolving_it() {
     let hi = ints(&mut h, &[2, 2, 1]);
     let range = h.prod([lo, hi]);
     let x = h.prod([range, r]);
-    let g = h.apply_move(&crate::kernels::moves::MoveOp::GatherRange, x);
+    let g = h.apply_move(&crate::flat::kernels::moves::MoveOp::GatherRange, x);
     assert!(h.peek(&keep).is_some(), "the route was read through, not resolved");
     assert_eq!(h.show_row(&g, 0), "[21]");
     assert_eq!(h.show_row(&g, 1), "[10, 11]");
@@ -249,7 +249,7 @@ fn gather_range_reads_through_a_route_without_resolving_it() {
 
 #[test]
 fn weave_inverts_unweave() {
-    use crate::kernels::shape::ShapeOp;
+    use crate::flat::kernels::shape::ShapeOp;
     let mut h = Heap::new();
     // Rows [#1 7, #0 1, #0 2] and [#1 8]: lane 0 holds 1, 2; lane 1 holds 8, 7 (out of element order).
     let a = ints(&mut h, &[1, 2]);
@@ -266,8 +266,8 @@ fn weave_inverts_unweave() {
 
 #[test]
 fn an_empty_list_constant_keeps_its_element_shape() {
-    use crate::heap::Const;
-    use crate::inspect::Plain;
+    use crate::flat::heap::Const;
+    use crate::flat::inspect::Plain;
     let mut h = Heap::new();
     let text = Shape::List(Box::new(Shape::Leaf(Kind::I64)));
     let c = h.constant(&Const::List(text, Vec::new()));
@@ -419,15 +419,15 @@ fn a_borrowed_lane_is_never_written() {
 }
 
 mod eval_tests {
-    use crate::col::ColData;
-    use crate::eval::{eval, Builder, Op, Program};
-    use crate::heap::{BoundsIn, Heap, V};
-    use crate::inspect::Plain;
-    use crate::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
+    use crate::flat::col::ColData;
+    use crate::flat::eval::{eval, Builder, Op, Program};
+    use crate::flat::heap::{BoundsIn, Heap, V};
+    use crate::flat::inspect::Plain;
+    use crate::flat::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
 
     /// Host kernels for the tests: a float function, an integer one, and one over a pair.
     struct Sqrt;
-    impl crate::eval::Kernel for Sqrt {
+    impl crate::flat::eval::Kernel for Sqrt {
         fn name(&self) -> &str { "f64:sqrt" }
         fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
             let out: Vec<f64> = h.floats(&x).iter().map(|f| f.sqrt()).collect();
@@ -436,7 +436,7 @@ mod eval_tests {
         }
     }
     struct BitLength;
-    impl crate::eval::Kernel for BitLength {
+    impl crate::flat::eval::Kernel for BitLength {
         fn name(&self) -> &str { "bit_length" }
         fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
             let out: Vec<i64> = h.ints(&x).iter().map(|&v| 64 - (v as u64).leading_zeros() as i64).collect();
@@ -445,7 +445,7 @@ mod eval_tests {
         }
     }
     struct Pow;
-    impl crate::eval::Kernel for Pow {
+    impl crate::flat::eval::Kernel for Pow {
         fn name(&self) -> &str { "f64:pow" }
         fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
             let (a, b) = h.unpair(x);
@@ -459,9 +459,9 @@ mod eval_tests {
     /// A program calls host kernels on whole columns, through a route, and on no rows.
     #[test]
     fn call_runs_host_kernels() {
-        use crate::eval::Call;
+        use crate::flat::eval::Call;
         use std::sync::Arc;
-        let one = |k: Arc<dyn crate::eval::Kernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
+        let one = |k: Arc<dyn crate::flat::eval::Kernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
         let mut h = Heap::new();
         let x = h.leaf(ColData::f64(vec![4.0, 9.0, 2.25]));
         let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
@@ -492,7 +492,7 @@ mod eval_tests {
 
     /// Each row's length of the list in the pair's first field.
     struct Lens;
-    impl crate::eval::Kernel for Lens {
+    impl crate::flat::eval::Kernel for Lens {
         fn name(&self) -> &str { "lens" }
         fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
             let (l, k) = h.unpair(x);
@@ -508,25 +508,25 @@ mod eval_tests {
     /// has no kernel for.
     #[test]
     fn bridge_finds_flat_kernels_by_name() {
-        use crate::eval::Call;
+        use crate::flat::eval::Call;
         use std::sync::Arc;
         struct Corgi;
-        impl corgi::HostKernel for Corgi {
+        impl crate::HostKernel for Corgi {
             fn name(&self) -> &str { "bit_length" }
-            fn input(&self) -> &corgi::Shape { &corgi::Shape::Int }
-            fn output(&self) -> &corgi::Shape { &corgi::Shape::Int }
-            fn eval(&self, v: corgi::Value) -> Result<corgi::Value, String> { Ok(v) }
+            fn input(&self) -> &crate::Shape { &crate::Shape::Int }
+            fn output(&self) -> &crate::Shape { &crate::Shape::Int }
+            fn eval(&self, v: crate::Value) -> Result<crate::Value, String> { Ok(v) }
         }
-        let op = corgi::NumOp::Host(corgi::HostOp(Arc::new(Corgi)));
+        let op = crate::NumOp::Host(crate::HostOp(Arc::new(Corgi)));
         let kernels = |name: &str| (name == "bit_length").then(|| Call(Arc::new(BitLength)));
-        assert!(matches!(crate::bridge::op_of(&op, &kernels), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
-        assert_eq!(crate::bridge::op_of(&op, &|_| None).err().as_deref(), Some("Host(bit_length)"));
+        assert!(matches!(crate::flat::bridge::op_of(&op, &kernels), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
+        assert_eq!(crate::flat::bridge::op_of(&op, &|_| None).err().as_deref(), Some("Host(bit_length)"));
     }
 
     /// `bridge::view` borrows a corgi value's columns and reads as `to_flat`'s copy does.
     #[test]
     fn view_borrows_and_reads_as_the_copy() {
-        use corgi::{Bounds, Value};
+        use crate::{Bounds, Value};
         use std::sync::Arc;
         let text = |rows: &[&str]| {
             let (mut ends, mut bytes) = (Vec::new(), Vec::new());
@@ -545,15 +545,15 @@ mod eval_tests {
         ];
         for v in &values {
             let (mut a, mut b) = (Heap::new(), Heap::new());
-            let x = crate::bridge::view(&mut a, v);
-            let y = crate::bridge::to_flat(&mut b, v);
+            let x = crate::flat::bridge::view(&mut a, v);
+            let y = crate::flat::bridge::to_flat(&mut b, v);
             assert_eq!(a.plain(&x), b.plain(&y), "{v:?}");
         }
         // The leaf is the corgi column itself.
         let v = Value::i64(vec![5, 6, 7]);
-        let ptr = corgi::arrange::borrowed_i64(&v).unwrap().as_ptr();
+        let ptr = crate::arrange::borrowed_i64(&v).unwrap().as_ptr();
         let mut h = Heap::new();
-        let x = crate::bridge::view(&mut h, &v);
+        let x = crate::flat::bridge::view(&mut h, &v);
         assert_eq!(h.ints(&x).as_ptr(), ptr);
     }
 
@@ -563,7 +563,7 @@ mod eval_tests {
         let mut h = Heap::new();
         let e = h.leaf(ColData::i64(vec![3, 1, 2, 2, 2, 2]));
         let v = h.list(BoundsIn::Ends(ColData::u8(vec![2, 4, 6]).into()), e);
-        let (perm, _) = h.sort_rows(&v, crate::heap::Ends::Col(&[3]));
+        let (perm, _) = h.sort_rows(&v, crate::flat::heap::Ends::Col(&[3]));
         assert_eq!(perm, vec![1, 2, 0]);
         let s = h.gather(&[&v], &[0, 0, 0], &perm);
         assert_eq!(h.group_bounds(&s), vec![2, 3]);
@@ -695,7 +695,7 @@ mod eval_tests {
     /// in place. `LATTICE_N` sets the list's length, for measuring.
     #[test]
     fn times_below_each_time_in_linear_memory() {
-        use crate::kernels::{moves::MoveOp, wise::Pred};
+        use crate::flat::kernels::{moves::MoveOp, wise::Pred};
         let body2 = {
             let mut b = Builder::default();
             let p = b.input();
@@ -778,12 +778,12 @@ mod eval_tests {
             let base = list(&mut h, &[&[1, 2, 3], &[], &[10, 20]]);
             // Rows: base rows 0, 2, a miss, 0, 1, 2.
             let routed = h.gather_rows(&base, &[0, 2, usize::MAX, 0, 1, 2]);
-            assert!(matches!(h.header(&routed).kind, crate::heap::NodeKind::Select { .. }), "the list is a route");
+            assert!(matches!(h.header(&routed).kind, crate::flat::heap::NodeKind::Select { .. }), "the list is a route");
             let held = h.share(&routed);
             let seed = h.leaf(ColData::i64(vec![100, 200, 300, 400, 500, 600]));
             let v = h.prod([seed, routed]);
             let out = eval(&mut h, &prog, v);
-            assert!(matches!(h.header(&held).kind, crate::heap::NodeKind::Select { .. }), "the fold resolved the route");
+            assert!(matches!(h.header(&held).kind, crate::flat::heap::NodeKind::Select { .. }), "the fold resolved the route");
             match h.plain(&out) {
                 Plain::Ints(s) => assert_eq!(s, vec![106, 230, 300, 406, 500, 630]),
                 Plain::Tuple(f) => {
@@ -857,11 +857,11 @@ mod eval_tests {
 #[test]
 fn gather_leaves_shared_affine_columns_alone() {
     let mut h = Heap::new();
-    let lane = h.leaf(crate::col::ColData::i64(vec![7, 8, 9]));
+    let lane = h.leaf(crate::flat::col::ColData::i64(vec![7, 8, 9]));
     let s = h.sum(TagsIn::Const { tag: 0, rows: 3 }, [lane]);
-    let crate::heap::NodeKind::Sum { tags, .. } = h.header(&s).kind else { panic!() };
+    let crate::flat::heap::NodeKind::Sum { tags, .. } = h.header(&s).kind else { panic!() };
     let t = h.leaf_on(tags);
-    let other = h.leaf(crate::col::ColData::i64(vec![5]));
+    let other = h.leaf(crate::flat::col::ColData::i64(vec![5]));
     // Two sources, so the constant fast path does not apply and the tag leaf is read in place.
     let g = h.gather(&[&t, &other], &[0, 1, 0], &[2, 0, 1]);
     assert_eq!(&*h.ints(&g), &[0, 5, 0]);
@@ -871,8 +871,8 @@ fn gather_leaves_shared_affine_columns_alone() {
 /// Random values of random shapes for the sort: leaves at each storage, products, sums, lists of
 /// leaves and lists of anything, empty rows and repeats included.
 mod sort_random {
-    use crate::col::ColData;
-    use crate::heap::{Ends, Heap, TagsIn, V};
+    use crate::flat::col::ColData;
+    use crate::flat::heap::{Ends, Heap, TagsIn, V};
 
     struct Rng(u64);
     impl Rng {
@@ -942,9 +942,9 @@ mod sort_random {
             let (nl, hl) = (h.list_with(vec![k], needles), h.list_with(vec![n], sorted));
             let x = h.prod([nl, hl]);
             let out = h.find(x);
-            let crate::inspect::Plain::List(_, pair) = h.plain(&out) else { panic!() };
-            let crate::inspect::Plain::Tuple(fields) = *pair else { panic!() };
-            let (crate::inspect::Plain::Ints(lo), crate::inspect::Plain::Ints(hi)) = (&fields[0], &fields[1]) else { panic!() };
+            let crate::flat::inspect::Plain::List(_, pair) = h.plain(&out) else { panic!() };
+            let crate::flat::inspect::Plain::Tuple(fields) = *pair else { panic!() };
+            let (crate::flat::inspect::Plain::Ints(lo), crate::flat::inspect::Plain::Ints(hi)) = (&fields[0], &fields[1]) else { panic!() };
             let got: Vec<(i64, i64)> = lo.iter().copied().zip(hi.iter().copied()).collect();
             assert_eq!(got, expect, "case {case} {sh:?}");
         }
@@ -954,7 +954,7 @@ mod sort_random {
     /// sides of different sizes, some rows shared and some not.
     #[test]
     fn survey_agrees_with_structural_comparison() {
-        use crate::kernels::order::Run;
+        use crate::flat::kernels::order::Run;
         let mut r = Rng(0x1234_5678_9abc_def1);
         for case in 0..400 {
             let sh = shape(&mut r, 3);
@@ -1100,7 +1100,7 @@ mod sort_random {
     /// An integer leaf at a random storage (`i64`, `u8`, row numbers, a constant, or affine with
     /// any slope), and its values.
     fn any_ints(h: &mut Heap, r: &mut Rng, n: usize) -> (V, Vec<i64>) {
-        use crate::col::Affine;
+        use crate::flat::col::Affine;
         let xs: Vec<i64> = match r.below(5) {
             0 => (0..n).map(|_| r.below(5) as i64 - 2).collect(),
             1 => (0..n).map(|_| r.below(4) as i64).collect(),
@@ -1165,7 +1165,7 @@ mod sort_random {
     /// Lists of floats compare by the floats' keys, a row that is a prefix of another first.
     #[test]
     fn lists_of_floats_compare_lexicographically() {
-        use crate::col::key;
+        use crate::flat::col::key;
         let mut r = Rng(0x7777_1234_abcd_0001);
         for case in 0..200 {
             let n = 1 + r.below(10) as usize;
@@ -1212,10 +1212,10 @@ mod sort_random {
     /// review).
     mod review {
         use super::{picks, Rng, Sh};
-        use crate::col::{key, Affine, ColData, ColRef};
-        use crate::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
-        use crate::kernels::order::Run;
-        use crate::kernels::rows::Red;
+        use crate::flat::col::{key, Affine, ColData, ColRef};
+        use crate::flat::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
+        use crate::flat::kernels::order::Run;
+        use crate::flat::kernels::rows::Red;
 
         /// A row as plain Rust, ordered structurally by the derived `Ord`.
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1232,7 +1232,7 @@ mod sort_random {
                 }
                 NodeKind::Leaf { col, kind } => {
                     if col == NONE || r >= rows {
-                        return if kind == crate::col::Kind::F64 { Val::F(key(0.0)) } else { Val::I(0) };
+                        return if kind == crate::flat::col::Kind::F64 { Val::F(key(0.0)) } else { Val::I(0) };
                     }
                     match h.col(col) {
                         ColRef::F64(s) => Val::F(key(s[r])),
@@ -1550,7 +1550,7 @@ mod sort_random {
                         NodeKind::Select { .. } => routes += 1,
                         NodeKind::Sum { .. } => sums += 1,
                         NodeKind::List { .. } => lists += 1,
-                        NodeKind::Leaf { col, .. } if col != NONE => match h.cols[col] { crate::heap::Slot::Dead => {}, _ => match h.col(col) { ColRef::Affine(_) => affine += 1, ColRef::U8(_) => bytes += 1, _ => {} } },
+                        NodeKind::Leaf { col, .. } if col != NONE => match h.cols[col] { crate::flat::heap::Slot::Dead => {}, _ => match h.col(col) { ColRef::Affine(_) => affine += 1, ColRef::U8(_) => bytes += 1, _ => {} } },
                         _ => {}
                     }
                 }
@@ -1567,8 +1567,8 @@ mod sort_random {
 /// each needle's range against a plain model, over rows of one long and many short haystacks.
 #[test]
 fn find_floats_by_their_keys() {
-    use crate::col::key;
-    use crate::heap::NodeKind;
+    use crate::flat::col::key;
+    use crate::flat::heap::NodeKind;
     let vals = [f64::NEG_INFINITY, -1.5, -0.0, 0.0, 0.5, 2.0, f64::INFINITY, f64::NAN, -f64::NAN];
     let mut r = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
@@ -1609,8 +1609,8 @@ fn find_floats_by_their_keys() {
 /// list held elsewhere as it was; empty rows, floats and `all` (bytes) too.
 #[test]
 fn scan_writes_in_place_only_into_an_unshared_list() {
-    use crate::heap::NodeKind;
-    use crate::kernels::rows::Red;
+    use crate::flat::heap::NodeKind;
+    use crate::flat::kernels::rows::Red;
     let list = |h: &mut Heap| { let e = h.leaf(ColData::i64(vec![1, 2, 3, 4, 5, 6])); h.list_with(vec![2, 2, 5, 6], e) };
     let mut h = Heap::new();
     let x = list(&mut h);
@@ -1654,7 +1654,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     // A side that is affine (row numbers) is read, not written.
     let mask = h.leaf(ColData::u8(vec![1, 0, 1]));
     let then = h.leaf(ColData::i64(vec![7, 7, 7]));
-    let rows = h.affine_leaf(crate::col::Affine::iota(3));
+    let rows = h.affine_leaf(crate::flat::col::Affine::iota(3));
     let out = h.select(mask, then, rows);
     assert_eq!(&*h.ints(&out), &[7, 1, 7]);
     // Bytes against words, and a constant against words: written into the words.
@@ -1663,7 +1663,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     let out = h.select(mask, bytes, words);
     assert_eq!(&*h.ints(&out), &[1, 400]);
     let mask = h.leaf(ColData::u8(vec![1, 0]));
-    let (k, words) = (h.affine_leaf(crate::col::Affine::constant(5, 2)), h.leaf(ColData::i64(vec![300, 400])));
+    let (k, words) = (h.affine_leaf(crate::flat::col::Affine::constant(5, 2)), h.leaf(ColData::i64(vec![300, 400])));
     let out = h.select(mask, k, words);
     assert_eq!(&*h.ints(&out), &[5, 400]);
     // Bytes blend as bytes.
@@ -1675,9 +1675,9 @@ fn select_writes_in_place_only_into_an_unshared_side() {
 
 /// Survey and find (from the December 3 review): targeted cases and a random test over routes with misses.
 mod review_survey {
-    use crate::col::{Affine, ColData, Kind};
-    use crate::heap::{BoundsIn, Heap, TagsIn, V};
-    use crate::kernels::order::Run;
+    use crate::flat::col::{Affine, ColData, Kind};
+    use crate::flat::heap::{BoundsIn, Heap, TagsIn, V};
+    use crate::flat::kernels::order::Run;
 
     fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
 
@@ -1808,7 +1808,7 @@ mod review_survey {
     fn sorted_route(h: &mut Heap, v: &V, picks: &[usize]) -> (V, V) {
         let k = picks.len();
         let copy = h.gather_copy(&[v], &vec![0; k], picks);
-        let (perm, _) = h.sort_rows(&copy, crate::heap::Ends::Col(&[k as i64]));
+        let (perm, _) = h.sort_rows(&copy, crate::flat::heap::Ends::Col(&[k as i64]));
         let q: Vec<usize> = perm.iter().map(|&i| picks[i]).collect();
         let route = h.gather(&[v], &vec![0; k], &q);
         let sorted_copy = h.gather_copy(&[v], &vec![0; k], &q);
@@ -1851,7 +1851,7 @@ mod review_survey {
             let (n, ka, kb) = (r.below(12) as usize, 1 + r.below(20) as usize, 1 + r.below(20) as usize);
             let mut h = Heap::new();
             let v = value(&mut h, &mut r, &sh, n);
-            if matches!(h.header(&v).kind, crate::heap::NodeKind::Leaf { .. }) { continue; }
+            if matches!(h.header(&v).kind, crate::flat::heap::NodeKind::Leaf { .. }) { continue; }
             let (pa, pb) = (picks(&mut r, ka, n), picks(&mut r, kb, n));
             let (ra, ca) = sorted_route(&mut h, &v, &pa);
             let (rb, cb) = sorted_route(&mut h, &v, &pb);
@@ -1879,7 +1879,7 @@ mod review_survey {
             let (n, kh, kn) = (r.below(12) as usize, 1 + r.below(20) as usize, 1 + r.below(8) as usize);
             let mut h = Heap::new();
             let v = value(&mut h, &mut r, &sh, n);
-            if matches!(h.header(&v).kind, crate::heap::NodeKind::Leaf { .. }) { continue; }
+            if matches!(h.header(&v).kind, crate::flat::heap::NodeKind::Leaf { .. }) { continue; }
             let ph = picks(&mut r, kh, n);
             let (hay, hay_copy) = sorted_route(&mut h, &v, &ph);
             let pn = picks(&mut r, kn, n);
@@ -1892,9 +1892,9 @@ mod review_survey {
             let x = h.prod([nl, hl]);
             let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let out = h.find(x);
-                let crate::inspect::Plain::List(_, pair) = h.plain(&out) else { panic!() };
-                let crate::inspect::Plain::Tuple(fields) = *pair else { panic!() };
-                let (crate::inspect::Plain::Ints(lo), crate::inspect::Plain::Ints(hi)) = (&fields[0], &fields[1]) else { panic!() };
+                let crate::flat::inspect::Plain::List(_, pair) = h.plain(&out) else { panic!() };
+                let crate::flat::inspect::Plain::Tuple(fields) = *pair else { panic!() };
+                let (crate::flat::inspect::Plain::Ints(lo), crate::flat::inspect::Plain::Ints(hi)) = (&fields[0], &fields[1]) else { panic!() };
                 lo.iter().copied().zip(hi.iter().copied()).collect::<Vec<(i64, i64)>>()
             }));
             if !matches!(&got, Ok(g) if *g == expect) { fails.push(format!("case {case} {sh:?}: {:?} vs {expect:?}", got.as_ref().ok())); }
@@ -1909,8 +1909,8 @@ mod review_survey {
 /// random tests do not make (wide integers, all bytes, -0.0 and NaN, affine slopes, stride and
 /// one-per-row lists, constant-tag sums, sums whose lane offsets do not rise, routes).
 mod review_sort {
-    use crate::col::{key, Affine, ColData, ColRef};
-    use crate::heap::{BoundsIn, Ends, Heap, NodeKind, TagsIn, NONE, V};
+    use crate::flat::col::{key, Affine, ColData, ColRef};
+    use crate::flat::heap::{BoundsIn, Ends, Heap, NodeKind, TagsIn, NONE, V};
 
     struct Rng(u64);
     impl Rng {
@@ -2126,15 +2126,15 @@ mod review_sort {
 
 #[test]
 fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
-    use crate::kernels::wise::{Bin, Num};
+    use crate::flat::kernels::wise::{Bin, Num};
     let mut xs: Vec<i64> = vec![0, 1, -1, 2, -2, 59, 60, 61, -59, -60, -61, i64::MAX, i64::MIN, i64::MIN + 1, i64::MAX - 1];
     let mut r: u64 = 0x9E3779B97F4A7C15;
     for _ in 0..2000 { r ^= r << 13; r ^= r >> 7; r ^= r << 17; xs.push(r as i64); xs.push((r as i64) >> (r % 63)); }
     let ks: Vec<i64> = vec![2, 3, 7, 10, 60, 64, 1 << 32, 1000003, i64::MAX, -2, -3, -60, -64, -(1 << 40), i64::MIN + 1];
     for &k in &ks {
         for (op, f) in [(Bin::Div, i64::wrapping_div as fn(i64, i64) -> i64), (Bin::Rem, i64::wrapping_rem)] {
-            let mut h = crate::heap::Heap::new();
-            let a = h.leaf(crate::col::ColData::i64(xs.clone()));
+            let mut h = crate::flat::heap::Heap::new();
+            let a = h.leaf(crate::flat::col::ColData::i64(xs.clone()));
             let out = h.bin_k(a, op, Num::I(k), false);
             let want: Vec<i64> = xs.iter().map(|&x| f(x, k)).collect();
             assert_eq!(h.ints(&out).to_vec(), want, "{op:?} by {k}");
@@ -2146,32 +2146,32 @@ fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
 fn a_list_literal_compare_translates() {
     // corgi's optimizer makes `(xs, [..]) eq` one `ListImm` node, which flat runs as the literal,
     // routed to every row, and the comparison.
-    use corgi::{CmpOp, NodeRef, NumOp, Value};
-    let g = corgi::optimize(&corgi::parse_ml("(input, [1, 2]) eq").unwrap());
+    use crate::{CmpOp, NodeRef, NumOp, Value};
+    let g = crate::optimize(&crate::parse_ml("(input, [1, 2]) eq").unwrap());
     assert!(g.nodes().any(|n| matches!(n, NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(..)), _))));
-    let prog = crate::bridge::translate(&g).unwrap();
+    let prog = crate::flat::bridge::translate(&g).unwrap();
     let input = Value::List(vec![2, 2, 4, 6].into(), Box::new(Value::i64(vec![1, 2, 1, 2, 2, 1])));
     let mut h = Heap::new();
-    let x = crate::bridge::view(&mut h, &input);
-    let out = crate::eval::Eval::default().run(&mut h, &prog, x);
+    let x = crate::flat::bridge::view(&mut h, &input);
+    let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
     assert_eq!(h.ints(&out).to_vec(), vec![1, 0, 1, 0]);
 }
 
 #[test]
 fn to_corgi_puts_sum_lanes_in_row_order() {
     // Rows: lane 1 at 2, lane 0 at 1, lane 1 at 0; lane 0 holds a row no tag names.
-    use crate::heap::TagsIn;
+    use crate::flat::heap::TagsIn;
     let mut h = Heap::new();
     let (l0, l1) = (ints(&mut h, &[10, 11]), ints(&mut h, &[20, 21, 22]));
     let s = h.sum(TagsIn::Column { tags: vec![1, 0, 1], offs: vec![2, 1, 0] }, [l0, l1]);
-    let want = corgi::Value::sum(vec![1, 0, 1], vec![corgi::Value::i64(vec![11]), corgi::Value::i64(vec![22, 20])]);
-    assert_eq!(crate::bridge::to_corgi(&mut h, &s), want);
+    let want = crate::Value::sum(vec![1, 0, 1], vec![crate::Value::i64(vec![11]), crate::Value::i64(vec![22, 20])]);
+    assert_eq!(crate::flat::bridge::to_corgi(&mut h, &s), want);
 }
 
 #[test]
 fn float_results_agree_with_corgi_on_special_values() {
     // A computed NaN loses its sign and payload in both engines; inputs keep every bit.
-    use corgi::Value;
+    use crate::Value;
     let specials = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN, -f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
     let (a, b): (Vec<f64>, Vec<f64>) = specials.iter().flat_map(|&x| specials.iter().map(move |&y| (x, y))).unzip();
     let pairs = Value::Prod(vec![Value::f64(a.clone()), Value::f64(b)]);
@@ -2183,13 +2183,13 @@ fn float_results_agree_with_corgi_on_special_values() {
         ("let (x, y) = input in (x, y) min", &pairs), ("input fold_add", &lists), ("input fold_mul", &lists),
         ("input scan_add", &lists), ("input scan_mul", &lists),
     ] {
-        let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
-        let want = corgi::eval_graph(&g, input.clone());
-        let prog = crate::bridge::translate(&g).unwrap();
+        let g = crate::optimize(&crate::parse_ml(src).unwrap());
+        let want = crate::eval_graph(&g, input.clone());
+        let prog = crate::flat::bridge::translate(&g).unwrap();
         let mut h = Heap::new();
-        let x = crate::bridge::view(&mut h, input);
-        let out = crate::eval::Eval::default().run(&mut h, &prog, x);
-        assert_eq!(crate::bridge::to_corgi(&mut h, &out), want, "{src}");
+        let x = crate::flat::bridge::view(&mut h, input);
+        let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
+        assert_eq!(crate::flat::bridge::to_corgi(&mut h, &out), want, "{src}");
     }
 }
 
@@ -2197,7 +2197,7 @@ fn float_results_agree_with_corgi_on_special_values() {
 fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
     // A range near `i64::MAX` on a row that does not start at element 0 overflowed; a sort limit of
     // `usize::MAX` overflowed. Both now give corgi's answer.
-    use corgi::Value;
+    use crate::Value;
     let (min, max) = (i64::MIN, i64::MAX);
     let lists = |rows: &[&[i64]]| {
         let mut ends = Vec::new();
@@ -2215,13 +2215,13 @@ fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
         ("input sort_limit 18446744073709551615".into(), lists(&[&[3, 1, 2], &[], &[5, 4]])),
     ];
     for (src, input) in cases {
-        let g = corgi::optimize(&corgi::parse_ml(&src).unwrap());
-        let want = corgi::eval_graph(&g, input.clone());
-        let prog = crate::bridge::translate(&g).unwrap();
+        let g = crate::optimize(&crate::parse_ml(&src).unwrap());
+        let want = crate::eval_graph(&g, input.clone());
+        let prog = crate::flat::bridge::translate(&g).unwrap();
         let mut h = Heap::new();
-        let x = crate::bridge::view(&mut h, &input);
-        let out = crate::eval::Eval::default().run(&mut h, &prog, x);
-        assert_eq!(crate::bridge::to_corgi(&mut h, &out), want, "{src}");
+        let x = crate::flat::bridge::view(&mut h, &input);
+        let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
+        assert_eq!(crate::flat::bridge::to_corgi(&mut h, &out), want, "{src}");
     }
 }
 
@@ -2230,9 +2230,9 @@ fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
 /// output type of the rest. Not covered: corgi's `Ref` type, which flat does not have (`ref`
 /// then `map` or `sort` is a type error in corgi and not in flat), and host ops.
 mod typing {
-    use corgi::Shape as C;
-    use crate::bridge::{flat_shape, translate};
-    use crate::eval::Eval;
+    use crate::Shape as C;
+    use crate::flat::bridge::{flat_shape, translate};
+    use crate::flat::eval::Eval;
 
     fn shapes() -> Vec<C> {
         let (i, f) = (C::Int, C::Float);
@@ -2270,11 +2270,11 @@ mod typing {
     fn typing_agrees_with_corgi_over_ops_and_shapes() {
         let (mut n, mut typed, mut bad) = (0, 0, Vec::new());
         for src in programs() {
-            let g = corgi::optimize(&corgi::parse_ml(src).unwrap_or_else(|e| panic!("{src}: {e}")));
+            let g = crate::optimize(&crate::parse_ml(src).unwrap_or_else(|e| panic!("{src}: {e}")));
             let prog = translate(&g).unwrap();
             for shape in shapes() {
                 n += 1;
-                let want = corgi::shape_of(&g, &shape);
+                let want = crate::shape_of(&g, &shape);
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Eval::default().shape_of(&prog, &flat_shape(&shape))));
                 match (&want, &got) {
                     (Err(_), Ok(Err(_))) => {}
