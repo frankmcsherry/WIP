@@ -688,6 +688,74 @@ mod eval_tests {
         b.finish(o)
     }
 
+    /// For each time in a list of distinct two-lane times, how many others are below it in the
+    /// partial order (zero for a minimal time), with memory linear in the list:
+    /// `(x, x) cap_list map ((ts, t) -> ((t, 0), ts) fold (((t, c), u) -> (t, c + (u <= t and u != t))))`.
+    /// Each time gets the whole list by `cap_list`, a route to one shared row, which the fold reads
+    /// in place. `LATTICE_N` sets the list's length, for measuring.
+    #[test]
+    fn times_below_each_time_in_linear_memory() {
+        use crate::kernels::{moves::MoveOp, wise::Pred};
+        let body2 = {
+            let mut b = Builder::default();
+            let p = b.input();
+            let (s, u) = (b.op(Op::Field(0), p), b.op(Op::Field(1), p));
+            let (t, c) = (b.op(Op::Field(0), s), b.op(Op::Field(1), s));
+            let (ta, tb, ua, ub) = (b.op(Op::Field(0), t), b.op(Op::Field(1), t), b.op(Op::Field(0), u), b.op(Op::Field(1), u));
+            let (pa, pb, pn) = (b.tuple(&[ua, ta]), b.tuple(&[ub, tb]), b.tuple(&[u, t]));
+            let (la, lb, ne) = (b.op(WiseOp::Cmp(Pred::Le), pa), b.op(WiseOp::Cmp(Pred::Le), pb), b.op(WiseOp::Cmp(Pred::Ne), pn));
+            let ab = b.tuple(&[la, lb]);
+            let m1 = b.op(WiseOp::Bin(Bin::And), ab);
+            let m1n = b.tuple(&[m1, ne]);
+            let m = b.op(WiseOp::Bin(Bin::And), m1n);
+            let cm = b.tuple(&[c, m]);
+            let c2 = b.op(WiseOp::Bin(Bin::Add), cm);
+            let o = b.tuple(&[t, c2]);
+            b.finish(o)
+        };
+        let body1 = {
+            let mut b = Builder::default();
+            let e = b.input();
+            let (ts, t) = (b.op(Op::Field(0), e), b.op(Op::Field(1), e));
+            let a = b.op(Op::Field(0), t);
+            let z = b.op(WiseOp::BinK(Bin::Mul, Num::I(0), false), a);
+            let seed = b.tuple(&[t, z]);
+            let fi = b.tuple(&[seed, ts]);
+            let r = b.op(Op::Fold(body2), fi);
+            let o = b.op(Op::Field(1), r);
+            b.finish(o)
+        };
+        let prog = {
+            let mut b = Builder::default();
+            let i = b.input();
+            let p = b.tuple(&[i, i]);
+            let c = b.op(MoveOp::CapList, p);
+            let o = b.op(Op::Map(body1), c);
+            b.finish(o)
+        };
+        let n: usize = std::env::var("LATTICE_N").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+        // Distinct times: a grid walk with some incomparable pairs.
+        let mut r = 0x2545_f491_4f6c_dd1du64;
+        let mut seen = std::collections::HashSet::new();
+        let mut times = Vec::new();
+        while times.len() < n {
+            r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+            let t = ((r % 1000) as i64, ((r >> 20) % 1000) as i64);
+            if seen.insert(t) { times.push(t); }
+        }
+        let mut h = Heap::new();
+        let a = h.leaf(ColData::i64(times.iter().map(|t| t.0).collect()));
+        let bl = h.leaf(ColData::i64(times.iter().map(|t| t.1).collect()));
+        let e = h.prod([a, bl]);
+        let x = h.list(BoundsIn::Ends(ColData::i64(vec![n as i64]).into()), e);
+        let out = eval(&mut h, &prog, x);
+        let Plain::List(_, counts) = h.plain(&out) else { panic!("a list expected") };
+        if n <= 2000 {
+            let expect: Vec<i64> = times.iter().map(|t| times.iter().filter(|u| u.0 <= t.0 && u.1 <= t.1 && *u != t).count() as i64).collect();
+            assert_eq!(*counts, Plain::Ints(expect));
+        }
+    }
+
     /// A fold and a scan over a routed list (rows that share base rows, and misses) read the base
     /// list in place: the route is still a route afterwards, as `cap_list` leaves it for a list
     /// shared by every row.
