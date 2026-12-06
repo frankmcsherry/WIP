@@ -2224,3 +2224,46 @@ fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
         assert_eq!(crate::bridge::to_corgi(&mut h, &out), want, "{src}");
     }
 }
+
+/// Typing by running on zero rows, for the ops whose rules are written (`check_wise`): flat's
+/// typer and corgi's agree on which programs are ill-typed, and on the output type of the rest.
+#[test]
+fn wise_ops_type_as_corgi_types_them() {
+    use corgi::Shape as C;
+    let (i, f) = (C::Int, C::Float);
+    let l = |s: C| C::List(Box::new(s));
+    let p = |fs: &[C]| C::Prod(fs.to_vec());
+    let unary_shapes = vec![i.clone(), f.clone(), l(i.clone()), p(&[i.clone(), i.clone()])];
+    let pair_shapes = vec![
+        p(&[i.clone(), i.clone()]), p(&[f.clone(), f.clone()]), p(&[i.clone(), f.clone()]), p(&[f.clone(), i.clone()]),
+        p(&[l(i.clone()), l(i.clone())]), p(&[i.clone(), l(i.clone())]), p(&[p(&[i.clone(), f.clone()]), p(&[i.clone(), f.clone()])]),
+        p(&[p(&[i.clone(), f.clone()]), p(&[f.clone(), i.clone()])]),
+    ];
+    let triple_shapes = vec![
+        p(&[i.clone(), i.clone(), i.clone()]), p(&[i.clone(), f.clone(), f.clone()]), p(&[f.clone(), i.clone(), i.clone()]),
+        p(&[i.clone(), i.clone(), f.clone()]), p(&[i.clone(), l(i.clone()), l(i.clone())]), p(&[l(i.clone()), i.clone(), i.clone()]),
+    ];
+    let unary = ["input neg", "input to_float", "(input, 2) add", "(input, 2.5) mul", "(input, 2) rem", "(input, 2.5) rem",
+        "(input, 3) lt", "(input, 2.5) ge", "(input, 7) and", "input shl_b64 3", "(input, 2) div"];
+    let binary = ["add", "sub", "mul", "div", "rem", "min", "max", "xor", "or", "lt", "eq", "ne"];
+    let mut cases: Vec<(String, C)> = Vec::new();
+    for src in unary { for s in &unary_shapes { cases.push((src.into(), s.clone())); } }
+    for op in binary { for s in &pair_shapes { cases.push((format!("(input.0, input.1) {op}"), s.clone())); } }
+    for s in &triple_shapes { cases.push(("(input.0, input.1, input.2) select".into(), s.clone())); }
+    let (mut agree, mut typed) = (0, 0);
+    for (src, shape) in &cases {
+        let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
+        let want = corgi::shape_of(&g, shape);
+        let prog = crate::bridge::translate(&g).unwrap();
+        let got = crate::eval::Eval::default().shape_of(&prog, &crate::bridge::flat_shape(shape));
+        match (&want, &got) {
+            (Err(_), Err(_)) => {}
+            (Ok(w), Ok(g)) => { assert!(crate::bridge::flat_shape(w).same_type(g), "{src} on {shape}: corgi {w}, flat {g:?}"); typed += 1; }
+            _ => panic!("{src} on {shape}: corgi {want:?}, flat {got:?}"),
+        }
+        agree += 1;
+    }
+    eprintln!("wise typing: {agree} cases agree, {typed} well-typed, {} ill-typed", agree - typed);
+    assert_eq!(agree, cases.len());
+    assert!(typed > 0 && typed < cases.len(), "both well- and ill-typed cases: {typed} of {}", cases.len());
+}

@@ -29,6 +29,11 @@ pub enum Kind {
     F64,
 }
 
+impl Kind {
+    /// An integer storage (corgi's `Int`), of either width.
+    pub fn is_int(self) -> bool { !matches!(self, Kind::F64) }
+}
+
 /// A lane borrowed from an input: a read-only range of its buffer, held for the life of the arena
 /// that evaluates over it.
 #[derive(Clone, Copy)]
