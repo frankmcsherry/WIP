@@ -181,14 +181,18 @@ fn a_variant_name_two_enums_share_is_written_with_its_enum() {
     assert!(parse_ml(&format!("{both} input inject Nope::Bar")).is_err());
 }
 
+use corgi::flat::{col::ColData, heap::{Heap, V}};
+
 /// `x -> 2x` over Ints, as a host kernel.
 struct Double;
 impl HostKernel for Double {
     fn name(&self) -> &str { "double" }
     fn input(&self) -> &Shape { &Shape::Int }
     fn output(&self) -> &Shape { &Shape::Int }
-    fn eval(&self, input: Value) -> Result<Value, String> {
-        Ok(Value::i64(input.as_i64("double")?.iter().map(|x| 2 * x).collect()))
+    fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+        let out: Vec<i64> = h.ints(&x).iter().map(|x| 2 * x).collect();
+        h.release(x);
+        h.leaf(ColData::i64(out))
     }
 }
 

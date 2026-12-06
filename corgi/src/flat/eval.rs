@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::flat::heap::TypeError;
-use crate::flat::heap::{Const, Heap, V};
+use crate::flat::heap::{Const, Heap, Shape, V};
 use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
 /// One operation on one input value: the structural core, one family of kernels, or a body.
@@ -49,55 +49,13 @@ pub enum Op {
     Check(Pattern),
 }
 
-/// A shape with holes, as an ascription states it (corgi's `Pattern`).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Pattern {
-    /// Anything.
-    Any,
-    Tuple(Vec<Pattern>),
-    Int,
-    Float,
-    List(Box<Pattern>),
-    Sum(Vec<Pattern>),
-}
+/// An ascription's pattern: corgi's, checked against headers (`Pattern::check_sh`).
+pub use crate::Pattern;
 
-impl Pattern {
-    /// Whether `s` fits the pattern; if not, which part of the pattern fails, and on what.
-    pub fn check(&self, s: crate::flat::heap::Sh<'_>) -> Result<(), TypeError> {
-        let fits = match self {
-            Pattern::Any => return Ok(()),
-            Pattern::Tuple(ps) if s.arity() == Some(ps.len()) => return ps.iter().enumerate().try_for_each(|(i, p)| p.check(s.field(i))),
-            Pattern::Sum(ps) if s.lanes() == Some(ps.len()) => return ps.iter().enumerate().try_for_each(|(i, p)| p.check(s.lane(i))),
-            Pattern::List(p) => match s.elem() { Some(e) => return p.check(e), None => false },
-            Pattern::Int => s.is_int(),
-            Pattern::Float => s.leaf().is_some_and(|k| !k.is_int()),
-            _ => false,
-        };
-        if fits { Ok(()) } else { Err(TypeError(format!("the pattern {self:?} does not fit {s:?}"))) }
-    }
-}
-
-/// A host kernel: a function on columns supplied from outside flat, written against the arena's
-/// own interface (`Heap::ints`, `floats`, `field`, `unpair`, `elems`, `ends`, and the builders
-/// `leaf`, `prod`, `list`, `sum`), not against corgi's types.
-///
-/// The contract, which the evaluator relies on and checks only in part:
-/// - Deterministic, with no side effects, so that a program could merge equal calls or drop
-///   unused ones (nothing does yet).
-/// - Row-local: output row `i` depends only on input row `i`, since batches are split and joined
-///   differently with worker count and inside bodies.
-/// - `eval` takes its input (routes resolved at every depth, so its columns read as plain
-///   slices) and returns a value with as many rows, possibly zero; the evaluator checks the row
-///   count.
-/// - Failure on data is a value (a sum), not a panic.
-pub trait Kernel: Send + Sync + 'static {
-    fn name(&self) -> &str;
-    fn eval(&self, h: &mut Heap<'_>, x: V) -> V;
-}
-
-/// A host kernel as an op, named by its kernel.
+/// A host kernel as an op, named by its kernel: corgi's [`crate::HostKernel`], which is written
+/// against the arena.
 #[derive(Clone)]
-pub struct Call(pub Arc<dyn Kernel>);
+pub struct Call(pub Arc<dyn crate::HostKernel>);
 
 impl std::fmt::Debug for Call {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Call({})", self.0.name()) }
@@ -270,16 +228,13 @@ impl Eval {
     }
 
     fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> Result<V, TypeError> {
+        if let Err(e) = Self::check(h, op, &x) { return Err(Self::note_one_field(h, op, &x, e)); }
         let out = match op {
-            Op::Id => x,
-            Op::Check(p) => { p.check(h.sh(&x))?; x }
+            Op::Id | Op::Check(_) => x,
             // `ref` is a semantic no-op: a route over the whole value would only be resolved later.
             Op::Ref => x,
             Op::Clone => { h.flat(&x); x }
-            Op::Field(i) => {
-                if h.sh(&x).arity().is_none_or(|n| *i >= n) { return crate::flat::heap::TypeError::expected("field", &format!("a product of more than {i} fields"), h.sh(&x)); }
-                h.field(x, *i)
-            }
+            Op::Field(i) => h.field(x, *i),
             Op::Lit(c) => {
                 let rows = h.rows(&x);
                 h.release(x);
@@ -298,36 +253,87 @@ impl Eval {
                 out
             }
             Op::Unit => { let rows = h.rows(&x); h.release(x); h.unit(rows) }
-            Op::Shape(op) => { h.check_shape(op, &x)?; h.apply_shape(op, x) }
-            Op::Move(op) => { h.check_move(op, &x)?; h.apply_move(op, x) }
-            Op::Wise(op) => { h.check_wise(op, &x)?; h.apply_wise(op, x) }
-            Op::Rows(op) => { h.check_rows(op, &x)?; h.apply_rows(op, x) }
-            Op::Order(op) => { h.check_order(op, &x)?; h.apply_order(op, x) }
+            Op::Shape(op) => h.apply_shape(op, x),
+            Op::Move(op) => h.apply_move(op, x),
+            Op::Wise(op) => h.apply_wise(op, x),
+            Op::Rows(op) => h.apply_rows(op, x),
+            Op::Order(op) => h.apply_order(op, x),
             Op::Call(c) => {
+                let k = &c.0;
                 let rows = h.rows(&x);
+                let output = crate::flat::bridge::flat_shape(k.output());
+                // Typed from the declared output, without calling the kernel.
+                if rows == 0 { h.release(x); return Ok(h.empty(&output)); }
                 h.flat_all(&x);
-                let out = c.0.eval(h, x);
-                assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", c.0.name(), h.rows(&out));
+                let out = k.eval(h, x);
+                assert!(h.sh(&out).is_type(&output), "{}: declared output {}, returned {}", k.name(), k.output(), h.sh(&out));
+                assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", k.name(), h.rows(&out));
                 out
             }
-            Op::Map(p) => { h.check_body(op, &x)?; return h.map_elems(x, |h, e| self.try_run(h, p, e)) }
+            Op::Map(p) => return h.map_elems(x, |h, e| self.try_run(h, p, e)),
             Op::FoldScan(p) => {
-                h.check_body(op, &x)?;
                 let (seed, list) = h.unpair(x);
                 return h.fold_scan_rows(seed, list, |h, pair| self.try_run(h, p, pair));
             }
             Op::MapSum(arms) => {
-                h.check_body(op, &x)?;
                 let lanes: Vec<usize> = arms.iter().map(|(k, _)| *k).collect();
                 return h.map_lanes(x, &lanes, |h, i, v| self.try_run(h, &arms[i].1, v));
             }
             Op::Fold(p) => {
-                h.check_body(op, &x)?;
                 let (seed, list) = h.unpair(x);
                 return h.fold_rows(seed, list, |h, pair| self.try_run(h, p, pair));
             }
         };
         Ok(out)
+    }
+
+    /// The op's shape rule on its operand, read from the headers before any kernel runs. A body's
+    /// own type is checked when the body runs.
+    fn check(h: &Heap<'_>, op: &Op, x: &V) -> Result<(), TypeError> {
+        match op {
+            Op::Id | Op::Ref | Op::Clone | Op::Lit(_) | Op::Unit => Ok(()),
+            Op::Check(p) => p.check_sh(h.sh(x)).map_err(TypeError),
+            Op::Field(i) => match h.sh(x).arity() {
+                Some(n) if *i < n => Ok(()),
+                _ => TypeError::expected("field", &format!("a product of more than {i} fields"), h.sh(x)),
+            },
+            Op::Shape(op) => h.check_shape(op, x),
+            Op::Move(op) => h.check_move(op, x),
+            Op::Wise(op) => h.check_wise(op, x),
+            Op::Rows(op) => h.check_rows(op, x),
+            Op::Order(op) => h.check_order(op, x),
+            Op::Call(c) => {
+                let k = &c.0;
+                crate::ops::host::check_declared(&**k).map_err(TypeError)?;
+                if h.sh(x).is_type(&crate::flat::bridge::flat_shape(k.input())) { Ok(()) }
+                else { TypeError::expected(k.name(), &format!("input {}", k.input()), h.sh(x)) }
+            }
+            Op::Map(_) | Op::FoldScan(_) | Op::MapSum(_) | Op::Fold(_) => h.check_body(op, x),
+        }
+    }
+
+    /// A shape error, with corgi's note when the operand holds a one-field tuple where the op
+    /// would take its field: the trap of writing `(e)` for `e`. Found by checking the op again on
+    /// the operand's shape with every one-field tuple replaced by its field, which costs nothing
+    /// unless there is an error. An ascription notes it itself, at the part that fails.
+    fn note_one_field(h: &mut Heap<'_>, op: &Op, x: &V, e: TypeError) -> TypeError {
+        fn peel(s: &Shape) -> Shape {
+            match s {
+                Shape::Prod(fs) if fs.len() == 1 => peel(&fs[0]),
+                Shape::Prod(fs) => Shape::Prod(fs.iter().map(peel).collect()),
+                Shape::Sum(ls) => Shape::Sum(ls.iter().map(peel).collect()),
+                Shape::List(e) => Shape::List(Box::new(peel(e))),
+                Shape::Leaf(k) => Shape::Leaf(*k),
+            }
+        }
+        if matches!(op, Op::Check(_)) { return e; }
+        let shape = h.shape(x);
+        let peeled = peel(&shape);
+        if peeled == shape { return e; }
+        let y = h.empty(&peeled);
+        let fits = Self::check(h, op, &y).is_ok();
+        h.release(y);
+        if fits { TypeError(e.0 + crate::shape::ONE_FIELD) } else { e }
     }
 }
 

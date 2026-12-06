@@ -754,8 +754,15 @@ impl<'h> Sh<'h> {
     }
 }
 
+/// A shape in a message, written as corgi writes it: `Int`, `(Int, List<Float>)`, `{() | Int}`.
+impl std::fmt::Display for Sh<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.shape()) }
+}
 impl std::fmt::Debug for Sh<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self.shape()) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.shape()) }
+}
+impl std::fmt::Display for Shape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", crate::flat::bridge::corgi_shape(self)) }
 }
 
 /// A shape error: an operand of the wrong kind or structure. It is what typing a program reports.

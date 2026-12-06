@@ -20,7 +20,7 @@ mod common_data;
 mod common {
     pub use crate::bench_common::{bytes_col, int_lists, Cfg, Rng};
     use corgi::flat::bridge::{plain, to_flat, translate};
-    use corgi::{Program, Value};
+    use corgi::{Graph, NumOp, Value};
     use corgi::flat::eval::Eval;
     use corgi::flat::heap::Heap;
     use std::time::Instant;
@@ -39,11 +39,11 @@ mod common {
     }
 
     /// Each engine's ops by own time, side by side, for one run of the program.
-    fn profile(name: &str, rows: usize, p: &Program, prog: &corgi::flat::eval::Program, input: &Value) {
+    fn profile(name: &str, rows: usize, p: &Graph<NumOp>, prog: &corgi::flat::eval::Program, input: &Value) {
         #[cfg(feature = "cprofile")]
         let corgi: Vec<(String, u64, std::time::Duration)> = {
             corgi::explain::profile::reset();
-            std::hint::black_box(p.run(input.clone()));
+            std::hint::black_box(corgi::reference::eval_graph(p, input.clone()));
             corgi::explain::profile::report()
         };
         #[cfg(not(feature = "cprofile"))]
@@ -69,8 +69,9 @@ mod common {
         if !cfg.names.is_empty() && !cfg.names.iter().any(|n| name.contains(n.as_str())) { return; }
         let rows = input.len();
         let g = corgi::optimize(&corgi::parse_ml(src).unwrap_or_else(|e| panic!("{name}: {e}")));
-        let p = Program::from_graph(g.clone());
-        if p.run(input.clone()) != expected { println!("| {name} | corgi disagrees with the reference | | | |"); return; }
+        // corgi's side is its reference evaluator, which `corgi::eval_graph` no longer is.
+        let p = g.clone();
+        if corgi::reference::eval_graph(&p, input.clone()) != expected { println!("| {name} | corgi disagrees with the reference | | | |"); return; }
         let prog = match translate(&g) {
             Ok(prog) => prog,
             Err(op) => { println!("| {name} | unsupported: {op} | | | |"); return; }
@@ -90,7 +91,7 @@ mod common {
         }
         if cfg.check { println!("| {name} | ok | | | |"); return; }
         if cfg.profile { profile(name, rows, &p, &prog, &input); return; }
-        let tc = best(|| input.clone(), |i| { std::hint::black_box(p.run(i)); });
+        let tc = best(|| input.clone(), |i| { std::hint::black_box(corgi::reference::eval_graph(&p, i)); });
         let tf = best(
             || { let mut h = Heap::new(); let v = to_flat(&mut h, &input); (h, v) },
             |(mut h, v)| { let out = ev.run(&mut h, &prog, v); h.flat(&out); std::hint::black_box(&h); },
@@ -180,7 +181,7 @@ fn programs() {
         }
         let g = corgi::optimize(&corgi::parse_ml(&src).unwrap_or_else(|e| panic!("{name}: {e}")));
         let input = corgi::Value::i64(vec![n]);
-        let expect = corgi::flat::bridge::plain(&corgi::eval_graph(&g, input.clone()));
+        let expect = corgi::flat::bridge::plain(&corgi::reference::eval_graph(&g, input.clone()));
         let result = match corgi::flat::bridge::translate(&g) {
             Err(op) => format!("unsupported: {op}"),
             Ok(prog) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

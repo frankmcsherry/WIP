@@ -5,7 +5,7 @@
 //!
 //! DIR is made by `corgi/benches/clickbench/prepare.py`, whose column format is read here as there.
 
-use corgi::{Program, Value};
+use corgi::Value;
 use corgi::flat::bridge::{plain, translate, view};
 use corgi::flat::eval::Eval;
 use corgi::flat::heap::Heap;
@@ -72,8 +72,9 @@ fn main() {
             Ok(prog) => prog,
             Err(op) => { println!("| {name} | | | | unsupported: {op} |"); continue; }
         };
-        let cp = Program::from_graph(g);
-        let want = cp.run(input.clone());
+        // corgi's side is its reference evaluator, which `corgi::eval_graph` no longer is.
+        let cp = |x: Value| corgi::reference::eval_graph(&g, x);
+        let want = cp(input.clone());
         let mut ev = Eval::default();
         let run_flat = |ev: &mut Eval| {
             let mut h = Heap::new();
@@ -105,7 +106,7 @@ fn main() {
                 let t4 = Instant::now();
                 black_box(p);
                 let c0 = Instant::now();
-                black_box(cp.run(input.clone()));
+                black_box(cp(input.clone()));
                 let c1 = Instant::now();
                 for (k, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3, c1 - c0].into_iter().enumerate() { b[k] = b[k].min(d); }
             }
@@ -119,7 +120,7 @@ fn main() {
             #[cfg(feature = "cprofile")]
             {
                 corgi::explain::profile::reset();
-                black_box(cp.run(input.clone()));
+                black_box(cp(input.clone()));
                 println!("\n{name}, corgi time per op:");
                 for (op, n, t) in corgi::explain::profile::report().iter().take(10) { println!("  {:>9.3} ms  {n:>5} runs  {op}", t.as_secs_f64() * 1e3); }
             }
@@ -128,7 +129,7 @@ fn main() {
             continue;
         }
         let only = std::env::var("CF_ONLY").unwrap_or_default();
-        let tc = if only == "flat" { Duration::from_nanos(1) } else { best(|| { black_box(cp.run(black_box(input.clone()))); }) };
+        let tc = if only == "flat" { Duration::from_nanos(1) } else { best(|| { black_box(cp(black_box(input.clone()))); }) };
         let tf = if only == "corgi" { Duration::from_nanos(1) } else { best(|| { black_box(run_flat(&mut ev)); }) };
         let ms = |t: Duration| t.as_secs_f64() * 1e3;
         println!("| {name} | {:.2} | {:.2} | {:.2} | ok |", ms(tc), ms(tf), tf.as_secs_f64() / tc.as_secs_f64());

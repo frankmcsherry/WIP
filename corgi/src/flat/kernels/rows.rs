@@ -29,6 +29,8 @@ impl<'a> Heap<'a> {
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
         match op {
+            RowsOp::Reduce(_) | RowsOp::Scan(_) if s.elem().is_none() =>
+                E::expected(if matches!(op, RowsOp::Reduce(_)) { "reduce" } else { "scan" }, "a list", s),
             RowsOp::Reduce(r) | RowsOp::Scan(r) => ok(
                 s.elem().and_then(|e| e.leaf()).is_some_and(|k| k.is_int() || !matches!(r, Red::All | Red::Any)),
                 "fold or scan", "a list of Int (or of Float, but for all and any)"),

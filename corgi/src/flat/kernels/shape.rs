@@ -45,7 +45,7 @@ impl<'a> Heap<'a> {
                 // other lane must be declared, as it is built empty.
                 for (l, lane) in lanes.iter().enumerate() {
                     match lane {
-                        Some(d) if l == *t && !s.is_type(d) => return Err(E(format!("inject: lane {t} is declared {d:?}, got {s:?}"))),
+                        Some(d) if l == *t && !s.is_type(d) => return Err(E(format!("Inject: lane {t} is declared {d}, got {s}"))),
                         None if l != *t => return Err(E(format!("inject: lane {l} has no shape"))),
                         _ => {}
                     }

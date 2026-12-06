@@ -1042,7 +1042,7 @@ fn dup_output(mut g: Graph<NumOp>) -> Graph<NumOp> {
     let out = g.output;
     let tup = g.nodes.len();
     g.nodes.push(Node { kind: NodeKind::Tuple, inputs: vec![out, out] });
-    Graph { nodes: g.nodes, output: tup }
+    Graph { nodes: g.nodes, output: tup, flat: Default::default() }
 }
 
 fn lower(e: &E, env: &Env, b: &mut Builder<NumOp>) -> Result<usize, String> {

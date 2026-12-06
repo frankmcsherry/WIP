@@ -17,6 +17,10 @@
 //! element filled to its input's length — anchored to a stratum) and the two
 //! closed-body ops `MapList` / `MapSum` (they recurse into [`graph::eval_graph`]).
 //!
+//! [`eval_graph`] and [`shape_of`] run and type a graph with the flat evaluator ([`flat`]). The
+//! per-op `eval` described above, and the layers below, are corgi's own evaluator, kept as
+//! [`reference`](mod@reference) (and used by the optimizer's passes) until it is removed.
+//!
 //! Layers: [`value`] (the data) → [`engine`] (`gather`/`concat` + index gen) →
 //! [`ops`] (the vocabulary; `ops::cmp` carries its own `compare_idx`/structural-order
 //! and discrimination-sort engine) → [`graph`] (the IR + evaluator).
@@ -39,6 +43,12 @@ pub(crate) mod value;
 pub use demand::{analyze_demand, Demand, DemandAnalysis};
 pub use frontend::{parse_ml, parse_ml_in, Program, Scope};
 pub use graph::{eval_graph, shape_of, Builder, Graph, NodeRef, OpLike};
+
+/// Corgi's own evaluator and typer, which [`eval_graph`] and [`shape_of`] no longer use: kept as
+/// the reference the flat evaluator is checked against, until it is removed.
+pub mod reference {
+    pub use crate::graph::{reference_eval_graph as eval_graph, reference_shape_of as shape_of};
+}
 pub use hash::hash;
 pub use ops::host::{HostKernel, HostOp};
 pub use ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pattern, Pred, Red, ShiftOp, TextOp};

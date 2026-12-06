@@ -8,7 +8,7 @@ pub(in crate::optimize) fn typed_wiring(g: Graph<NumOp>, input: &crate::Shape) -
 }
 
 fn check_body(g: &mut Graph<NumOp>, input: Value) -> Result<Value, String> {
-    let owned = Graph { nodes: std::mem::take(&mut g.nodes), output: g.output };
+    let owned = Graph { nodes: std::mem::take(&mut g.nodes), output: g.output, flat: Default::default() };
     let (graph, output) = checked(owned, input)?;
     *g = graph;
     Ok(output)
@@ -99,6 +99,6 @@ fn checked(g: Graph<NumOp>, input: Value) -> Result<(Graph<NumOp>, Value), Strin
             node.inputs[0] = root.unwrap_or(node.inputs[0]);
         }
     }
-    let g = Graph { nodes: built, output: remap[g.output] };
+    let g = Graph { nodes: built, output: remap[g.output], flat: Default::default() };
     Ok((g, values.swap_remove(output)))
 }

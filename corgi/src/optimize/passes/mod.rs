@@ -14,7 +14,7 @@ use std::collections::HashMap;
 /// Move closed bodies through a pass, retaining their enclosing op and allocation.
 fn map_kind(kind: &mut NodeKind<NumOp>, f: fn(Graph<NumOp>) -> Graph<NumOp>) {
     let rewrite = |body: &mut Graph<NumOp>| {
-        let graph = Graph { nodes: std::mem::take(&mut body.nodes), output: body.output };
+        let graph = Graph { nodes: std::mem::take(&mut body.nodes), output: body.output, flat: Default::default() };
         *body = f(graph);
     };
     match kind {
@@ -56,7 +56,7 @@ fn rewrite_graph(
             }
         };
     }
-    Graph { nodes: built, output: remap[g.output] }
+    Graph { nodes: built, output: remap[g.output], flat: Default::default() }
 }
 
 /// A checked graph's canonical form, so graphs that compute the same thing in the same way compare
@@ -112,10 +112,13 @@ fn ordered(mut g: Graph<NumOp>) -> Graph<NumOp> {
         map_kind(&mut node.kind, ordered);
         node
     }).collect();
-    Graph { nodes, output: remap[g.output] }
+    Graph { nodes, output: remap[g.output], flat: Default::default() }
 }
 
 /// hash-consing: fold structurally-identical nodes into one.
+// A body's graph holds its flat program in a `OnceLock`, which clippy reads as a mutable key; it is
+// not part of the graph's hash or equality.
+#[allow(clippy::mutable_key_type)]
 pub fn cse(g: Graph<NumOp>) -> Graph<NumOp> {
     let mut new_nodes: Vec<Node<NumOp>> = Vec::with_capacity(g.nodes.len());
     let mut remap = vec![0usize; g.nodes.len()];
@@ -134,7 +137,7 @@ pub fn cse(g: Graph<NumOp>) -> Graph<NumOp> {
         };
         remap[old] = id;
     }
-    Graph { nodes: new_nodes, output: remap[g.output] }
+    Graph { nodes: new_nodes, output: remap[g.output], flat: Default::default() }
 }
 
 /// dead-node elimination: keep only nodes reachable from the output.
@@ -158,7 +161,7 @@ pub fn dce(g: Graph<NumOp>) -> Graph<NumOp> {
         remap[old] = new_nodes.len();
         new_nodes.push(node);
     }
-    Graph { nodes: new_nodes, output: remap[g.output] }
+    Graph { nodes: new_nodes, output: remap[g.output], flat: Default::default() }
 }
 
 /// peephole: `Field(i)` applied to a `Tuple` is just the tuple's i-th input, and a pattern of n

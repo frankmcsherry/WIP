@@ -159,12 +159,12 @@ fn check(name: &str, src: &str, shape: &Shape, time: bool) -> Result<String, Str
     let prog = translate(&g).map_err(|op| format!("unsupported: {op}"))?;
     // Typed as corgi types it, by running on zero rows: the same output type.
     let typed = Eval::default().shape_of(&prog, &corgi::flat::bridge::flat_shape(shape)).map_err(|e| format!("flat type error: {}", e.0))?;
-    let want = corgi::shape_of(&g, shape).map_err(|e| format!("corgi type error: {e}"))?;
+    let want = corgi::reference::shape_of(&g, shape).map_err(|e| format!("corgi type error: {e}"))?;
     if !corgi::flat::bridge::flat_shape(&want).same_type(&typed) { return Err(format!("types differ: corgi {want}, flat {typed:?}")); }
     let mut rng = Rng(0x9e3779b97f4a7c15 ^ name.len() as u64);
     for rows in [0usize, 1, 7, 100] {
         let input = random(&mut rng, shape, rows);
-        let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| corgi::eval_graph(&g, input.clone())))
+        let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| corgi::reference::eval_graph(&g, input.clone())))
             .map_err(|_| "corgi panicked".to_string())?;
         let expect = plain(&want);
         let mut h = Heap::new();
@@ -190,7 +190,7 @@ fn check(name: &str, src: &str, shape: &Shape, time: bool) -> Result<String, Str
     for _ in 0..reps {
         let i = input.clone();
         let t = Instant::now();
-        let out = corgi::eval_graph(&g, i);
+        let out = corgi::reference::eval_graph(&g, i);
         tc = tc.min(t.elapsed().as_secs_f64());
         drop(out);
         let mut h = Heap::new();

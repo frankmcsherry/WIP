@@ -1,6 +1,7 @@
-//! Shadow execution inside a host such as DDIR: each call does exactly what corgi does and returns
-//! corgi's answer, and, when `FLAT_SHADOW=<file>` is set, also runs the flat engine on the same
-//! input, compares the two results, and times both. The table of calls is written to `<file>` as
+//! Shadow execution inside a host such as DDIR: when `FLAT_SHADOW=<file>` is set, each call runs
+//! corgi's reference evaluator (`corgi::reference`) and returns its answer, and also runs the flat
+//! engine on the same input, compares the two results, and times both. Unset, a call is corgi's
+//! own, which is the flat engine. The table of calls is written to `<file>` as
 //! it grows, most corgi time first.
 //!
 //! A host switches by importing from here instead of from corgi: [`eval_graph`], [`hash`], and
@@ -9,8 +10,7 @@
 //! the flat engine runs; corgi's time is kept for all calls and for the sampled ones apart.
 
 
-use corgi::flat::bridge::{to_corgi, translate_with, view};
-use corgi::flat::eval::Call;
+use corgi::flat::bridge::{to_corgi, translate, view};
 use corgi::flat::eval::{Eval, Program};
 use corgi::flat::heap::{Ends, Heap, V};
 use corgi::{Graph, NumOp, Value};
@@ -48,15 +48,6 @@ fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(Default::default)
 }
-
-/// The host's own kernels for its host ops, by name, which flat runs in place of corgi's.
-static KERNELS: OnceLock<fn(&str) -> Option<Call>> = OnceLock::new();
-
-/// Give the shadow the host's flat kernels: `lookup` names flat's kernel for each of the host's
-/// `call` words. Set once; a graph whose host op has none is reported unsupported.
-pub fn set_kernels(lookup: fn(&str) -> Option<Call>) { let _ = KERNELS.set(lookup); }
-
-fn kernels() -> Option<fn(&str) -> Option<Call>> { KERNELS.get().copied() }
 
 fn path() -> Option<&'static str> {
     static P: OnceLock<Option<String>> = OnceLock::new();
@@ -141,12 +132,12 @@ pub fn eval_graph(g: &Graph<NumOp>, v: Value) -> Value {
     let label = {
         let mut st = state().lock().unwrap();
         let n = st.graphs.len();
-        st.graphs.entry(id).or_insert_with(|| (format!("g{n}"), corgi::explain::explain(g), translate_with(g, &|name| kernels().and_then(|k| k(name))))).0.clone()
+        st.graphs.entry(id).or_insert_with(|| (format!("g{n}"), corgi::explain::explain(g), translate(g))).0.clone()
     };
     let rows = v.len();
     let shadow = sampled("eval", &label).then(|| v.clone());
     let t = Instant::now();
-    let out = corgi::eval_graph(g, v);
+    let out = corgi::reference::eval_graph(g, v);
     let tc = t.elapsed();
     let flat = shadow.map(|input| {
         let prog = match &state().lock().unwrap().graphs[&id].2 { Ok(p) => p.clone(), Err(op) => return Err(op.to_string()) };

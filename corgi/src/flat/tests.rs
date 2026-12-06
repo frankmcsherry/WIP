@@ -425,35 +425,39 @@ mod eval_tests {
     use crate::flat::inspect::Plain;
     use crate::flat::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
 
+    /// A host kernel for the tests: its declared shapes and its function on the arena.
+    struct K { name: &'static str, input: crate::Shape, output: crate::Shape, f: fn(&mut Heap<'_>, V) -> V }
+    impl crate::HostKernel for K {
+        fn name(&self) -> &str { self.name }
+        fn input(&self) -> &crate::Shape { &self.input }
+        fn output(&self) -> &crate::Shape { &self.output }
+        fn eval(&self, h: &mut Heap<'_>, x: V) -> V { (self.f)(h, x) }
+    }
+
     /// Host kernels for the tests: a float function, an integer one, and one over a pair.
-    struct Sqrt;
-    impl crate::flat::eval::Kernel for Sqrt {
-        fn name(&self) -> &str { "f64:sqrt" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn sqrt() -> K {
+        K { name: "f64:sqrt", input: crate::Shape::Float, output: crate::Shape::Float, f: |h, x| {
             let out: Vec<f64> = h.floats(&x).iter().map(|f| f.sqrt()).collect();
             h.release(x);
             h.leaf(ColData::f64(out))
-        }
+        } }
     }
-    struct BitLength;
-    impl crate::flat::eval::Kernel for BitLength {
-        fn name(&self) -> &str { "bit_length" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn bit_length() -> K {
+        K { name: "bit_length", input: crate::Shape::Int, output: crate::Shape::Int, f: |h, x| {
             let out: Vec<i64> = h.ints(&x).iter().map(|&v| 64 - (v as u64).leading_zeros() as i64).collect();
             h.release(x);
             h.leaf(ColData::i64(out))
-        }
+        } }
     }
-    struct Pow;
-    impl crate::flat::eval::Kernel for Pow {
-        fn name(&self) -> &str { "f64:pow" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn pow() -> K {
+        let f = crate::Shape::Float;
+        K { name: "f64:pow", input: crate::Shape::Prod(vec![f.clone(), f.clone()]), output: f, f: |h, x| {
             let (a, b) = h.unpair(x);
             let out: Vec<f64> = h.floats(&a).iter().zip(h.floats(&b)).map(|(a, b)| a.powf(*b)).collect();
             h.release(a);
             h.release(b);
             h.leaf(ColData::f64(out))
-        }
+        } }
     }
 
     /// A program calls host kernels on whole columns, through a route, and on no rows.
@@ -461,23 +465,23 @@ mod eval_tests {
     fn call_runs_host_kernels() {
         use crate::flat::eval::Call;
         use std::sync::Arc;
-        let one = |k: Arc<dyn crate::flat::eval::Kernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
+        let one = |k: Arc<dyn crate::HostKernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
         let mut h = Heap::new();
         let x = h.leaf(ColData::f64(vec![4.0, 9.0, 2.25]));
-        let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
+        let out = eval(&mut h, &one(Arc::new(sqrt())), x);
         assert_eq!(h.floats(&out), &[2.0, 3.0, 1.5]);
         let x = h.leaf(ColData::i64(vec![0, 1, 255, 256]));
-        let out = eval(&mut h, &one(Arc::new(BitLength)), x);
+        let out = eval(&mut h, &one(Arc::new(bit_length())), x);
         assert_eq!(&*h.ints(&out), &[0, 1, 8, 9]);
         // A pair, gathered (so a route), its rows reordered.
         let (a, b) = (h.leaf(ColData::f64(vec![2.0, 3.0])), h.leaf(ColData::f64(vec![3.0, 2.0])));
         let pair = h.prod([a, b]);
         let routed = h.gather(&[&pair], &[0, 0, 0], &[1, 0, 1]);
         h.release(pair);
-        let out = eval(&mut h, &one(Arc::new(Pow)), routed);
+        let out = eval(&mut h, &one(Arc::new(pow())), routed);
         assert_eq!(h.floats(&out), &[9.0, 8.0, 9.0]);
         let x = h.leaf(ColData::f64(Vec::new()));
-        let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
+        let out = eval(&mut h, &one(Arc::new(sqrt())), x);
         assert_eq!(h.rows(&out), 0);
         // A routed list inside a pair: the kernel reads its row ends as a plain list.
         let e = h.leaf(ColData::u8(b"abcdef".to_vec()));
@@ -486,41 +490,45 @@ mod eval_tests {
         h.release(words);
         let k = h.leaf(ColData::i64(vec![1, 2]));
         let x = h.prod([routed, k]);
-        let out = eval(&mut h, &one(Arc::new(Lens)), x);
+        let out = eval(&mut h, &one(Arc::new(lens())), x);
         assert_eq!(&*h.ints(&out), &[3, 2]);
     }
 
     /// Each row's length of the list in the pair's first field.
-    struct Lens;
-    impl crate::flat::eval::Kernel for Lens {
-        fn name(&self) -> &str { "lens" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn lens() -> K {
+        let i = crate::Shape::Int;
+        K { name: "lens", input: crate::Shape::Prod(vec![crate::Shape::List(Box::new(i.clone())), i.clone()]), output: i, f: |h, x| {
             let (l, k) = h.unpair(x);
             let e = h.ends(l.id());
             let out: Vec<i64> = (0..e.rows()).map(|r| (e.end(r) - e.start(r)) as i64).collect();
             h.release(l);
             h.release(k);
             h.leaf(ColData::i64(out))
-        }
+        } }
     }
 
-    /// The bridge turns corgi's host op into flat's kernel of the same name, and refuses one it
-    /// has no kernel for.
+    /// A call is typed from the kernel's declared shapes: a wrong input is a shape error, and zero
+    /// rows give the declared output without calling the kernel.
     #[test]
-    fn bridge_finds_flat_kernels_by_name() {
-        use crate::flat::eval::Call;
+    fn call_is_typed_from_declared_shapes() {
+        use crate::flat::eval::{Call, Eval};
+        use crate::flat::heap::Shape;
+        use crate::flat::col::Kind;
         use std::sync::Arc;
-        struct Corgi;
-        impl crate::HostKernel for Corgi {
-            fn name(&self) -> &str { "bit_length" }
-            fn input(&self) -> &crate::Shape { &crate::Shape::Int }
-            fn output(&self) -> &crate::Shape { &crate::Shape::Int }
-            fn eval(&self, v: crate::Value) -> Result<crate::Value, String> { Ok(v) }
-        }
-        let op = crate::NumOp::Host(crate::HostOp(Arc::new(Corgi)));
-        let kernels = |name: &str| (name == "bit_length").then(|| Call(Arc::new(BitLength)));
-        assert!(matches!(crate::flat::bridge::op_of(&op, &kernels), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
-        assert_eq!(crate::flat::bridge::op_of(&op, &|_| None).err().as_deref(), Some("Host(bit_length)"));
+        let mut b = Builder::default();
+        let i = b.input();
+        let c = b.op(Op::Call(Call(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_, _| panic!("called") }))), i);
+        let p = b.finish(c);
+        assert_eq!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::I64)).unwrap(), Shape::Leaf(Kind::F64));
+        assert!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::F64)).is_err());
+    }
+
+    /// The bridge carries corgi's host op into flat as a call of the same kernel.
+    #[test]
+    fn bridge_calls_the_host_ops_kernel() {
+        use std::sync::Arc;
+        let op = crate::NumOp::Host(crate::HostOp(Arc::new(bit_length())));
+        assert!(matches!(crate::flat::bridge::op_of(&op), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
     }
 
     /// `bridge::view` borrows a corgi value's columns and reads as `to_flat`'s copy does.

@@ -1,9 +1,8 @@
 # corgi::flat
 
 corgi's values held as flat headers in an arena, with kernels written against that representation.
-It runs corgi's compiled graphs (through `bridge`) and is checked against corgi call by call.
-It is the candidate to replace corgi's evaluator: corgi keeps its front end (parse, type, optimize), and flat runs the graphs.
-Nothing else in corgi calls it yet.
+It runs corgi's compiled graphs (through `bridge`): `corgi::eval_graph`, `corgi::shape_of` and `Program` run and type graphs with it.
+corgi keeps its front end (parse, optimize), whose passes still type with corgi's own evaluator, kept as `corgi::reference` until it is removed.
 
 ## The representation
 
@@ -26,8 +25,8 @@ A node owns nothing; every field is an index.
 - `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison and `rows`'s monoids.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
-- `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module besides `shadow` that depends on corgi.
-- `shadow`: drop-in replacements for corgi's `eval_graph`, `hash` and `arrange` calls, which return corgi's answer and, with `FLAT_SHADOW=<file>`, also run the flat engine, compare, and time both.
+- `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module that depends on the rest of corgi, with `mod.rs`'s `run` and `shape`, which `corgi::eval_graph` and `corgi::shape_of` call.
+- A graph's flat program is translated on its first run or typing and kept on the graph.
 
 ## Checking and measuring
 
@@ -38,7 +37,7 @@ The harnesses that check and measure flat against corgi's own evaluator are the 
 
 Every check passes against corgi: the tests, `conform`, the corpus, corgi's programs, and the 44 ClickBench queries.
 In DDIR (a local branch that routes DDIR's corgi calls through `shadow`), on December 6 every shadowed call agreed with corgi on the AoC suite (33 answers), nine example programs and the 41 LDBC SF0.1 reads, results compared as corgi values through `to_corgi`.
-DDIR's host functions (`bit_length`, `f64:fint`, `f64:fpow`) are the one gap: flat has a `call` op (`eval::Kernel`, `Op::Call`) that runs flat's own implementation of a host function, found by name through `bridge::translate_with`, and those kernels are not yet written.
+Host functions are corgi's `HostKernel`, written against the arena and declaring their input and output shapes; flat runs them as `Op::Call`, and corgi's reference evaluator runs them through `bridge::view` and `to_corgi`.
 
 Measured time, flat over corgi (lower is better; under 1 is faster than corgi), on one laptop:
 
