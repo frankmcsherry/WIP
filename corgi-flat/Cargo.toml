@@ -1,0 +1,28 @@
+[package]
+name = "corgi-flat"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A candidate flat header representation for corgi values (design spike)."
+
+[dependencies]
+mimalloc = { version = "0.1.48", optional = true }
+bytemuck = "1.25"
+corgi = { path = "../corgi" }
+
+[features]
+mi = ["dep:mimalloc"]
+# corgi's own time per op, for `corpus --profile`.
+cprofile = ["corgi/profile"]
+
+[profile.release]
+debug = true
+
+# For timing: one codegen unit, so that how the crate's files split into compilation units does
+# not move the numbers. About twice the rebuild time of `release` (18 s against 9 s on mini-03).
+# `cargo build --profile measure --bins`; binaries in `target/measure/`.
+[profile.measure]
+inherits = "release"
+codegen-units = 1
+
+[workspace]

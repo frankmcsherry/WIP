@@ -62,6 +62,36 @@ pub mod arrange {
         }
     }
 
+    /// A leaf's elements as they are stored, borrowed: `i64`s, bytes, or floats as their order
+    /// keys (corgi holds a float as the word that sorts as it does).
+    pub enum Leaf<'a> { I64(&'a [i64]), U8(&'a [u8]), F64Keys(&'a [u64]) }
+
+    /// Borrow a leaf at its storage, for a caller that builds its own view of corgi's columns
+    /// without copying them. `None` for every other shape.
+    pub fn borrowed_leaf(v: &Value) -> Option<Leaf<'_>> {
+        match v {
+            Value::Prim(Prim::I64(xs)) => Some(Leaf::I64(xs.as_slice())),
+            Value::Prim(Prim::U8(xs)) => Some(Leaf::U8(xs.as_slice())),
+            Value::Prim(Prim::F64(xs)) => Some(Leaf::F64Keys(xs.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// The float a [`Leaf::F64Keys`] word holds: corgi's own decoding, for a caller that reads
+    /// the keys without copying them.
+    pub fn f64_of_key(k: u64) -> f64 {
+        crate::value::f64_of_key(k)
+    }
+
+    /// A sum's tags (a byte per row) and within-lane offsets, borrowed, when they are columns;
+    /// `None` for a constant tag.
+    pub fn sum_columns(tags: &crate::Tags) -> Option<(&[u8], &[usize])> {
+        match tags {
+            crate::Tags::Column(Prim::U8(t), offs) => Some((t.as_slice(), offs.as_slice())),
+            _ => None,
+        }
+    }
+
     /// A column's integers as `i64`s, if it is an integer leaf — peeling single-field products,
     /// which order identically to the field they wrap. `None` for any other shape: whether a
     /// column is a bare integer is a question about its shape, never its storage.
