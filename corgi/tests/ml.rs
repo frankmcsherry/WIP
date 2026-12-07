@@ -681,3 +681,14 @@ fn shape_errors_note_a_one_field_tuple() {
     // a one-field tuple of something else is no such slip
     assert_eq!(shape_err("(input) fold_add", &Shape::Int), "reduce: expected a list, got (Int)");
 }
+
+/// A comparison with a constant reports a shape error in the reference evaluator's words.
+#[test]
+fn compare_with_a_constant_errors_as_the_reference() {
+    let text = Shape::List(Box::new(Shape::Int));
+    for (src, shape) in [("((input len), 1) gt", &text), ("(input, 1) gt", &text), ("(input, 1) gt", &Shape::Float)] {
+        let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
+        let want = corgi::reference::shape_of(&g, shape).unwrap_err();
+        assert_eq!(corgi::shape_of(&g, shape).unwrap_err(), want, "{src}");
+    }
+}

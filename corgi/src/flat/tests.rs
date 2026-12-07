@@ -1118,7 +1118,7 @@ mod sort_random {
         };
         let v = match r.below(5) {
             _ if xs.iter().all(|&x| (0..256).contains(&x)) && r.below(2) == 0 => h.leaf(ColData::u8(xs.iter().map(|&x| x as u8).collect())),
-            _ if n > 1 && xs.windows(2).all(|w| w[1] - w[0] == xs[1] - xs[0]) => h.affine_leaf(Affine { a: xs[0], b: xs[1] - xs[0], len: n }),
+            _ if n > 1 && xs.windows(2).all(|w| w[1] - w[0] == xs[1] - xs[0]) => h.affine_leaf(Affine { a: xs[0], b: xs[1] - xs[0], len: n }, crate::flat::col::Kind::I64),
             _ => h.leaf(ColData::i64(xs.clone())),
         };
         (v, xs)
@@ -1266,8 +1266,8 @@ mod sort_random {
             match r.below(4) {
                 0 => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
                 1 => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
-                2 => h.affine_leaf(Affine::constant(r.below(3) as i64, n)),
-                _ => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }),
+                2 => h.affine_leaf(Affine::constant(r.below(3) as i64, n), crate::flat::col::Kind::I64),
+                _ => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }, crate::flat::col::Kind::I64),
             }
         }
 
@@ -1662,7 +1662,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     // A side that is affine (row numbers) is read, not written.
     let mask = h.leaf(ColData::u8(vec![1, 0, 1]));
     let then = h.leaf(ColData::i64(vec![7, 7, 7]));
-    let rows = h.affine_leaf(crate::flat::col::Affine::iota(3));
+    let rows = h.affine_leaf(crate::flat::col::Affine::iota(3), crate::flat::col::Kind::I64);
     let out = h.select(mask, then, rows);
     assert_eq!(&*h.ints(&out), &[7, 1, 7]);
     // Bytes against words, and a constant against words: written into the words.
@@ -1671,7 +1671,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     let out = h.select(mask, bytes, words);
     assert_eq!(&*h.ints(&out), &[1, 400]);
     let mask = h.leaf(ColData::u8(vec![1, 0]));
-    let (k, words) = (h.affine_leaf(crate::flat::col::Affine::constant(5, 2)), h.leaf(ColData::i64(vec![300, 400])));
+    let (k, words) = (h.affine_leaf(crate::flat::col::Affine::constant(5, 2), crate::flat::col::Kind::I64), h.leaf(ColData::i64(vec![300, 400])));
     let out = h.select(mask, k, words);
     assert_eq!(&*h.ints(&out), &[5, 400]);
     // Bytes blend as bytes.
@@ -1739,7 +1739,7 @@ mod review_survey {
     #[test]
     fn route_to_past_the_end_over_affine() {
         let mut h = Heap::new();
-        let a = h.affine_leaf(Affine::iota(3));
+        let a = h.affine_leaf(Affine::iota(3), crate::flat::col::Kind::I64);
         let u = h.unit(3);
         let base = h.prod([a, u]);
         let pos = ints(&mut h, &[7]);
@@ -1780,7 +1780,7 @@ mod review_survey {
             Sh::Int => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
             Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
             Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.5, 0.0, 1.5, f64::INFINITY][r.below(4) as usize]).collect())),
-            Sh::Affine => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }),
+            Sh::Affine => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }, crate::flat::col::Kind::I64),
             Sh::Prod(fs) if fs.is_empty() => h.unit(n),
             Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
             Sh::Sum(ls) => {
@@ -1968,8 +1968,8 @@ mod review_sort {
             Sh::Wide => h.leaf(ColData::i64((0..n).map(|_| if r.below(3) == 0 { 1 } else { r.next() as i64 }).collect())),
             Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| if r.below(2) == 0 { r.below(3) as u8 } else { 253 + r.below(3) as u8 }).collect())),
             Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.0, 0.0, 1.5, -1.5, f64::NAN, -f64::NAN, f64::NEG_INFINITY][r.below(7) as usize]).collect())),
-            Sh::Const => h.affine_leaf(Affine::constant(r.below(5) as i64 - 2, n)),
-            Sh::Slope => { let b = [-3i64, -1, 1, 2][r.below(4) as usize]; h.affine_leaf(Affine { a: r.below(7) as i64 - 3, b, len: n }) }
+            Sh::Const => h.affine_leaf(Affine::constant(r.below(5) as i64 - 2, n), crate::flat::col::Kind::I64),
+            Sh::Slope => { let b = [-3i64, -1, 1, 2][r.below(4) as usize]; h.affine_leaf(Affine { a: r.below(7) as i64 - 3, b, len: n }, crate::flat::col::Kind::I64) }
             Sh::Unit => h.unit(n),
             Sh::Prod(fs) if fs.is_empty() => h.unit(n),
             Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }

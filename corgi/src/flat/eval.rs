@@ -4,7 +4,7 @@
 //! step's value is moved to its last reader and shared (one increment) with the others, so an op
 //! that receives the only handle to a column may write it in place.
 
-use crate::flat::col::{Affine, ColData};
+use crate::flat::col::{Affine, ColData, Kind};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -241,12 +241,12 @@ impl Eval {
                 // An integer is an affine constant, with no buffer. A float fills a column. Anything
                 // else is one row, routed to every row by constant positions, or copied for a leaf.
                 match c {
-                    Const::Int(k) => return Ok(h.affine_leaf(Affine::constant(*k, rows))),
+                    Const::Int(k, kind) => return Ok(h.affine_leaf(Affine::constant(*k, rows), *kind)),
                     Const::Float(k) => return Ok(h.leaf(ColData::f64(vec![*k; rows]))),
                     _ => {}
                 }
                 let one = h.constant(c);
-                let zeros = h.affine_leaf(Affine::constant(0, rows));
+                let zeros = h.affine_leaf(Affine::constant(0, rows), Kind::I64);
                 let out = h.route_to(&one, &zeros);
                 h.release(one);
                 h.release(zeros);

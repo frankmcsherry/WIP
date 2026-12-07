@@ -5,6 +5,7 @@
 
 use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
 use crate::flat::col::{ColData, ColRef, Kind, Store};
+use crate::value::Prim;
 use crate::flat::eval::{Builder, Call, Op, Program};
 use crate::flat::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
 use crate::flat::inspect::Plain;
@@ -27,7 +28,7 @@ pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
             NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(ne, c)), x) => {
                 let elems = Value::Prim(c.clone());
                 let list = Value::List(vec![elems.len()].into(), Box::new(elems));
-                let lit = b.op(Op::Lit(const_of(&plain(&list), 0)), at[x]);
+                let lit = b.op(Op::Lit(const_of(&list, 0)), at[x]);
                 let pair = b.tuple(&[at[x], lit]);
                 b.op(WiseOp::Cmp(if *ne { P::Ne } else { P::Eq }), pair)
             }
@@ -87,28 +88,35 @@ pub fn corgi_shape(s: &FShape) -> Shape {
     }
 }
 
-/// Row `r` of a plain value, as a constant.
-pub fn const_of(p: &Plain, r: usize) -> Const {
-    match p {
-        Plain::Ints(xs) => Const::Int(xs[r]),
-        Plain::Floats(xs) => Const::Float(f64::from_bits(xs[r])),
-        Plain::Tuple(fs) => Const::Tuple(fs.iter().map(|f| const_of(f, r)).collect()),
-        Plain::List(ends, inner) => {
-            let a = if r == 0 { 0 } else { ends[r - 1] };
-            Const::List(shape_of_plain(inner), (a..ends[r]).map(|i| const_of(inner, i)).collect())
+/// Row `r` of a corgi value, as a constant, at the value's storage: an integer stored as a
+/// byte stays a byte, as corgi's literals are.
+pub fn const_of(v: &Value, r: usize) -> Const {
+    match v {
+        Value::Prim(Prim::U8(xs)) => Const::Int(xs[r] as i64, Kind::U8),
+        Value::Prim(Prim::I64(xs)) => Const::Int(xs[r], Kind::I64),
+        Value::Prim(Prim::F64(_)) => Const::Float(v.as_f64("const_of").unwrap()[r]),
+        Value::Unit(_) => Const::Tuple(Vec::new()),
+        Value::Prod(fs) => Const::Tuple(fs.iter().map(|f| const_of(f, r)).collect()),
+        Value::List(b, xs) => {
+            let (a, z) = b.span(r);
+            Const::List(stored_shape(xs), (a..z).map(|i| const_of(xs, i)).collect())
         }
-        Plain::Sum(..) => panic!("sum constants"),
+        Value::Sum(..) => panic!("sum constants"),
+        Value::Ref(arena, rows) => const_of(arena, rows[r]),
     }
 }
 
-/// The shape of a plain value's rows.
-fn shape_of_plain(p: &Plain) -> FShape {
-    match p {
-        Plain::Ints(_) => FShape::Leaf(Kind::I64),
-        Plain::Floats(_) => FShape::Leaf(Kind::F64),
-        Plain::Tuple(fs) => FShape::Prod(fs.iter().map(shape_of_plain).collect()),
-        Plain::List(_, inner) => FShape::List(Box::new(shape_of_plain(inner))),
-        Plain::Sum(_, lanes) => FShape::Sum(lanes.iter().map(shape_of_plain).collect()),
+/// The shape of a corgi value's rows, with each leaf at its storage.
+fn stored_shape(v: &Value) -> FShape {
+    match v {
+        Value::Prim(Prim::U8(_)) => FShape::Leaf(Kind::U8),
+        Value::Prim(Prim::I64(_)) => FShape::Leaf(Kind::I64),
+        Value::Prim(Prim::F64(_)) => FShape::Leaf(Kind::F64),
+        Value::Unit(_) => FShape::Prod(Vec::new()),
+        Value::Prod(fs) => FShape::Prod(fs.iter().map(stored_shape).collect()),
+        Value::List(_, xs) => FShape::List(Box::new(stored_shape(xs))),
+        Value::Sum(_, lanes) => FShape::Sum(lanes.iter().map(stored_shape).collect()),
+        Value::Ref(arena, _) => stored_shape(arena),
     }
 }
 
@@ -116,7 +124,7 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
     Ok(match op {
         NumOp::Core(c) => match c {
             COp::Field(i) => Op::Field(*i),
-            COp::Lit(v) => Op::Lit(const_of(&plain(v), 0)),
+            COp::Lit(v) => Op::Lit(const_of(v, 0)),
             COp::Unit => Op::Unit,
             COp::Select => WiseOp::Select.into(),
             COp::Enlist => ShapeOp::Enlist.into(),
@@ -319,7 +327,7 @@ impl Readout<'_> {
                 Kind::F64 => Value::f64(Vec::new()),
                 Kind::I64 => Value::i64(Vec::new()),
             },
-            NodeKind::Leaf { col, .. } => self.leaf(h, col),
+            NodeKind::Leaf { col, kind } => self.leaf(h, col, kind),
             NodeKind::Prod { n: 0, .. } => Value::Unit(rows),
             NodeKind::Prod { start, n: k } => {
                 let kids: Vec<usize> = h.kids[start..start + k].to_vec();
@@ -358,7 +366,7 @@ impl Readout<'_> {
     }
 
     /// A leaf's column: the input's own buffer, a buffer the arena wrote moved out, or a copy.
-    fn leaf(&mut self, h: &mut Heap, col: usize) -> Value {
+    fn leaf(&mut self, h: &mut Heap, col: usize, kind: Kind) -> Value {
         if let Some((_, v)) = self.moved.iter().find(|(c, _)| *c == col) { return v.clone(); }
         if let (Some(input), crate::flat::heap::Slot::Borrowed(lane)) = (self.input, &h.cols[col]) {
             let (at, len) = match lane {
@@ -375,7 +383,7 @@ impl Readout<'_> {
                     Store::I64(xs) => Value::i64(xs),
                     Store::U8(xs) => Value::u8(xs),
                     Store::F64(xs) => Value::f64(xs),
-                    Store::Affine(f) => Value::i64(f.to_vec()),
+                    Store::Affine(f) => affine_value(f, kind),
                 };
                 self.moved.push((col, v.clone()));
                 return v;
@@ -385,9 +393,14 @@ impl Readout<'_> {
             ColRef::I64(s) => Value::i64(s.to_vec()),
             ColRef::U8(s) => Value::u8(s.to_vec()),
             ColRef::F64(s) => Value::f64(s.to_vec()),
-            ColRef::Affine(f) => Value::i64(f.to_vec()),
+            ColRef::Affine(f) => affine_value(f, kind),
         }
     }
+}
+
+/// An affine column written out at the storage its leaf stands for.
+fn affine_value(f: crate::flat::col::Affine, kind: Kind) -> Value {
+    if kind == Kind::U8 { Value::u8(f.to_vec().into_iter().map(|x| x as u8).collect()) } else { Value::i64(f.to_vec()) }
 }
 
 /// The leaf of `v` whose buffer starts at address `at` and holds `len` elements, if any: a column
