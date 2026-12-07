@@ -14,7 +14,7 @@
 //! runs of more than one position left: positions whose rows are equal on the column, still to be
 //! told apart by whatever follows.
 
-use crate::flat::col::{Affine, ColData, ColRef};
+use crate::flat::col::{Affine, ColData, ColRef, Kind};
 use crate::flat::heap::{BoundsIn, Heap, NodeKind, MISS, NONE, V};
 use crate::flat::heap::path::Step;
 use super::SIGN;
@@ -91,10 +91,10 @@ impl<'a> Heap<'a> {
         }
         self.flat_node(n);
         match self.hdrs[n].kind {
-            NodeKind::Leaf { col, .. } if col != NONE => {
+            NodeKind::Leaf { col, kind } if col != NONE => {
                 let mut words = emit.then(Vec::new);
                 let ties = self.sort_leaf(col, at, o, &ties, last, words.as_mut());
-                (ties, words.map(|w| self.leaf_of_words(col, w)))
+                (ties, words.map(|w| self.leaf_of_words(col, kind, w)))
             }
             NodeKind::Leaf { .. } => { label_runs(o.labels, &ties); (ties, emit.then(|| self.rows_at(n, o.index))) }
             NodeKind::Prod { .. } => {
@@ -127,12 +127,12 @@ impl<'a> Heap<'a> {
         out
     }
 
-    /// A leaf over order words, at the storage of column `col`.
-    fn leaf_of_words(&mut self, col: usize, words: Vec<u64>) -> V {
+    /// A leaf over order words, at the storage of column `col` (a constant at its leaf's, `kind`).
+    fn leaf_of_words(&mut self, col: usize, kind: Kind, words: Vec<u64>) -> V {
         let data = match self.col(col) {
             ColRef::U8(_) => ColData::u8(words.into_iter().map(|w| w as u8).collect()),
             ColRef::F64(_) => ColData::f64(words.into_iter().map(|w| f64::from_bits(if w >> 63 == 1 { w ^ SIGN } else { !w })).collect()),
-            ColRef::Affine(f) if f.b == 0 => return self.affine_leaf(Affine::constant(f.a, words.len())),
+            ColRef::Affine(f) if f.b == 0 => return self.affine_leaf(Affine::constant(f.a, words.len()), kind),
             ColRef::I64(_) | ColRef::Affine(_) => ColData::i64(words.into_iter().map(|w| (w ^ SIGN) as i64).collect()),
         };
         self.leaf(data)
@@ -223,11 +223,11 @@ impl<'a> Heap<'a> {
                         for &(kid, lo, bits) in &fields {
                             shift -= bits;
                             let mask = if bits == 0 { 0 } else { u64::MAX >> (64 - bits) };
-                            let NodeKind::Leaf { col, .. } = self.hdrs[kid].kind else { unreachable!() };
+                            let NodeKind::Leaf { col, kind } = self.hdrs[kid].kind else { unreachable!() };
                             let field = if col == NONE { self.rows_at(kid, o.index) } else {
                                 // A field of no bits is constant: its least word throughout.
                                 let w: Vec<u64> = if bits == 0 { vec![lo; sorted.len()] } else { sorted.iter().map(|&p| ((p >> shift) & mask) + lo).collect() };
-                                self.leaf_of_words(col, w)
+                                self.leaf_of_words(col, kind, w)
                             };
                             out.push(field);
                         }

@@ -2,17 +2,23 @@
 //!
 //! The one open variant in an otherwise closed vocabulary (`NumOp::Host`). A host kernel declares
 //! its input and output shapes and maps `n` rows to `n` rows; a one-to-many kernel returns a
-//! `List`. Corgi types it the way it types everything, by `eval` on zero rows: the adapter here
+//! `List`. Corgi types it the way it types everything, by `eval` on zero rows: the evaluator
 //! answers that from the declared output without calling the kernel, and checks the declared
 //! shapes at every call, so a kernel never sees a column it did not declare.
+//!
+//! A kernel is written against the flat evaluator's arena (`Heap::ints`, `floats`, `field`,
+//! `unpair`, `elems`, `ends`, and the builders `leaf`, `prod`, `list`, `sum`), not against
+//! `Value`.
 
 use std::sync::Arc;
 
+use crate::flat::heap::{Heap, V};
 use crate::shape::{one_field_of, shape_of_value, Shape, ONE_FIELD};
 use crate::value::Value;
 
-/// A kernel over columns. `eval` receives a column of shape `input()` with at least one row, and
-/// must return a column of shape `output()` with the same number of rows.
+/// A kernel over columns. `eval` receives a value of shape `input()` with at least one row, its
+/// routes resolved at every depth so that its columns read as plain slices, and must return a
+/// value of shape `output()` with the same number of rows.
 ///
 /// The contract, which corgi relies on but cannot check:
 /// - **Deterministic, no side effects.** The optimizer rewrites host nodes like any other op:
@@ -20,16 +26,17 @@ use crate::value::Value;
 ///   elimination drops unused calls.
 /// - **Row-local.** Output row `i` depends only on input row `i`. Batches are split and joined
 ///   differently with worker count and inside `MapList`, so no row may see another.
-/// - **`Err` is fatal.** It is not an in-language failure: `eval_graph` panics on it. A kernel that
-///   can fail on data returns a sum. Return `Err` only for a broken contract.
+/// - **Failure on data is a value** (a sum), not a panic. The evaluator checks the declared
+///   output shape and the row count, and a mismatch is a broken contract: `eval_graph` panics on
+///   it.
 /// - **Shapes must carry their row count.** `Value::len` of a `Prod` is its first field's, so a
-///   shape whose chain of first fields ends in an empty `Prod` has no rows. The adapter rejects
-///   such an input or output shape as a type error; a kernel with no arguments declares `Unit`.
+///   shape whose chain of first fields ends in an empty `Prod` has no rows. Such an input or
+///   output shape is a type error; a kernel with no arguments declares `Unit`.
 pub trait HostKernel: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn input(&self) -> &Shape;
     fn output(&self) -> &Shape;
-    fn eval(&self, input: Value) -> Result<Value, String>;
+    fn eval(&self, h: &mut Heap<'_>, x: V) -> V;
 }
 
 /// A host kernel as an op. Equal only to itself (the same `Arc`), so common-subexpression
@@ -52,11 +59,7 @@ impl HostOp {
     pub fn eval(&self, input: Value) -> Result<Value, String> {
         let k = &self.0;
         // Checked before the zero-row return, so typing (`shape_of`) reports it.
-        for (what, s) in [("input", k.input()), ("output", k.output())] {
-            if !counts_rows(s) {
-                return Err(format!("{}: {what} shape {s} has no column that counts its rows (use Unit)", k.name()));
-            }
-        }
+        check_declared(&**k)?;
         let got = shape_of_value(&input);
         if &got != k.input() {
             let note = if one_field_of(&got, k.input()) { ONE_FIELD } else { "" };
@@ -66,16 +69,31 @@ impl HostOp {
         if n == 0 {
             return Ok(Value::empty(k.output()));
         }
-        let out = k.eval(input)?;
-        let shape = shape_of_value(&out);
+        // The reference evaluator holds `Value`s; the kernel runs in an arena over them.
+        let mut h = Heap::new();
+        let x = crate::flat::bridge::view(&mut h, &input);
+        h.flat_all(&x);
+        let out = k.eval(&mut h, x);
+        let shape = crate::flat::bridge::corgi_shape(&h.shape(&out));
         if &shape != k.output() {
             return Err(format!("{}: declared output {}, returned {}", k.name(), k.output(), shape));
         }
-        if out.len() != n {
-            return Err(format!("{}: {} rows in, {} rows out", k.name(), n, out.len()));
+        if h.rows(&out) != n {
+            return Err(format!("{}: {} rows in, {} rows out", k.name(), n, h.rows(&out)));
         }
-        Ok(out)
+        Ok(crate::flat::bridge::to_corgi(&mut h, &out))
     }
+
+}
+
+/// A kernel's declared shapes' own errors, which hold whatever the input: shapes with no row count.
+pub(crate) fn check_declared(k: &dyn HostKernel) -> Result<(), String> {
+    for (what, s) in [("input", k.input()), ("output", k.output())] {
+        if !counts_rows(s) {
+            return Err(format!("{}: {what} shape {s} has no column that counts its rows (use Unit)", k.name()));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a value of shape `s` knows its row count: follow first fields (as `Value::len` does)

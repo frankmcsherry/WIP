@@ -1,4 +1,7 @@
 use corgi::*;
+// The demand pass types programs with corgi's reference typer, whose shapes still hold references,
+// so the values and shapes it is checked against come from the reference evaluator.
+use corgi::reference::{eval_graph, shape_of};
 
 #[test]
 fn analysis_unions_readers_and_skips_row_count_computations() {

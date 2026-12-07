@@ -158,10 +158,13 @@ impl<'a> Heap<'a> {
             WiseOp::Neg => if s.leaf().is_some() { Ok(()) } else { err("a leaf") },
             WiseOp::ToFloat | WiseOp::Shift(..) => if s.is_int() { Ok(()) } else { err("Int") },
             WiseOp::Cmp(_) => if s.is_prod_of(2) && s.field(0).same_type(s.field(1)) { Ok(()) } else { err("two operands of one type") },
+            // In corgi's words, which name the op as it reads in a program.
             WiseOp::CmpK(_, k) => match (s.leaf(), k) {
                 (Some(x), Num::I(_)) if x.is_int() => Ok(()),
                 (Some(Kind::F64), Num::F(_)) => Ok(()),
-                _ => err(&format!("a leaf of the kind of {k:?}")),
+                (None, _) => TypeError::expected("compare with a constant", "a leaf", s),
+                (Some(_), Num::I(c)) => Err(TypeError(format!("compare with a constant: {s:?} against Int({c})"))),
+                (Some(_), Num::F(c)) => Err(TypeError(format!("compare with a constant: {s:?} against Float({c})"))),
             },
             WiseOp::Select => if s.is_prod_of(3) && s.field(0).is_int() && s.field(1).same_type(s.field(2)) { Ok(()) } else { err("(Int mask, T, T)") },
         }
@@ -291,6 +294,22 @@ impl<'a> Heap<'a> {
                 if self.is_i64(&a) {
                     return with_int_op!(op, f => if left { self.map_i64(a, |x| f(k, x)) } else { self.map_i64(a, |x| f(x, k)) });
                 }
+                // Ops closed over bytes keep a byte column with a byte constant as bytes, as
+                // corgi does. Each is commutative, so the side does not matter.
+                if let (ColRef::U8(xs), Ok(c)) = (self.int_col(&a), u8::try_from(k)) {
+                    let out: Option<Vec<u8>> = match op {
+                        Bin::Min => Some(xs.iter().map(|&x| x.min(c)).collect()),
+                        Bin::Max => Some(xs.iter().map(|&x| x.max(c)).collect()),
+                        Bin::And => Some(xs.iter().map(|&x| x & c).collect()),
+                        Bin::Or => Some(xs.iter().map(|&x| x | c).collect()),
+                        Bin::Xor => Some(xs.iter().map(|&x| x ^ c).collect()),
+                        _ => None,
+                    };
+                    if let Some(out) = out {
+                        self.release(a);
+                        return self.leaf(ColData::u8(out));
+                    }
+                }
                 // Read at the column's own storage (bytes are not widened first).
                 let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| with_int_op!(op, f => if left { xs.iter().map(|&x| f(k, i64::from(x))).collect() } else { xs.iter().map(|&x| f(i64::from(x), k)).collect() }));
                 self.release(a);
@@ -411,13 +430,16 @@ impl<'a> Heap<'a> {
                     // A constant on either side is read as itself, not filled first; a column at its
                     // own storage. Each choice is a select: with two storages, an `if` compiled to
                     // a branch on each mask byte.
-                    match (self.const_int(&then), self.const_int(&other)) {
-                        (Some(x), Some(y)) => ColData::i64(m.iter().map(|&b| select_unpredictable(b != 0, x, y)).collect()),
-                        (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| ColData::i64(m.iter().zip(ys).map(|(&b, &y)| select_unpredictable(b != 0, x, i64::from(y))).collect())),
-                        (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| ColData::i64(m.iter().zip(xs).map(|(&b, &x)| select_unpredictable(b != 0, i64::from(x), y)).collect())),
+                    let out: Vec<i64> = match (self.const_int(&then), self.const_int(&other)) {
+                        (Some(x), Some(y)) => m.iter().map(|&b| select_unpredictable(b != 0, x, y)).collect(),
+                        (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| m.iter().zip(ys).map(|(&b, &y)| select_unpredictable(b != 0, x, i64::from(y))).collect()),
+                        (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| m.iter().zip(xs).map(|(&b, &x)| select_unpredictable(b != 0, i64::from(x), y)).collect()),
                         (None, None) => with_int_slice!(self.int_col(&then), |xs| with_int_slice!(self.int_col(&other), |ys|
-                            ColData::i64(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| select_unpredictable(b != 0, i64::from(x), i64::from(y))).collect()))),
-                    }
+                            m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| select_unpredictable(b != 0, i64::from(x), i64::from(y))).collect())),
+                    };
+                    // Two sides that stand for bytes (a byte constant among them) blend to bytes,
+                    // as corgi's do.
+                    if self.is_u8(&then) && self.is_u8(&other) { ColData::u8(out.into_iter().map(|x| x as u8).collect()) } else { ColData::i64(out) }
                 }
             };
             self.release(mask);

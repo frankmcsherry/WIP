@@ -248,8 +248,9 @@ fn find<T: Row>(rep: &mut Report, name: &str, hay: &[T], needles: &[T]) {
         Value::List(vec![k].into(), Box::new(T::column(needles))),
         Value::List(vec![hay.len()].into(), Box::new(T::column(&hay))),
     ]);
-    let prog = corgi::Program::compile_ml("let (n, h) = input in (n, h) find").expect("find");
-    let (c, got) = time(|| prog.run(input.clone()));
+    // corgi's side is its reference evaluator, which `corgi::eval_graph` no longer is.
+    let prog = corgi::optimize(&corgi::parse_ml("let (n, h) = input in (n, h) find").expect("find"));
+    let (c, got) = time(|| corgi::reference::eval_graph(&prog, input.clone()));
     let corgi = (c, ranges(&plain(&got)) == want);
     let mut h = Heap::new();
     let hv = T::column(&hay);
@@ -416,10 +417,9 @@ fn calls() {
             ("program: find, needles in one row", "let (a, b) = input in (a enlist, b enlist) find", &pair),
         ] {
             let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
-            let p = corgi::Program::from_graph(g.clone());
             let prog = translate(&g).unwrap();
             let mut ev = Eval::default();
-            let c = per_call(|| { std::hint::black_box(p.run(input.clone())); });
+            let c = per_call(|| { std::hint::black_box(corgi::reference::eval_graph(&g, input.clone())); });
             let f = per_call(|| { let mut h = Heap::new(); let v = view(&mut h, input); let o = ev.run(&mut h, &prog, v); h.flat_all(&o); std::hint::black_box(&h); });
             println!("| {name} | {n} | {c:.0} | {f:.0} |");
         }

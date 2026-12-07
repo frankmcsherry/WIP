@@ -425,35 +425,39 @@ mod eval_tests {
     use crate::flat::inspect::Plain;
     use crate::flat::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
 
+    /// A host kernel for the tests: its declared shapes and its function on the arena.
+    struct K { name: &'static str, input: crate::Shape, output: crate::Shape, f: fn(&mut Heap<'_>, V) -> V }
+    impl crate::HostKernel for K {
+        fn name(&self) -> &str { self.name }
+        fn input(&self) -> &crate::Shape { &self.input }
+        fn output(&self) -> &crate::Shape { &self.output }
+        fn eval(&self, h: &mut Heap<'_>, x: V) -> V { (self.f)(h, x) }
+    }
+
     /// Host kernels for the tests: a float function, an integer one, and one over a pair.
-    struct Sqrt;
-    impl crate::flat::eval::Kernel for Sqrt {
-        fn name(&self) -> &str { "f64:sqrt" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn sqrt() -> K {
+        K { name: "f64:sqrt", input: crate::Shape::Float, output: crate::Shape::Float, f: |h, x| {
             let out: Vec<f64> = h.floats(&x).iter().map(|f| f.sqrt()).collect();
             h.release(x);
             h.leaf(ColData::f64(out))
-        }
+        } }
     }
-    struct BitLength;
-    impl crate::flat::eval::Kernel for BitLength {
-        fn name(&self) -> &str { "bit_length" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn bit_length() -> K {
+        K { name: "bit_length", input: crate::Shape::Int, output: crate::Shape::Int, f: |h, x| {
             let out: Vec<i64> = h.ints(&x).iter().map(|&v| 64 - (v as u64).leading_zeros() as i64).collect();
             h.release(x);
             h.leaf(ColData::i64(out))
-        }
+        } }
     }
-    struct Pow;
-    impl crate::flat::eval::Kernel for Pow {
-        fn name(&self) -> &str { "f64:pow" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn pow() -> K {
+        let f = crate::Shape::Float;
+        K { name: "f64:pow", input: crate::Shape::Prod(vec![f.clone(), f.clone()]), output: f, f: |h, x| {
             let (a, b) = h.unpair(x);
             let out: Vec<f64> = h.floats(&a).iter().zip(h.floats(&b)).map(|(a, b)| a.powf(*b)).collect();
             h.release(a);
             h.release(b);
             h.leaf(ColData::f64(out))
-        }
+        } }
     }
 
     /// A program calls host kernels on whole columns, through a route, and on no rows.
@@ -461,23 +465,23 @@ mod eval_tests {
     fn call_runs_host_kernels() {
         use crate::flat::eval::Call;
         use std::sync::Arc;
-        let one = |k: Arc<dyn crate::flat::eval::Kernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
+        let one = |k: Arc<dyn crate::HostKernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
         let mut h = Heap::new();
         let x = h.leaf(ColData::f64(vec![4.0, 9.0, 2.25]));
-        let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
+        let out = eval(&mut h, &one(Arc::new(sqrt())), x);
         assert_eq!(h.floats(&out), &[2.0, 3.0, 1.5]);
         let x = h.leaf(ColData::i64(vec![0, 1, 255, 256]));
-        let out = eval(&mut h, &one(Arc::new(BitLength)), x);
+        let out = eval(&mut h, &one(Arc::new(bit_length())), x);
         assert_eq!(&*h.ints(&out), &[0, 1, 8, 9]);
         // A pair, gathered (so a route), its rows reordered.
         let (a, b) = (h.leaf(ColData::f64(vec![2.0, 3.0])), h.leaf(ColData::f64(vec![3.0, 2.0])));
         let pair = h.prod([a, b]);
         let routed = h.gather(&[&pair], &[0, 0, 0], &[1, 0, 1]);
         h.release(pair);
-        let out = eval(&mut h, &one(Arc::new(Pow)), routed);
+        let out = eval(&mut h, &one(Arc::new(pow())), routed);
         assert_eq!(h.floats(&out), &[9.0, 8.0, 9.0]);
         let x = h.leaf(ColData::f64(Vec::new()));
-        let out = eval(&mut h, &one(Arc::new(Sqrt)), x);
+        let out = eval(&mut h, &one(Arc::new(sqrt())), x);
         assert_eq!(h.rows(&out), 0);
         // A routed list inside a pair: the kernel reads its row ends as a plain list.
         let e = h.leaf(ColData::u8(b"abcdef".to_vec()));
@@ -486,41 +490,45 @@ mod eval_tests {
         h.release(words);
         let k = h.leaf(ColData::i64(vec![1, 2]));
         let x = h.prod([routed, k]);
-        let out = eval(&mut h, &one(Arc::new(Lens)), x);
+        let out = eval(&mut h, &one(Arc::new(lens())), x);
         assert_eq!(&*h.ints(&out), &[3, 2]);
     }
 
     /// Each row's length of the list in the pair's first field.
-    struct Lens;
-    impl crate::flat::eval::Kernel for Lens {
-        fn name(&self) -> &str { "lens" }
-        fn eval(&self, h: &mut Heap<'_>, x: V) -> V {
+    fn lens() -> K {
+        let i = crate::Shape::Int;
+        K { name: "lens", input: crate::Shape::Prod(vec![crate::Shape::List(Box::new(i.clone())), i.clone()]), output: i, f: |h, x| {
             let (l, k) = h.unpair(x);
             let e = h.ends(l.id());
             let out: Vec<i64> = (0..e.rows()).map(|r| (e.end(r) - e.start(r)) as i64).collect();
             h.release(l);
             h.release(k);
             h.leaf(ColData::i64(out))
-        }
+        } }
     }
 
-    /// The bridge turns corgi's host op into flat's kernel of the same name, and refuses one it
-    /// has no kernel for.
+    /// A call is typed from the kernel's declared shapes: a wrong input is a shape error, and zero
+    /// rows give the declared output without calling the kernel.
     #[test]
-    fn bridge_finds_flat_kernels_by_name() {
-        use crate::flat::eval::Call;
+    fn call_is_typed_from_declared_shapes() {
+        use crate::flat::eval::{Call, Eval};
+        use crate::flat::heap::Shape;
+        use crate::flat::col::Kind;
         use std::sync::Arc;
-        struct Corgi;
-        impl crate::HostKernel for Corgi {
-            fn name(&self) -> &str { "bit_length" }
-            fn input(&self) -> &crate::Shape { &crate::Shape::Int }
-            fn output(&self) -> &crate::Shape { &crate::Shape::Int }
-            fn eval(&self, v: crate::Value) -> Result<crate::Value, String> { Ok(v) }
-        }
-        let op = crate::NumOp::Host(crate::HostOp(Arc::new(Corgi)));
-        let kernels = |name: &str| (name == "bit_length").then(|| Call(Arc::new(BitLength)));
-        assert!(matches!(crate::flat::bridge::op_of(&op, &kernels), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
-        assert_eq!(crate::flat::bridge::op_of(&op, &|_| None).err().as_deref(), Some("Host(bit_length)"));
+        let mut b = Builder::default();
+        let i = b.input();
+        let c = b.op(Op::Call(Call(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_, _| panic!("called") }))), i);
+        let p = b.finish(c);
+        assert_eq!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::I64)).unwrap(), Shape::Leaf(Kind::F64));
+        assert!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::F64)).is_err());
+    }
+
+    /// The bridge carries corgi's host op into flat as a call of the same kernel.
+    #[test]
+    fn bridge_calls_the_host_ops_kernel() {
+        use std::sync::Arc;
+        let op = crate::NumOp::Host(crate::HostOp(Arc::new(bit_length())));
+        assert!(matches!(crate::flat::bridge::op_of(&op), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
     }
 
     /// `bridge::view` borrows a corgi value's columns and reads as `to_flat`'s copy does.
@@ -1110,7 +1118,7 @@ mod sort_random {
         };
         let v = match r.below(5) {
             _ if xs.iter().all(|&x| (0..256).contains(&x)) && r.below(2) == 0 => h.leaf(ColData::u8(xs.iter().map(|&x| x as u8).collect())),
-            _ if n > 1 && xs.windows(2).all(|w| w[1] - w[0] == xs[1] - xs[0]) => h.affine_leaf(Affine { a: xs[0], b: xs[1] - xs[0], len: n }),
+            _ if n > 1 && xs.windows(2).all(|w| w[1] - w[0] == xs[1] - xs[0]) => h.affine_leaf(Affine { a: xs[0], b: xs[1] - xs[0], len: n }, crate::flat::col::Kind::I64),
             _ => h.leaf(ColData::i64(xs.clone())),
         };
         (v, xs)
@@ -1258,8 +1266,8 @@ mod sort_random {
             match r.below(4) {
                 0 => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
                 1 => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
-                2 => h.affine_leaf(Affine::constant(r.below(3) as i64, n)),
-                _ => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }),
+                2 => h.affine_leaf(Affine::constant(r.below(3) as i64, n), crate::flat::col::Kind::I64),
+                _ => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }, crate::flat::col::Kind::I64),
             }
         }
 
@@ -1654,7 +1662,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     // A side that is affine (row numbers) is read, not written.
     let mask = h.leaf(ColData::u8(vec![1, 0, 1]));
     let then = h.leaf(ColData::i64(vec![7, 7, 7]));
-    let rows = h.affine_leaf(crate::flat::col::Affine::iota(3));
+    let rows = h.affine_leaf(crate::flat::col::Affine::iota(3), crate::flat::col::Kind::I64);
     let out = h.select(mask, then, rows);
     assert_eq!(&*h.ints(&out), &[7, 1, 7]);
     // Bytes against words, and a constant against words: written into the words.
@@ -1663,7 +1671,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     let out = h.select(mask, bytes, words);
     assert_eq!(&*h.ints(&out), &[1, 400]);
     let mask = h.leaf(ColData::u8(vec![1, 0]));
-    let (k, words) = (h.affine_leaf(crate::flat::col::Affine::constant(5, 2)), h.leaf(ColData::i64(vec![300, 400])));
+    let (k, words) = (h.affine_leaf(crate::flat::col::Affine::constant(5, 2), crate::flat::col::Kind::I64), h.leaf(ColData::i64(vec![300, 400])));
     let out = h.select(mask, k, words);
     assert_eq!(&*h.ints(&out), &[5, 400]);
     // Bytes blend as bytes.
@@ -1731,7 +1739,7 @@ mod review_survey {
     #[test]
     fn route_to_past_the_end_over_affine() {
         let mut h = Heap::new();
-        let a = h.affine_leaf(Affine::iota(3));
+        let a = h.affine_leaf(Affine::iota(3), crate::flat::col::Kind::I64);
         let u = h.unit(3);
         let base = h.prod([a, u]);
         let pos = ints(&mut h, &[7]);
@@ -1772,7 +1780,7 @@ mod review_survey {
             Sh::Int => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
             Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
             Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.5, 0.0, 1.5, f64::INFINITY][r.below(4) as usize]).collect())),
-            Sh::Affine => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }),
+            Sh::Affine => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }, crate::flat::col::Kind::I64),
             Sh::Prod(fs) if fs.is_empty() => h.unit(n),
             Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
             Sh::Sum(ls) => {
@@ -1960,8 +1968,8 @@ mod review_sort {
             Sh::Wide => h.leaf(ColData::i64((0..n).map(|_| if r.below(3) == 0 { 1 } else { r.next() as i64 }).collect())),
             Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| if r.below(2) == 0 { r.below(3) as u8 } else { 253 + r.below(3) as u8 }).collect())),
             Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.0, 0.0, 1.5, -1.5, f64::NAN, -f64::NAN, f64::NEG_INFINITY][r.below(7) as usize]).collect())),
-            Sh::Const => h.affine_leaf(Affine::constant(r.below(5) as i64 - 2, n)),
-            Sh::Slope => { let b = [-3i64, -1, 1, 2][r.below(4) as usize]; h.affine_leaf(Affine { a: r.below(7) as i64 - 3, b, len: n }) }
+            Sh::Const => h.affine_leaf(Affine::constant(r.below(5) as i64 - 2, n), crate::flat::col::Kind::I64),
+            Sh::Slope => { let b = [-3i64, -1, 1, 2][r.below(4) as usize]; h.affine_leaf(Affine { a: r.below(7) as i64 - 3, b, len: n }, crate::flat::col::Kind::I64) }
             Sh::Unit => h.unit(n),
             Sh::Prod(fs) if fs.is_empty() => h.unit(n),
             Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }

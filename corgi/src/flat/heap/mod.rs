@@ -273,6 +273,11 @@ impl<'a> Heap<'a> {
         matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::I64, .. })
     }
 
+    /// A leaf that stands for bytes: a byte column, or a byte constant held affine.
+    pub(crate) fn is_u8(&self, v: &V) -> bool {
+        matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::U8, .. })
+    }
+
     /// A leaf's `i64` elements, writable, if no one else can see them: the handle is the only
     /// reference to its header, and the column is local or uniquely held (a borrowed one never is).
     pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> { self.leaf_mut::<i64>(v) }
@@ -372,10 +377,13 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn push_affine(&mut self, f: Affine) -> usize { self.push_col(Slot::Local(ColData::affine(f))) }
 
-    /// A leaf of `len` integers `a + b * i`, with no buffer.
-    pub fn affine_leaf(&mut self, f: Affine) -> V {
+    /// A leaf of `len` integers `a + b * i`, with no buffer. Its header names the storage it
+    /// stands for, `kind`: `U8` for a constant byte, which corgi stores as bytes, and is written
+    /// out (and read back as a corgi value) as bytes.
+    pub fn affine_leaf(&mut self, f: Affine, kind: Kind) -> V {
+        debug_assert!(kind == Kind::I64 || (f.b == 0 && (0..=255).contains(&f.a)), "a byte affine leaf is a byte constant");
         let col = self.push_affine(f);
-        V(self.push(f.len, NodeKind::Leaf { col, kind: Kind::I64 }))
+        V(self.push(f.len, NodeKind::Leaf { col, kind }))
     }
 
     /// A list over `elems` (moved in) with row ends `ends`.
@@ -487,15 +495,18 @@ impl<'a> Heap<'a> {
     /// One row of a constant.
     pub fn constant(&mut self, c: &Const) -> V {
         match c {
-            Const::Int(x) => self.leaf(ColData::i64(vec![*x])),
+            Const::Int(x, Kind::U8) => self.leaf(ColData::u8(vec![*x as u8])),
+            Const::Int(x, _) => self.leaf(ColData::i64(vec![*x])),
             Const::Float(x) => self.leaf(ColData::f64(vec![*x])),
             Const::Tuple(fs) if fs.is_empty() => self.unit(1),
             Const::Tuple(fs) => { let fs: Vec<V> = fs.iter().map(|f| self.constant(f)).collect(); self.prod(fs) }
             Const::List(shape, es) => {
                 let elems = if es.is_empty() {
                     self.empty(shape)
-                } else if es.iter().all(|e| matches!(e, Const::Int(_))) {
-                    self.leaf(ColData::i64(es.iter().map(|e| if let Const::Int(x) = e { *x } else { 0 }).collect()))
+                } else if let Shape::Leaf(k @ (Kind::U8 | Kind::I64)) = shape {
+                    // Integers at the storage the element shape names.
+                    let xs = es.iter().map(|e| if let Const::Int(x, _) = e { *x } else { unreachable!("an integer element") });
+                    self.leaf(if *k == Kind::U8 { ColData::u8(xs.map(|x| x as u8).collect()) } else { ColData::i64(xs.collect()) })
                 } else {
                     let parts: Vec<V> = es.iter().map(|e| self.constant(e)).collect();
                     let refs: Vec<&V> = parts.iter().collect();
@@ -754,8 +765,15 @@ impl<'h> Sh<'h> {
     }
 }
 
+/// A shape in a message, written as corgi writes it: `Int`, `(Int, List<Float>)`, `{() | Int}`.
+impl std::fmt::Display for Sh<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.shape()) }
+}
 impl std::fmt::Debug for Sh<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self.shape()) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.shape()) }
+}
+impl std::fmt::Display for Shape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", crate::flat::bridge::corgi_shape(self)) }
 }
 
 /// A shape error: an operand of the wrong kind or structure. It is what typing a program reports.
@@ -804,7 +822,8 @@ impl Shape {
 /// A constant value: one row of it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Const {
-    Int(i64),
+    /// An integer and its storage (`U8` or `I64`), which corgi chose for the literal.
+    Int(i64, Kind),
     Float(f64),
     Tuple(Vec<Const>),
     /// The elements' shape, which an empty list needs, and the elements.

@@ -4,6 +4,7 @@
 //! (e.g. `enum NumOp { Core(CoreOp), Arith(..) }` that embeds this one); the graph,
 //! `eval_graph`, and `shape_of` are unchanged across layers.
 
+use crate::ops::NumOp;
 use crate::shape::{shape_of_value, Shape};
 use crate::value::Value;
 
@@ -34,6 +35,35 @@ pub(crate) struct Node<O> {
 pub struct Graph<O> {
     pub(crate) nodes: Vec<Node<O>>,
     pub(crate) output: usize,
+    /// The graph as a flat program, translated on first use and kept: see [`FlatCache`].
+    pub(crate) flat: FlatCache,
+}
+
+/// A graph's flat program, translated when the graph is first run or typed and kept for later
+/// calls. It is not part of the graph's value: graphs compare and hash by their nodes alone, and a
+/// clone starts without it, since the passes that rewrite a graph start from a clone or rebuild it.
+#[derive(Default)]
+pub(crate) struct FlatCache(std::sync::OnceLock<Result<crate::flat::eval::Program, String>>);
+
+impl Clone for FlatCache {
+    fn clone(&self) -> Self { FlatCache::default() }
+}
+impl PartialEq for FlatCache {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+impl Eq for FlatCache {}
+impl std::hash::Hash for FlatCache {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+impl std::fmt::Debug for FlatCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("..") }
+}
+
+impl Graph<NumOp> {
+    /// The graph as a flat program, translated on first use.
+    pub(crate) fn program(&self) -> Result<&crate::flat::eval::Program, String> {
+        self.flat.0.get_or_init(|| crate::flat::bridge::translate(self)).as_ref().map_err(|op| format!("no flat translation for {op}"))
+    }
 }
 
 /// An immutable view of one node. Inputs are indices of earlier nodes.
@@ -82,7 +112,21 @@ impl<O: OpLike> Graph<O> {
     }
 }
 
-/// evaluate the graph on one argument, CONSUMING it. `Input` takes it, `Tuple` gathers its edges
+/// Evaluate the graph on one argument, with the flat evaluator: the argument's columns are borrowed
+/// into an arena (floats are copied, as corgi holds them as order keys), the graph's flat program
+/// runs, and the result is read back out as a `Value`. A shape error panics; [`shape_of`] reports it.
+pub fn eval_graph(g: &Graph<NumOp>, arg: Value) -> Value {
+    crate::flat::run(g, &arg).unwrap_or_else(|e| panic!("eval_graph: {e}"))
+}
+
+/// The output shape of the graph on input of shape `input`, or its first shape error: the graph's
+/// flat program run on zero rows, which builds headers and no columns.
+pub fn shape_of(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
+    crate::flat::shape(g, input)
+}
+
+/// The reference evaluator, corgi's own: evaluate the graph on one argument, CONSUMING it. `Input`
+/// takes it, `Tuple` gathers its edges
 /// into a product (or unit at the input row count when empty), every op delegates to `O::eval`.
 ///
 /// A node's value is MOVED to its last consumer and only cloned for earlier ones, so the final
@@ -90,11 +134,11 @@ impl<O: OpLike> Graph<O> {
 /// op can `Arc::make_mut` in place. Taking `arg` by value extends that to the FIRST op: `Input`
 /// moves the argument in rather than cloning it, so a caller that hands off sole ownership pays no
 /// input copy. Backward edges (see [`Graph::check`]) make the per-node consumer count a single pass.
-pub fn eval_graph<O: OpLike>(g: &Graph<O>, arg: Value) -> Value {
+pub fn reference_eval_graph<O: OpLike>(g: &Graph<O>, arg: Value) -> Value {
     try_eval_graph(g, arg).unwrap_or_else(|e| panic!("eval_graph: {e}"))
 }
 
-/// [`eval_graph`] with the shape error surfaced: the form the typer and body-bearing ops use.
+/// [`reference_eval_graph`] with the shape error surfaced: the form the typer and body-bearing ops use.
 pub(crate) fn try_eval_graph<O: OpLike>(g: &Graph<O>, arg: Value) -> Result<Value, String> {
     let mut uses = vec![0usize; g.nodes.len()];
     for node in &g.nodes { for &i in &node.inputs { uses[i] += 1; } }
@@ -124,11 +168,12 @@ pub(crate) fn try_eval_graph<O: OpLike>(g: &Graph<O>, arg: Value) -> Result<Valu
     Ok(vals[g.output].take().unwrap())
 }
 
-/// shape-check the graph given the input's shape: `eval` on a ZERO-ROW column of that shape. Every
+/// The reference typer, corgi's own: shape-check the graph given the input's shape: `eval` on a
+/// ZERO-ROW column of that shape. Every
 /// op is total on zero rows (no data-dependent work remains), reports a mismatched operand as an
 /// `Err`, and produces an output of the shape it would at any length — so the value's shape is the
 /// program's, and there is no second, type-level copy of the vocabulary to keep in step.
-pub fn shape_of<O: OpLike>(g: &Graph<O>, input: &Shape) -> Result<Shape, String> {
+pub fn reference_shape_of<O: OpLike>(g: &Graph<O>, input: &Shape) -> Result<Shape, String> {
     try_eval_graph(g, Value::empty(input)).map(|v| shape_of_value(&v))
 }
 
@@ -196,6 +241,6 @@ impl<O: OpLike> Builder<O> {
         at[g.output]
     }
     pub fn finish(self, output: usize) -> Graph<O> {
-        Graph { nodes: self.nodes, output }
+        Graph { nodes: self.nodes, output, flat: FlatCache::default() }
     }
 }

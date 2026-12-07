@@ -260,6 +260,30 @@ impl Pattern {
         (!fits).then_some((self, v))
     }
 
+    /// [`Pattern::check`] on a shape read from the flat arena's headers. Flat has no references,
+    /// so a reference pattern checks what it refers to.
+    pub(crate) fn check_sh(&self, s: crate::flat::heap::Sh<'_>) -> Result<(), String> {
+        self.mismatch_sh(s).map_or(Ok(()), |(part, got)| {
+            let at = if std::ptr::eq(part, self) { String::new() } else { format!("in the pattern {self}, ") };
+            let note = if got.arity() == Some(1) && part.mismatch_sh(got.field(0)).is_none() { ONE_FIELD } else { "" };
+            Err(format!("{at}the pattern {part} wants {}, not {got}{note}", part.wants()))
+        })
+    }
+
+    fn mismatch_sh<'h>(&self, s: crate::flat::heap::Sh<'h>) -> Option<(&Pattern, crate::flat::heap::Sh<'h>)> {
+        let fits = match self {
+            Pattern::Any => return None,
+            Pattern::Ref(p) => return p.mismatch_sh(s),
+            Pattern::Tuple(ps) if s.arity() == Some(ps.len()) => return ps.iter().enumerate().find_map(|(i, p)| p.mismatch_sh(s.field(i))),
+            Pattern::Sum(ps) if s.lanes() == Some(ps.len()) => return ps.iter().enumerate().find_map(|(i, p)| p.mismatch_sh(s.lane(i))),
+            Pattern::List(p) => match s.elem() { Some(e) => return p.mismatch_sh(e), None => false },
+            Pattern::Int => s.is_int(),
+            Pattern::Float => s.leaf().is_some_and(|k| !k.is_int()),
+            _ => false,
+        };
+        (!fits).then_some((self, s))
+    }
+
     /// what the pattern wants, in words.
     fn wants(&self) -> String {
         match self {

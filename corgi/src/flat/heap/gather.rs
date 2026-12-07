@@ -76,15 +76,20 @@ impl<'a> Heap<'a> {
                 if let [src] = ids {
                     if let Some(k) = self.const_int(&V(*src)) {
                         let len = self.hdrs[*src].rows;
-                        if !by_rows || starts.iter().all(|&o| o < len) { return self.affine_leaf(Affine::constant(k, rows)).0; }
+                        if !by_rows || starts.iter().all(|&o| o < len) { return self.affine_leaf(Affine::constant(k, rows), kind).0; }
                     }
                 }
                 // Integers stored at different widths, or affine, are read at their own storage
-                // and written as `i64`.
+                // and written as `i64`, or as bytes when every source stands for bytes (a byte
+                // constant among them).
                 let Some(kind) = self.slice_kind(ids) else {
                     let out = if by_rows { self.ints_at(ids, tags, starts) } else { self.int_runs(ids, tags, starts, lens, rows) };
-                    let col = self.push_col(Slot::Local(ColData::i64(out)));
-                    return self.push(rows, NodeKind::Leaf { col, kind: Kind::I64 });
+                    let (data, kind) = match self.common_kind(ids) {
+                        Some(Kind::U8) => (ColData::u8(out.into_iter().map(|x| x as u8).collect()), Kind::U8),
+                        _ => (ColData::i64(out), Kind::I64),
+                    };
+                    let col = self.push_col(Slot::Local(data));
+                    return self.push(rows, NodeKind::Leaf { col, kind });
                 };
                 let d = by_kind!(kind, T => {
                     let mut out: Vec<T> = Vec::with_capacity(rows);

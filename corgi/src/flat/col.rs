@@ -54,7 +54,8 @@ pub enum Store {
 
 /// A column of `len` integers whose element `i` is `a + b * i`, held without a buffer. It covers
 /// every column whose values follow from their position: a constant (`b = 0`), the row numbers
-/// (`a = 0, b = 1`), and the row ends of rows of one length `k` (`a = b = k`). Its kind is `I64`.
+/// (`a = 0, b = 1`), and the row ends of rows of one length `k` (`a = b = k`). Its kind is `I64`;
+/// a leaf over a byte constant names `U8` in its header (see `Heap::affine_leaf`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Affine {
     pub a: i64,

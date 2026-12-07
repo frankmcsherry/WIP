@@ -1,10 +1,8 @@
-//! `Ref<List<T>>`: referenced list rows. `ref` takes them (nothing copied, through products and
-//! sums), `clone` copies the rows out, `gather` (hence the capture family and literals) and the merges
-//! move only row numbers, and the readers `get`/`gather`/`find`/`slices`/`len` accept a referenced
-//! list.
-//! These tests pin that a referenced haystack answers exactly as the list it references, that the two
-//! spellings of a capture — by value and by reference — agree, and that references stay references
-//! (over one arena) through the ops that move rows.
+//! `Ref<List<T>>`: referenced list rows. A host may hold them (`Value::Ref`), and the readers
+//! `get`/`gather`/`find`/`slices`/`len` accept a referenced list. The evaluator reads a reference as
+//! a route to the rows it names, so `ref` and `clone` change nothing, and results hold no references.
+//! These tests pin that a referenced haystack answers exactly as the list it references, and that the
+//! two spellings of a capture — by value and by reference — agree.
 
 use corgi::{eval_graph, parse_ml, shape_of_value, show, Value};
 
@@ -22,15 +20,14 @@ fn haystack() -> Value {
     Value::List(vec![2, 5, 6].into(), Box::new(Value::i64(vec![10, 11, 20, 21, 22, 30])))
 }
 
+/// `ref` and `clone` change nothing: a result holds the rows, not a reference to them.
 #[test]
-fn ref_clone_round_trips_and_shows_as_the_rows() {
+fn ref_and_clone_are_the_value() {
     let h = haystack();
-    let referenced = run("input ref", h.clone());
-    assert_eq!(show(&referenced), format!("Ref <{}>", show(&h)));
+    assert_eq!(run("input ref", h.clone()), h);
     assert_eq!(run("input ref clone", h.clone()), h);
-    // `ref` passes through a product: the list field is referenced, the scalar stays by value
     let p = Value::Prod(vec![Value::i64(vec![1, 2, 3]), h.clone()]);
-    assert_eq!(shape_of_value(&run("input ref", p.clone())).to_string(), "(Int, Ref<List<Int>>)");
+    assert_eq!(shape_of_value(&run("input ref", p.clone())).to_string(), "(Int, List<Int>)");
     assert_eq!(run("input ref clone", p.clone()), p);
     // and `clone` of a value with no references is the value
     assert_eq!(run("input clone", p.clone()), p);
@@ -58,8 +55,7 @@ fn clone_removes_nested_references() {
     assert_eq!(run("input clone", by_ref), by_val);
 }
 
-/// compare, sort, dedup and group read a referenced row as the list it names, and a sorted column of
-/// references is still references.
+/// compare, sort, dedup and group read a referenced row as the list it names.
 #[test]
 fn order_reads_through_references() {
     let (by_ref, by_val) = sub_list_references();
@@ -69,9 +65,6 @@ fn order_reads_through_references() {
         assert_eq!(corgi::hash(&r), corgi::hash(&v), "{op}");
         assert_eq!(run("input clone", r), v, "{op}");
     }
-    let sorted = run("input sort", by_ref);
-    let Value::List(_, inner) = &sorted else { panic!() };
-    assert!(matches!(&**inner, Value::Ref(..)), "sorting references moves references");
 }
 
 /// merging reference columns over ONE arena moves row numbers only; over distinct arenas each
@@ -102,10 +95,9 @@ fn merges_keep_references() {
     assert_eq!(run("input clone", merged), expect);
 }
 
-/// a fold whose state is a reference keeps it a reference into the same arena, round after round:
-/// the state is overwritten row number by row number in place, never rebuilt from the rows it names.
+/// a fold whose seed is a reference reads it as the rows it names.
 #[test]
-fn fold_state_stays_a_reference() {
+fn fold_state_from_a_reference() {
     use std::sync::Arc;
     let arena = Arc::new(Value::List(vec![2, 3].into(), Box::new(Value::i64(vec![5, 6, 7]))));
     let seed = Value::Ref(arena.clone(), Arc::new(vec![0, 1]));
@@ -114,9 +106,7 @@ fn fold_state_stays_a_reference() {
         "let (s, xs) = input in (s, xs) fold ((acc, x) -> (x, acc, acc) select)",
         Value::Prod(vec![seed.clone(), xs]),
     );
-    let Value::Ref(p, _) = &out else { panic!("the fold's state is still a reference") };
-    assert!(Arc::ptr_eq(p, &arena));
-    assert_eq!(out, seed);
+    assert_eq!(out, run("input clone", seed));
 }
 
 /// the codec carries a reference column as its row numbers and its arena once: same shape, same
@@ -214,16 +204,6 @@ fn field_of_a_referenced_product() {
     assert_eq!(show(&by_ref), "List ends=[6] <[0, 0, 1, 1, 2, 2]>");
 }
 
-/// a Box where a list is required is the shape error "clone first", not a silent copy.
-#[test]
-fn a_box_is_not_silently_materialized() {
-    let g = parse_ml("input ref map (x -> x)").unwrap();
-    let err = corgi::shape_of(&g, &corgi::Shape::List(Box::new(corgi::Shape::Int)));
-    assert!(err.is_err(), "map over a Box must be a shape error");
-    let msg = err.unwrap_err();
-    assert!(msg.contains("expected a list") && msg.contains("Ref<"), "{msg}");
-}
-
 /// the WCO step: per anchor, every element of the small side searches its anchor's range of a
 /// shared adjacency held by reference. The ref spelling agrees with the copying one.
 #[test]
@@ -255,12 +235,10 @@ fn wco_step_searches_through_references() {
     );
 }
 
-/// a fold whose state is rebuilt as a fresh reference every round, over ragged rows (lengths 1 and
-/// n): each round merges the finished row's state with the running row's new one, over distinct
-/// arenas. The merge keeps only the rows still referenced, so the state's arena holds the live
-/// rows — O(n) total, as by value — rather than accumulating every round's arena (O(n²)).
+/// a fold whose state is made by `ref` every round, over ragged rows (lengths 1 and n), is the
+/// fold without it.
 #[test]
-fn fold_state_across_arenas_holds_only_live_rows() {
+fn fold_state_made_by_ref_each_round() {
     let n = 2000;
     let seed = Value::List(vec![1, 2].into(), Box::new(Value::i64(vec![0, 0])));
     let xs = Value::List(vec![1, 1 + n].into(), Box::new(Value::i64(vec![3; 1 + n])));
@@ -268,10 +246,7 @@ fn fold_state_across_arenas_holds_only_live_rows() {
         "let (s, xs) = input in (s ref, xs) fold ((acc, x) -> x iota ref)",
         Value::Prod(vec![seed, xs]),
     );
-    let Value::Ref(arena, _) = &out else { panic!("the fold's state is still a reference") };
-    let Value::List(_, held) = &**arena else { panic!("an arena is a list") };
-    assert!(held.len() <= 6, "the state's arena holds {} elements for 2 rows of 3", held.len());
-    assert_eq!(show(&run("input clone", out)), "List ends=[3, 6] <[0, 1, 2, 0, 1, 2]>");
+    assert_eq!(show(&out), "List ends=[3, 6] <[0, 1, 2, 0, 1, 2]>");
 }
 
 /// gathering a column of references twice composes their row numbers, and a miss in the second
