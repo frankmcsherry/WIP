@@ -187,7 +187,14 @@ impl<'a> Heap<'a> {
             }
             c => by_kind!(kind, T => {
                 let src: &[T] = c.map_or(&[], |c| c.get::<T>());
-                ColData::new(with_ints!(at, |q| (0..rows).map(|i| src.get(q(i) as usize).copied().unwrap_or_default()).collect::<Vec<T>>()))
+                // Positions held as a slice are read by iterating it, which needs no bound check
+                // per position; through `with_ints!` each read is an index, checked.
+                let pick = |p: usize| src.get(p).copied().unwrap_or_default();
+                ColData::new(match at {
+                    ColRef::I64(ps) => ps.iter().map(|&p| pick(p as usize)).collect::<Vec<T>>(),
+                    ColRef::U8(ps) => ps.iter().map(|&p| pick(p as usize)).collect(),
+                    at => with_ints!(at, |q| (0..rows).map(|i| pick(q(i) as usize)).collect()),
+                })
             }),
         };
         let col = self.push_col(Slot::Local(data));
