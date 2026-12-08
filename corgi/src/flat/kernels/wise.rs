@@ -669,8 +669,10 @@ impl<'a> Heap<'a> {
         let ta: Vec<(usize, usize)> = la.into_iter().zip(oa).collect();
         let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
         let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
+        // The pairs still tied, grouped by their lane in one pass: each lane reads only its own.
+        let (tied, starts) = crate::flat::kernels::by_lane(n, lanes, |k| ta[k].0, |k| out[k] == 0);
         for l in 0..lanes {
-            let same: Vec<usize> = crate::flat::kernels::where_kept(n, |k| (out[k] == 0) & (ta[k].0 == l));
+            let same = &tied[starts[l]..starts[l + 1]];
             if same.is_empty() { continue; }
             let (pa, pb): (Vec<usize>, Vec<usize>) = same.iter().map(|&k| (ta[k].1, tb[k].1)).unzip();
             let s = self.signs(self.kids[sa + l], self.kids[sb + l], &pa, &pb);
