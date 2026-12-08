@@ -289,7 +289,10 @@ pub fn to_corgi(h: &mut Heap, v: &V) -> Value {
 /// a column the arena wrote leaves as its buffer, not a copy, and a column that is an input
 /// column unchanged leaves as the input's own buffer. Only what the arena computed is copied: a
 /// row-ordered sum lane, and integer row ends (corgi holds them as `usize`).
-pub(crate) fn into_corgi(mut h: Heap, input: &Value, v: V) -> Value {
+///
+/// It consumes the arena, so a host reads out all of an operation's results in one call, as
+/// one value. Temporary, as `to_corgi` is: it goes with `Value`.
+pub fn into_corgi(mut h: Heap, input: &Value, v: V) -> Value {
     h.flat_all(&v);
     // A sum whose lanes are out of row order is read out by gathering its lanes, which reads
     // their columns after others may have moved out: then every column is copied.
