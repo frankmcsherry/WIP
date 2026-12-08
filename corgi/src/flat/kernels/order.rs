@@ -47,6 +47,7 @@ mod hash;
 mod scatter;
 mod sort;
 mod survey;
+pub use survey::{Item, Items};
 
 use differ::Pairs;
 
@@ -57,6 +58,8 @@ pub enum OrderOp {
     SortLimit(usize),
     Adjacent,
     Find,
+    /// Two lists of sorted, consolidated (row, diff) pairs, merged per outer row.
+    Merge,
     /// `(keys, values)` → each row's `(key, total)` per distinct key (corgi's `scatter_<op>`).
     Scatter(Red),
     Hash,
@@ -82,6 +85,9 @@ impl<'a> Heap<'a> {
         match op {
             OrderOp::SortBy => ok(s.elem().is_some_and(|e| e.is_prod_of(2)), "sort_by", "a list of (key, value)"),
             OrderOp::SortLimit(_) | OrderOp::Adjacent => ok(s.elem().is_some(), "sort or adjacent", "a list"),
+            OrderOp::Merge => ok(s.is_prod_of(2) && s.field(0).same_type(s.field(1)) &&
+                s.field(0).elem().is_some_and(|e| e.is_prod_of(2) && e.field(1).is_int()),
+                "merge", "two lists of (row, integer diff)"),
             OrderOp::Find => ok(s.is_prod_of(2) && s.field(0).elem().is_some() && s.field(0).same_type(s.field(1)), "find", "(List<X> needles, List<X> haystack)"),
             OrderOp::Scatter(_) | OrderOp::Hash => Ok(()),
         }
@@ -96,6 +102,7 @@ impl<'a> Heap<'a> {
             OrderOp::SortLimit(k) => self.sort_limit(x, *k),
             OrderOp::Adjacent => self.adjacent(x),
             OrderOp::Find => self.find(x),
+            OrderOp::Merge => self.merge_lists(x),
             OrderOp::Scatter(r) => self.scatter(x, *r),
             OrderOp::Hash => self.hash_rows(x),
         }
@@ -168,7 +175,96 @@ impl<'a> Heap<'a> {
     /// A column at a time, in place, with galloping merges: the work follows the runs reported,
     /// not the rows (see [`survey`]).
     pub fn survey(&mut self, a: &V, b: &V) -> Vec<Run> {
-        self.survey_nodes(a.0, b.0)
+        self.survey_items(a, b).runs().collect()
+    }
+
+    /// Merge two sorted, consolidated (row, integer diff) inputs. Equal rows add with
+    /// wrapping i64 arithmetic. Pieces contain at most `size` survivors, including the
+    /// final one-sided suffix. Sortedness is a precondition; duplicate rows and zero
+    /// input diffs are rejected in release builds as well.
+    pub fn merge(&mut self, a: &V, da: &V, b: &V, db: &V, size: Option<std::num::NonZeroUsize>) -> Vec<(V, V)> {
+        self.merge_ranges([(a, da), (b, db)], &[((0, self.rows(a)), (0, self.rows(b)))], size).0
+    }
+
+    fn merge_ranges(&mut self, sides: [(&V, &V); 2], ranges: &[(survey::Rows, survey::Rows)],
+                    size: Option<std::num::NonZeroUsize>) -> (Vec<(V, V)>, Vec<usize>) {
+        use crate::flat::heap::{Interleave, Take};
+        let [(a, da), (b, db)] = sides;
+        for (side, (rows, diffs)) in sides.into_iter().enumerate() {
+            assert_eq!(self.rows(rows), self.rows(diffs), "merge: diff length");
+            assert!(self.sh(diffs).is_int(), "merge: expected integer diffs");
+            let mut distinct = vec![0; self.rows(rows).saturating_sub(1)];
+            self.pairs_differ(rows.0, Pairs::Adjacent, &mut distinct);
+            for &(left, right) in ranges {
+                let (start, end) = [left, right][side];
+                if start < end && start != 0 { distinct[start - 1] = 1; }
+            }
+            assert!(!distinct.contains(&0), "merge: unconsolidated duplicate rows");
+            let ds = self.int_col(diffs);
+            assert!(crate::flat::col::with_ints!(ds, |d| (0..ds.len()).all(|i| d(i) != 0)), "merge: zero input diff");
+        }
+        let (left, right) = (self.int_col(da), self.int_col(db));
+        let (mut plan, mut sums, mut kept) = (Interleave::default(), Vec::new(), 0);
+        let mut ends = Vec::with_capacity(ranges.len());
+        for event in self.survey_ranges(a.0, b.0, ranges).segment_runs().skip(1) {
+            let Some(run) = event else { ends.push(kept); continue };
+
+            let (take, n) = match run {
+                Run::A(s, e) => (Take::Left, e - s),
+                Run::B(s, e) => (Take::Right, e - s),
+                Run::Both(i, _, j, _) => {
+                    let sum = left.int(i).wrapping_add(right.int(j));
+                    if sum == 0 { (Take::Cancel, 1) } else {
+                        sums.push((kept, sum));
+                        (Take::Both, 1)
+                    }
+                }
+            };
+            plan.push(take, n);
+            if take != Take::Cancel { kept += n; }
+        }
+        let mut pair = |v, d| {
+            let (v, d) = (self.share(v), self.share(d));
+            self.prod([v, d])
+        };
+        let (x, y) = (pair(a, da), pair(b, db));
+        let chunks = self.interleave(&x, &y, &plan, size);
+        self.release(x);
+        self.release(y);
+        let (mut start, mut patches) = (0, sums.into_iter().peekable());
+        let pieces = chunks.into_iter().map(|p| {
+            let (rows, mut ds) = self.unpair(p);
+            let end = start + self.rows(&rows);
+            if patches.peek().is_some_and(|&(i, _)| i < end) {
+                if self.leaf_i64s_mut(&ds).is_none() {
+                    let wide = self.ints(&ds).into_owned();
+                    self.release(ds);
+                    ds = self.leaf(ColData::i64(wide));
+                }
+                let dst = self.leaf_i64s_mut(&ds).unwrap();
+                while let Some((i, sum)) = patches.next_if(|&(i, _)| i < end) { dst[i - start] = sum; }
+            }
+            start = end;
+            (rows, ds)
+        }).collect();
+        if !ranges.is_empty() { ends.push(kept); }
+        (pieces, ends)
+    }
+
+    fn merge_lists(&mut self, x: V) -> V {
+        let (left, right) = self.unpair(x);
+        let (l, r) = (self.elems_of(left.0), self.elems_of(right.0));
+        let ranges: Vec<_> = self.spans(left.0).into_iter().zip(self.spans(right.0)).collect();
+        let (lh, rh) = (self.handle(l), self.handle(r));
+        let (a, da) = self.unpair(lh);
+        let (b, db) = self.unpair(rh);
+        let (mut pieces, ends) = self.merge_ranges([(&a, &da), (&b, &db)], &ranges, None);
+        let elems = match pieces.pop() {
+            Some((v, d)) => self.prod([v, d]),
+            None => self.empty(&self.sh(&V(l)).shape()),
+        };
+        for v in [a, da, b, db, left, right] { self.release(v); }
+        self.list_with(ends, elems)
     }
 
     /// A stable order of each row's elements by key, rows kept in place, and the sorted keys.

@@ -324,7 +324,7 @@ impl<'a> Heap<'a> {
 
     /// The storage that leaves `ids` share, ignoring empty leaves; `None` when integer leaves are
     /// stored at different widths.
-    fn common_kind(&self, ids: &[usize]) -> Option<Kind> {
+    pub(super) fn common_kind(&self, ids: &[usize]) -> Option<Kind> {
         let kind_of = |s: usize| match self.hdrs[s].kind {
             NodeKind::Leaf { col, kind } => (col != NONE).then_some(kind),
             _ => panic!("gather: shape mismatch"),
@@ -338,7 +338,7 @@ impl<'a> Heap<'a> {
 
     /// The storage that leaves `ids` share as slices, as [`Heap::common_kind`]; `None` also when a
     /// leaf is affine, which has no slice to read.
-    fn slice_kind(&self, ids: &[usize]) -> Option<Kind> {
+    pub(super) fn slice_kind(&self, ids: &[usize]) -> Option<Kind> {
         let affine = ids.iter().any(|&s| matches!(self.hdrs[s].kind, NodeKind::Leaf { col, .. } if col != NONE && self.col(col).affine().is_some()));
         if affine { None } else { self.common_kind(ids) }
     }

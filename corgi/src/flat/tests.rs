@@ -993,6 +993,79 @@ mod sort_random {
         }
     }
 
+    /// Cross-engine survey on duplicate-bearing inputs, then merge their distinct rows.
+    /// The merge oracle concatenates, sorts, groups and sums independently of either survey.
+    #[test]
+    fn items_and_merge_against_reference() {
+        use crate::arrange::{self, GroupRun};
+        use crate::flat::{bridge::to_corgi, kernels::order::Run};
+        use std::num::NonZeroUsize;
+        let mut rng = Rng(0xabcd_67ab_cdef_0123);
+        for case in 0..400 {
+            let sh = shape(&mut rng, 4);
+            let mut h = Heap::new();
+            let mut side = |h: &mut Heap| {
+                let n = rng.below(75) as usize;
+                let v = value(h, &mut rng, &sh, n);
+                let (perm, starts) = h.sort_rows(&v, Ends::Col(&[n as i64]));
+                let sorted = h.gather_rows(&v, &perm);
+                let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
+                let rows = h.gather_rows(&v, &unique);
+                let ds = (0..unique.len()).map(|_| [-1, 1, i64::MIN, 3][rng.below(4) as usize]).collect();
+                let diff = h.leaf(ColData::i64(ds));
+                (sorted, rows, diff)
+            };
+            let ((x, a, da), (y, b, db)) = (side(&mut h), side(&mut h));
+            let items = h.survey_items(&x, &y);
+            let runs = h.survey(&x, &y);
+            let hits = runs.iter().filter_map(|r| match *r {
+                Run::Both(a, b, c, d) => Some(((a, b), (c, d))), _ => None,
+            });
+            assert!(items.intersection().eq(hits));
+            assert_eq!(items.iter().count(), runs.len());
+            let (cx, cy) = (to_corgi(&mut h, &x), to_corgi(&mut h, &y));
+            let expected: Vec<_> = arrange::survey_groups(&cx, &cy).into_iter().map(|r| match r {
+                GroupRun::A(a, b) => Run::A(a, b), GroupRun::B(a, b) => Run::B(a, b),
+                GroupRun::Both(a, b, c, d) => Run::Both(a, b, c, d),
+            }).collect();
+            assert_eq!(runs, expected, "case {case} {sh:?}");
+
+            let (ca, cb) = (to_corgi(&mut h, &a), to_corgi(&mut h, &b));
+            let tags: Vec<_> = (0..ca.len()).map(|_|0).chain((0..cb.len()).map(|_|1)).collect();
+            let offs: Vec<_> = (0..ca.len()).chain(0..cb.len()).collect();
+            let cat = arrange::gather_lanes(&[Some(&ca), Some(&cb)], &tags, &offs);
+            let ds: Vec<_> = h.ints(&da).iter().chain(h.ints(&db).iter()).copied().collect();
+            let (perm, labels) = arrange::sort_blocks(&[], &cat);
+            let mut expected = Vec::new();
+            let mut i = 0;
+            while i < perm.len() {
+                let start = i;
+                let mut sum = 0i64;
+                while i < perm.len() && labels[i] == labels[start] {
+                    sum = sum.wrapping_add(ds[perm[i]]);
+                    i += 1;
+                }
+                if sum != 0 { expected.push((perm[start], sum)); }
+            }
+            let size = NonZeroUsize::new([0, 1, 7, 64][case % 4]);
+            let chunks = h.merge(&a, &da, &b, &db, size);
+            let mut at = 0;
+            for (rows, diffs) in chunks {
+                let rows = to_corgi(&mut h, &rows);
+                let n = rows.len();
+                assert_eq!(n, (expected.len() - at).min(size.map_or(usize::MAX, NonZeroUsize::get)));
+                assert_ne!(n, 0);
+                for (j, d) in h.ints(&diffs).iter().enumerate() {
+                    let (i, sum) = expected[at + j];
+                    assert_eq!(arrange::compare_at(&rows, j, &cat, i), std::cmp::Ordering::Equal, "case {case} {sh:?}");
+                    assert_eq!(*d, sum, "case {case} {sh:?}");
+                }
+                at += n;
+            }
+            assert_eq!(at, expected.len());
+        }
+    }
+
     /// The sort against `signs`, the flat engine's structural comparison: each segment in order,
     /// runs starting exactly where neighbours differ, equal rows in their input order, and the
     /// ranks ordered as the rows.
@@ -2293,5 +2366,79 @@ mod typing {
         }
         assert!(bad.is_empty(), "{} of {n} disagree:\n{}", bad.len(), bad.join("\n"));
         assert!(typed > n / 10 && typed < n, "both well- and ill-typed cases: {typed} of {n}");
+    }
+}
+
+#[test]
+fn merge_word_preserves_segments_and_checks_its_type() {
+    use crate::flat::kernels::order::OrderOp;
+    let mut h = Heap::new();
+    let mut list = |keys: &[i64], ds: &[i64], ends| {
+        let (keys, ds) = (ints(&mut h, keys), ints(&mut h, ds));
+        let pairs = h.prod([keys, ds]);
+        h.list_with(ends, pairs)
+    };
+    let a = list(&[2, 2, 5], &[3, 8, 2], vec![1, 1, 3, 3]);
+    let b = list(&[2, 1, 2, 6], &[-3, 9, 4, 1], vec![1, 2, 4, 4]);
+    let x = h.prod([a, b]);
+    h.check_order(&OrderOp::Merge, &x).unwrap();
+    let out = h.apply_order(&OrderOp::Merge, x);
+    assert_eq!(h.ends(out.id()).iter().collect::<Vec<_>>(), [0, 1, 4, 4]);
+    let pairs = h.elems(out);
+    let (keys, ds) = h.unpair(pairs);
+    assert_eq!(&*h.ints(&keys), &[1, 2, 5, 6]);
+    assert_eq!(&*h.ints(&ds), &[9, 12, 2, 1]);
+    assert!(h.check_order(&OrderOp::Merge, &keys).is_err());
+}
+
+#[test]
+fn merge_rejects_unconsolidated_inputs_in_release() {
+    for (keys, diffs) in [(vec![1, 1], vec![1, 1]), (vec![2], vec![0])] {
+        for flip in [false, true] {
+            let mut h = Heap::new();
+            let (a, da) = (ints(&mut h, &keys), ints(&mut h, &diffs));
+            let (b, db) = (ints(&mut h, &[9]), ints(&mut h, &[1]));
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if flip { h.merge(&b, &db, &a, &da, None) } else { h.merge(&a, &da, &b, &db, None) }
+            })).is_err());
+        }
+    }
+}
+
+#[test]
+fn survey_counts_virtual_columns_wider_than_u32() {
+    if usize::BITS <= 32 { return; }
+    use crate::flat::kernels::order::Run;
+    let n = u32::MAX as usize;
+    let mut h = Heap::new();
+    let (a, b) = (h.unit(n + 3), h.unit(n));
+    assert_eq!(h.survey(&a, &b), [Run::Both(0, n + 3, 0, n)]);
+}
+
+#[test]
+fn interleave_words_cut_at_survivors() {
+    use crate::flat::heap::{Interleave, Take};
+    use std::num::NonZeroUsize;
+    let mut plan = Interleave::default();
+    let (mut left, mut right, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+    for (take, n) in [(Take::Cancel, 64), (Take::Left, 65), (Take::Both, 2), (Take::Right, 193),
+                     (Take::Cancel, 2), (Take::Right, 1), (Take::Left, 1), (Take::Cancel, 65)] {
+        plan.push(take, n);
+        for _ in 0..n {
+            let (a, b) = (left.len() as i64, -(right.len() as i64) - 1);
+            if take != Take::Left { right.push(b); }
+            if take != Take::Right { left.push(a); }
+            if take != Take::Cancel { expected.push(if take == Take::Right { b } else { a }); }
+        }
+    }
+    let mut h = Heap::new();
+    let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
+    for size in [1, 2, 63, 64, 65, 128, expected.len() + 1] {
+        let out = h.interleave(&a, &b, &plan, NonZeroUsize::new(size));
+        assert_eq!(out.len(), expected.len().div_ceil(size));
+        for (piece, reference) in out.into_iter().zip(expected.chunks(size)) {
+            assert_eq!(&*h.ints(&piece), reference);
+            h.release(piece);
+        }
     }
 }
