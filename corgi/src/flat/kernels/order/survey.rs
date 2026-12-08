@@ -66,6 +66,10 @@ impl Items {
             self.push_count(len);
             return;
         }
+        self.exclusive(kind, n);
+    }
+    // A whole exclusive range following a different kind.
+    fn exclusive(&mut self, kind: u8, n: usize) {
         if n <= 63 { self.kinds.push(((n as u8 - 1) << 2) | kind); } else {
             self.kinds.push(WIDE | kind);
             self.push_count(n);
@@ -427,18 +431,40 @@ fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items:
             out.side(large, z - at);
             return;
         }
+        // Only the first exclusive range can extend the previous parent’s last run.
+        // Each gallop below consumes the entire range up to the opposing key.
+        match out.kinds.last().map(|tag| tag & 3) {
+            Some(LEFT) if ka(i) < kb(j) => {
+                let (start, bound) = (i, kb(j));
+                i += 1;
+                gallop(&mut i, ei, |r| ka(r) < bound);
+                out.side(LEFT, i - start);
+            }
+            Some(RIGHT) if kb(j) < ka(i) => {
+                let (start, bound) = (j, ka(i));
+                j += 1;
+                gallop(&mut j, ej, |r| kb(r) < bound);
+                out.side(RIGHT, j - start);
+            }
+            _ => {}
+        }
         let mut check_prefix = true;
         while i < ei && j < ej {
-            let (a, b) = (ka(i), kb(j));
+            let a = ka(i);
+            let mut b = kb(j);
+            if b < a {
+                let start = j;
+                j += 1;
+                gallop(&mut j, ej, |r| kb(r) < a);
+                out.exclusive(RIGHT, j - start);
+                if j == ej { break; }
+                b = kb(j);
+            }
             let (si, sj) = (i, j);
             if a < b {
                 i += 1;
                 gallop(&mut i, ei, |r| ka(r) < b);
-                out.side(LEFT, i - si);
-            } else if b < a {
-                j += 1;
-                gallop(&mut j, ej, |r| kb(r) < a);
-                out.side(RIGHT, j - sj);
+                out.exclusive(LEFT, i - si);
             } else {
                 if check_prefix {
                     if let Some((x, y)) = shared_prefix(&ka, &kb, (i, ei), (j, ej), out) {
