@@ -138,7 +138,7 @@ pub enum Ends<'s> {
     Affine(Affine),
 }
 
-impl Ends<'_> {
+impl<'s> Ends<'s> {
     pub fn rows(&self) -> usize { match self { Ends::Affine(f) => f.len, Ends::Col(e) => e.len() } }
     #[inline]
     pub fn end(&self, r: usize) -> usize { match self { Ends::Affine(f) => f.at(r) as usize, Ends::Col(e) => e[r] as usize } }
@@ -164,6 +164,29 @@ impl Ends<'_> {
             _ => self.rows() == other.rows() && self.iter().eq(other.iter()),
         }
     }
+    /// The ends as [`Bounds`], read with no match on how they are stored.
+    pub(crate) fn bounds(&self) -> Bounds<'s> {
+        match *self {
+            Ends::Col(c) => Bounds { col: c, mask: usize::MAX, a: 0, b: 0, rows: c.len() },
+            Ends::Affine(f) => Bounds { col: &[0], mask: 0, a: f.a, b: f.b, rows: f.len },
+        }
+    }
+}
+
+/// A list's row ends, read without a branch on their storage: row `r` ends at
+/// `a + b * r + col[r & mask]`, a column with `a = b = 0` and every bit of `mask`, or affine
+/// ends with a one-zero column and no bits.
+#[derive(Clone, Copy)]
+pub(crate) struct Bounds<'s> { col: &'s [i64], mask: usize, a: i64, b: i64, rows: usize }
+
+impl Bounds<'_> {
+    #[inline]
+    pub(crate) fn end(&self, r: usize) -> usize { (self.a + self.b * r as i64 + self.col[r & self.mask]) as usize }
+    #[inline]
+    pub(crate) fn start(&self, r: usize) -> usize { if r == 0 { 0 } else { self.end(r - 1) } }
+    /// Row `r`'s elements, as [`Ends::span`]: a row past the rows (a miss) is empty.
+    #[inline]
+    pub(crate) fn span(&self, r: usize) -> (usize, usize) { if r < self.rows { (self.start(r), self.end(r)) } else { (0, 0) } }
 }
 
 /// A sum's tags as handed to [`Heap::sum`].

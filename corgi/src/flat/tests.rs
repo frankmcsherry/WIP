@@ -1060,40 +1060,116 @@ mod sort_random {
                 GroupRun::Both(a, b, c, d) => Run::Both(a, b, c, d),
             }).collect();
             assert_eq!(runs, expected, "case {case} {sh:?}");
+            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][case % 4]), &format!("case {case} {sh:?}"));
+        }
+    }
 
-            let (ca, cb) = (to_corgi(&mut h, &a), to_corgi(&mut h, &b));
-            let tags: Vec<_> = (0..ca.len()).map(|_|0).chain((0..cb.len()).map(|_|1)).collect();
-            let offs: Vec<_> = (0..ca.len()).chain(0..cb.len()).collect();
-            let cat = arrange::gather_lanes(&[Some(&ca), Some(&cb)], &tags, &offs);
-            let ds: Vec<_> = h.ints(&da).iter().chain(h.ints(&db).iter()).copied().collect();
-            let (perm, labels) = arrange::sort_blocks(&[], &cat);
-            let mut expected = Vec::new();
-            let mut i = 0;
-            while i < perm.len() {
-                let start = i;
-                let mut sum = 0i64;
-                while i < perm.len() && labels[i] == labels[start] {
-                    sum = sum.wrapping_add(ds[perm[i]]);
-                    i += 1;
-                }
-                if sum != 0 { expected.push((perm[start], sum)); }
+    /// Merge two sorted, consolidated sides in pieces of `size`, against a reference that
+    /// concatenates them, sorts with corgi's engine, and sums each group of equal rows.
+    fn merge_against_reference(h: &mut Heap, (a, da): (&V, &V), (b, db): (&V, &V), size: Option<std::num::NonZeroUsize>, what: &str) {
+        use crate::arrange;
+        use crate::flat::bridge::to_corgi;
+        let (ca, cb) = (to_corgi(h, a), to_corgi(h, b));
+        let tags: Vec<_> = (0..ca.len()).map(|_|0).chain((0..cb.len()).map(|_|1)).collect();
+        let offs: Vec<_> = (0..ca.len()).chain(0..cb.len()).collect();
+        let cat = arrange::gather_lanes(&[Some(&ca), Some(&cb)], &tags, &offs);
+        let ds: Vec<_> = h.ints(da).iter().chain(h.ints(db).iter()).copied().collect();
+        let (perm, labels) = arrange::sort_blocks(&[], &cat);
+        let mut expected = Vec::new();
+        let mut i = 0;
+        while i < perm.len() {
+            let start = i;
+            let mut sum = 0i64;
+            while i < perm.len() && labels[i] == labels[start] {
+                sum = sum.wrapping_add(ds[perm[i]]);
+                i += 1;
             }
-            let size = NonZeroUsize::new([0, 1, 7, 64][case % 4]);
-            let chunks = h.merge(&a, &da, &b, &db, size);
-            let mut at = 0;
-            for (rows, diffs) in chunks {
-                let rows = to_corgi(&mut h, &rows);
-                let n = rows.len();
-                assert_eq!(n, (expected.len() - at).min(size.map_or(usize::MAX, NonZeroUsize::get)));
-                assert_ne!(n, 0);
-                for (j, d) in h.ints(&diffs).iter().enumerate() {
-                    let (i, sum) = expected[at + j];
-                    assert_eq!(arrange::compare_at(&rows, j, &cat, i), std::cmp::Ordering::Equal, "case {case} {sh:?}");
-                    assert_eq!(*d, sum, "case {case} {sh:?}");
-                }
-                at += n;
+            if sum != 0 { expected.push((perm[start], sum)); }
+        }
+        let chunks = h.merge(a, da, b, db, size);
+        let mut at = 0;
+        for (rows, diffs) in chunks {
+            let rows = to_corgi(h, &rows);
+            let n = rows.len();
+            assert_eq!(n, (expected.len() - at).min(size.map_or(usize::MAX, std::num::NonZeroUsize::get)));
+            assert_ne!(n, 0);
+            for (j, d) in h.ints(&diffs).iter().enumerate() {
+                let (i, sum) = expected[at + j];
+                assert_eq!(arrange::compare_at(&rows, j, &cat, i), std::cmp::Ordering::Equal, "{what}");
+                assert_eq!(*d, sum, "{what}");
             }
-            assert_eq!(at, expected.len());
+            at += n;
+        }
+        assert_eq!(at, expected.len(), "{what}");
+    }
+
+    /// Lists of leaves at each storage: empty, short and long rows, many of them prefixes of one
+    /// random row, some with another element after, from a few values so that rows tie.
+    fn lists(h: &mut Heap, r: &mut Rng, e: &Sh, n: usize) -> V {
+        let base: Vec<u64> = (0..300).map(|_| r.below(3)).collect();
+        let (mut ends, mut elems) = (Vec::with_capacity(n), Vec::new());
+        for _ in 0..n {
+            match r.below(4) {
+                0 => {}
+                1 => { let k = r.below(4); elems.extend((0..k).map(|_| r.below(3))); }
+                _ => {
+                    elems.extend_from_slice(&base[..r.below(301) as usize]);
+                    if r.below(2) == 0 { elems.push(r.below(3)); }
+                }
+            }
+            ends.push(elems.len());
+        }
+        let leaf = match e {
+            Sh::Int => ColData::i64(elems.iter().map(|&x| x as i64 - 1).collect()),
+            Sh::Byte => ColData::u8(elems.iter().map(|&x| x as u8).collect()),
+            _ => ColData::f64(elems.iter().map(|&x| [-0.5, 0.0, 1.5][x as usize]).collect()),
+        };
+        let leaf = h.leaf(leaf);
+        h.list_with(ends, leaf)
+    }
+
+    /// The survey and the merge of rows holding lists of leaves, which compare a row's elements
+    /// as one slice: alone, beside an integer on either side, and two lists; read through routes
+    /// and flat.
+    #[test]
+    fn merge_lists_of_leaves_against_reference() {
+        use crate::arrange::{self, GroupRun};
+        use crate::flat::{bridge::to_corgi, kernels::order::Run};
+        use std::num::NonZeroUsize;
+        let mut r = Rng(0x5eed_1157_0f1e_af00);
+        for case in 0..300 {
+            let e = [Sh::Int, Sh::Byte, Sh::Float][case % 3].clone();
+            let mut h = Heap::new();
+            let n = r.below(160) as usize;
+            let small = |h: &mut Heap, r: &mut Rng, n| h.leaf(ColData::i64((0..n).map(|_| r.below(3) as i64).collect()));
+            let pool = match (case / 3) % 4 {
+                0 => lists(&mut h, &mut r, &e, n),
+                1 => { let (l, i) = (lists(&mut h, &mut r, &e, n), small(&mut h, &mut r, n)); h.prod([l, i]) }
+                2 => { let (i, l) = (small(&mut h, &mut r, n), lists(&mut h, &mut r, &e, n)); h.prod([i, l]) }
+                _ => { let (l, m) = (lists(&mut h, &mut r, &e, n), lists(&mut h, &mut r, &e, n)); h.prod([l, m]) }
+            };
+            // Each side some rows of the pool, so the sides share rows; sorted, then its distinct rows.
+            let mut side = |h: &mut Heap| {
+                let k = if n == 0 { 0 } else { r.below(n as u64 + 1) as usize };
+                let picks: Vec<usize> = (0..k).map(|_| r.below(n as u64) as usize).collect();
+                let v = h.gather_rows(&pool, &picks);
+                let (perm, starts) = h.sort_rows(&v, Ends::Col(&[k as i64]));
+                let sorted = h.gather_rows(&v, &perm);
+                let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
+                let rows = h.gather_rows(&v, &unique);
+                if case % 2 == 0 { h.flat_all(&sorted); h.flat_all(&rows); }
+                let diff = h.leaf(ColData::i64((0..unique.len()).map(|_| [-1, 1, i64::MIN, 3][r.below(4) as usize]).collect()));
+                (sorted, rows, diff)
+            };
+            let ((x, a, da), (y, b, db)) = (side(&mut h), side(&mut h));
+            let what = format!("case {case} {e:?}");
+            let (cx, cy) = (to_corgi(&mut h, &x), to_corgi(&mut h, &y));
+            let expected: Vec<_> = arrange::survey_groups(&cx, &cy).into_iter().map(|g| match g {
+                GroupRun::A(a, b) => Run::A(a, b), GroupRun::B(a, b) => Run::B(a, b),
+                GroupRun::Both(a, b, c, d) => Run::Both(a, b, c, d),
+            }).collect();
+            assert_eq!(h.survey(&x, &y), expected, "{what}");
+            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][(case / 12) % 4]), &what);
         }
     }
 

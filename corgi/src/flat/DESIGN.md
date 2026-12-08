@@ -199,7 +199,8 @@ Position lists (which survey once built for every open class) are allowed only f
 | unit, or a leaf with no column | decides nothing; classes stay open | none |
 | product | fields in turn over the classes left open | the same path |
 | sum | galloping merge of tags, then each lane over the classes of its tag | path extended by the offset map; when a sum's offsets of one tag rise with its rows, a class's lane rows are a range and need no map |
-| list of any element type | position by position: rows that end first (a prefix of the rest), then the elements at position `p` | path extended by `start(row) + p` |
+| list of leaves at one slice storage (`i64`, `u8`, `f64`) | galloping merge of each row's elements as one slice, element by element, a proper prefix first | the path to the list's row, then its span of elements |
+| list of anything else | position by position: rows that end first (a prefix of the rest), then the elements at position `p` | path extended by `start(row) + p` |
 | list of one element per row | the elements | the same path |
 
 Find searches same-width native leaf columns directly in batches. Its general path sorts the needles within each list and surveys those needles against the corresponding haystack range.
