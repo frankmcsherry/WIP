@@ -24,6 +24,8 @@
 //! `Arc::get_mut` on leaves, moved to the header counts.
 
 mod gather;
+mod interleave;
+pub(crate) use interleave::Interleave;
 pub use gather::Lens;
 mod routes;
 pub(crate) mod path;
@@ -648,11 +650,14 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Rows `rows` of list header `n`, as element ranges: the ends' storage matched once.
+    /// Element ranges for a batch of list rows. A missed row represents the empty list.
     pub(crate) fn spans_of(&self, n: usize, rows: &[usize]) -> Vec<(usize, usize)> {
         match self.ends(n) {
-            Ends::Col(e) => rows.iter().map(|&r| (if r == 0 { 0 } else { e[r - 1] as usize }, e[r] as usize)).collect(),
-            e @ Ends::Affine(_) => rows.iter().map(|&r| (e.start(r), e.end(r))).collect(),
+            Ends::Col(e) => rows.iter().map(|&r| match e.get(r) {
+                Some(&end) => (if r == 0 { 0 } else { e[r - 1] as usize }, end as usize),
+                None => (0, 0),
+            }).collect(),
+            e @ Ends::Affine(_) => rows.iter().map(|&r| e.span(r)).collect(),
         }
     }
 

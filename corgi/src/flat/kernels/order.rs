@@ -13,7 +13,8 @@
 //! - [`hash`] is the content hash, through [`foldhash`];
 //! - [`scatter`] is the keyed reductions, on the hash and `differ`.
 
-use crate::flat::col::{key, ColData, Kind};
+use crate::flat::col::{key, with_ints, ColData, ColRef, Kind};
+use crate::flat::heap::Interleave;
 use crate::flat::heap::path::Path;
 use crate::flat::kernels::rows::Red;
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
@@ -47,6 +48,7 @@ mod hash;
 mod scatter;
 mod sort;
 mod survey;
+pub use survey::{Item, Items};
 
 use differ::Pairs;
 
@@ -168,7 +170,7 @@ impl<'a> Heap<'a> {
     /// A column at a time, in place, with galloping merges: the work follows the runs reported,
     /// not the rows (see [`survey`]).
     pub fn survey(&mut self, a: &V, b: &V) -> Vec<Run> {
-        self.survey_nodes(a.0, b.0)
+        self.survey_items(a, b).runs().collect()
     }
 
     /// A stable order of each row's elements by key, rows kept in place, and the sorted keys.
@@ -309,7 +311,6 @@ impl<'a> Heap<'a> {
             _ => None,
         };
         let (nends, hends) = (self.ends(nd.0), self.ends(hs.0));
-        use crate::flat::col::ColRef;
         match (col(ne)?, col(he)?) {
             (ColRef::I64(nv), ColRef::I64(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
             (ColRef::U8(nv), ColRef::U8(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
@@ -326,6 +327,110 @@ impl<'a> Heap<'a> {
         self.release(x);
         self.leaf(ColData::i64(h.into_iter().map(|w| w as i64).collect()))
     }
+}
+
+impl Heap<'_> {
+    /// Merge two sorted, consolidated (row, integer diff) inputs. Equal rows add with
+    /// wrapping i64 arithmetic. Pieces contain at most `size` survivors, including the
+    /// final one-sided suffix. Sortedness and consolidation are preconditions. Debug builds
+    /// check that each row is strictly less than its successor on both inputs. All builds reject
+    /// non-singleton matches and zero input diffs.
+    pub fn merge(&mut self, a: &V, da: &V, b: &V, db: &V, size: Option<std::num::NonZeroUsize>) -> Vec<(V, V)> {
+        self.merge_ranges([(a, da), (b, db)], size, false).0
+    }
+
+    /// Merge the body and return the last one-sided run as a range in the original input.
+    /// No rows from that run are written. A final match (including a cancellation) has no suffix.
+    pub fn merge_prefix(&mut self, a: &V, da: &V, b: &V, db: &V, size: Option<std::num::NonZeroUsize>) -> (Vec<(V, V)>, Option<Run>) {
+        self.merge_ranges([(a, da), (b, db)], size, true)
+    }
+
+    fn merge_ranges(&mut self, sides: [(&V, &V); 2], size: Option<std::num::NonZeroUsize>,
+                    withhold: bool) -> (Vec<(V, V)>, Option<Run>) {
+        let [(a, da), (b, db)] = sides;
+        for (rows, diffs) in sides {
+            assert_eq!(self.rows(rows), self.rows(diffs), "merge: diff length");
+            assert!(self.sh(diffs).is_int(), "merge: expected integer diffs");
+            #[cfg(debug_assertions)]
+            if self.rows(rows) > 1 {
+                let ix: Vec<_> = (0..self.rows(rows)).collect();
+                let order = self.signs(rows.0, rows.0, &ix[..ix.len() - 1], &ix[1..]);
+                assert!(order.iter().all(|&s| s < 0), "merge: rows must be strictly increasing");
+            }
+            let ds = self.int_col(diffs);
+            let zero = match ds {
+                ColRef::I64(s) => s.contains(&0),
+                ColRef::U8(s) => s.contains(&0),
+                ColRef::Affine(f) => (0..f.len).any(|i| f.at(i) == 0),
+                ColRef::F64(_) => unreachable!("checked integer diffs"),
+            };
+            assert!(!zero, "merge: zero input diff");
+        }
+        assert!(self.sh(a).same_type(self.sh(b)), "merge: source types");
+        let mut items = self.survey_items(a, b);
+        let suffix = if withhold { items.pop_suffix(self.rows(a), self.rows(b)) } else { None };
+        let mut plan = items.interleave();
+        let sums = if items.has_matches() {
+            consolidate(&mut plan, self.int_col(da), self.int_col(db))
+        } else { Vec::new() };
+        drop(items);
+        let (chunks, consumed) = plan.pieces(size);
+        let expected = match suffix {
+            Some(Run::A(start, _)) => [start, self.rows(b)],
+            Some(Run::B(start, _)) => [self.rows(a), start],
+            _ => [self.rows(a), self.rows(b)],
+        };
+        assert_eq!(consumed, expected, "merge: plan consumed the wrong input ranges");
+        let (mut start, mut patches) = (0, sums.into_iter().peekable());
+        let pieces = chunks.iter().map(|piece| {
+            let rows = self.interleave_piece([a.0, b.0], piece);
+            let mut ds = self.interleave_piece([da.0, db.0], piece);
+            let end = start + self.rows(&rows);
+            if patches.peek().is_some_and(|&(i, _)| i < end) {
+                if self.leaf_i64s_mut(&ds).is_none() {
+                    let wide = self.ints(&ds).into_owned();
+                    self.release(ds);
+                    ds = self.leaf(ColData::i64(wide));
+                }
+                let dst = self.leaf_i64s_mut(&ds).unwrap();
+                while let Some((i, sum)) = patches.next_if(|&(i, _)| i < end) { dst[i - start] = sum; }
+            }
+            start = end;
+            (rows, ds)
+        }).collect();
+        (pieces, suffix)
+    }
+}
+
+/// Mark zero-sum matches in the plan and return the surviving diff patches in output order.
+fn consolidate(plan: &mut Interleave, a: ColRef, b: ColRef) -> Vec<(usize, i64)> {
+    fn mark(words: &mut [(u64, u64)], a: impl Fn(usize) -> i64, b: impl Fn(usize) -> i64) -> Vec<(usize, i64)> {
+        let (mut i, mut j, mut dropped) = (0, 0, 0);
+        let mut sums = Vec::new();
+        for (word, (left, right)) in words.iter_mut().enumerate() {
+            let (l, r) = (*left, *right);
+            let mut hits = l & r;
+            while hits != 0 {
+                let bit = hits & hits.wrapping_neg();
+                let pos = word * 64 + bit.trailing_zeros() as usize;
+                let lower = bit - 1;
+                let sum = a(i + (l & lower).count_ones() as usize)
+                    .wrapping_add(b(j + (r & lower).count_ones() as usize));
+                if sum == 0 {
+                    *left &= !bit;
+                    *right &= !bit;
+                    dropped += 1;
+                } else {
+                    sums.push((pos - dropped, sum));
+                }
+                hits -= bit;
+            }
+            i += l.count_ones() as usize;
+            j += r.count_ones() as usize;
+        }
+        sums
+    }
+    with_ints!(a, |left| with_ints!(b, |right| mark(plan.words_mut(), left, right)))
 }
 
 /// Every needle's `(lo, hi)` in its row of the haystack, relative to the row: whole groups of a
