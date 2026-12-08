@@ -171,6 +171,37 @@ fn a_gather_miss_reads_as_the_default() {
 }
 
 #[test]
+fn resolving_a_route_copies_leaf_fields_at_positions_of_any_storage() {
+    use crate::flat::col::Affine;
+    // A product of leaves of every storage: `i64`s, bytes, floats, an affine column, a constant.
+    fn fields(h: &mut Heap) -> V {
+        let i = ints(h, &[10, 20, 30, 40]);
+        let b = h.leaf(ColData::u8(vec![1, 2, 3, 4]));
+        let f = h.leaf(ColData::f64(vec![1.5, -0.0, f64::NAN, 2.5]));
+        let a = h.affine_leaf(Affine { a: 5, b: 3, len: 4 }, Kind::I64);
+        let k = h.affine_leaf(Affine::constant(7, 4), Kind::I64);
+        h.prod([i, b, f, a, k])
+    }
+    // Positions as `i64`s with misses, as bytes, and affine.
+    let cases: [(fn(&mut Heap) -> V, Vec<usize>); 3] = [
+        (|h| ints(h, &[3, -1, 0, 9, 2]), vec![3, 99, 0, 99, 2]),
+        (|h| h.leaf(ColData::u8(vec![3, 0, 2])), vec![3, 0, 2]),
+        (|h| h.affine_leaf(Affine::iota(4), Kind::I64), vec![0, 1, 2, 3]),
+    ];
+    for (positions, offs) in cases {
+        let mut h = Heap::new();
+        let v = fields(&mut h);
+        let p = positions(&mut h);
+        let r = h.route_to(&v, &p);
+        h.flat_all(&r);
+        let mut c = Heap::without_routes();
+        let w = fields(&mut c);
+        let want = c.gather_copy(&[&w], &vec![0; offs.len()], &offs);
+        assert_eq!(h.plain(&r), c.plain(&want), "positions {offs:?}");
+    }
+}
+
+#[test]
 fn floats_gather_and_travel() {
     let mut words = vec![0i64; 3];
     bytemuck::cast_slice_mut::<i64, f64>(&mut words).copy_from_slice(&[1.5, -0.0, f64::NAN]);
