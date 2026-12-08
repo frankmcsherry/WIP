@@ -104,15 +104,15 @@ What supports the rule (December 5, `findbench`, `surveybench`, and the plain Ru
 
 Survey follows it too, since December 5. Its merge galloped every class in sequence, in flat and in corgi alike, and showed the same cliff (about 550 ns per row of the small side at 2^14 rows against 2^26).
 Now a class whose one side is at least 256 times the other (`SEARCH_RATIO`, a tuned constant, not a bound) is not merged: each distinct key of the small side is searched for in the large side's rows, the searches of every such class in one set of batches of sixteen, and the class's runs are read off in one pass.
-Other classes merge as before.
-This applies at every level that merges, leaf keys and lists of leaves alike, and so to find of non-leaf keys, which goes through survey.
+Other classes use the galloping merge. Both paths emit exclusive runs and tied groups into the same item stream.
+This applies at every level that merges, including tag comparisons and element positions in lists, and so to find of non-leaf keys, which goes through survey.
 
 `surveybench` (sorted integers, values below four times the large side), ns per row of the small side, flat before and after, corgi in parentheses:
 - Large 2^26: small 2^10 173 -> 64 (146); 2^12 180 -> 62 (272); 2^14 574 -> 140 (562); 2^16 401 -> 117 (357); 2^18 129 -> 110 (107).
 - Large 2^24: small 2^14 343 -> 90 (328); 2^10 114 -> 50 (109).
 - Large 2^20: small 2^10 60 -> 28 (55).
 - Sides within 256x take the merge, unchanged (within run-to-run noise).
-The plain Rust prototype (`fixes/survey.rs`) reached 60 ns at 2^14 against 2^26; flat's 140 includes reading keys through the path and building the class tree.
+The plain Rust prototype (`fixes/survey.rs`) reached 60 ns at 2^14 against 2^26; the 140 ns measurement includes path reads and the class tree used in that revision. The current descent refines an ordered stream of items.
 
 ## No branch on the data (a weaker rule)
 
@@ -133,7 +133,7 @@ What supports the rule (December 5):
 - One choice is better made by a compress than by a select: comparing pairs not yet marked. Reading every pair's spans and comparing marked ones as empty was 1.5 times slower than the branch where an earlier field had marked most pairs; listing the unmarked pairs first is faster than both (group bounds `(Int, Text, Text)` 3.6 -> 2.9, Text 7.4 -> 6.2).
 
 Where a kernel still branches per row, it is a defect to fix when found, not a reason to special-case the data.
-Still branching, by their nature or not yet done: sort's comparison sort for runs of up to 256 positions (every short row), survey's three-way merge per run, its stitch per searched key, `copy_runs`' choice of copy per run, `ints_at` on sources of mixed storage, and `ParseInt`.
+Still branching, by their nature or not yet done: sort's comparison sort for runs of up to 256 positions (every short row), survey's three-way merge per run, its emission of exclusive and tied items after a search, `copy_runs`' choice of copy per run, `ints_at` on sources of mixed storage, and `ParseInt`.
 
 ## The recursion
 ## The recursion
@@ -186,11 +186,11 @@ A level called once per position under a list of non-leaves therefore costs in i
 The work set is the open classes: pairs of row ranges, one per side, equal on everything so far.
 A class's rows are always a contiguous range of top-level rows on each side, because both inputs are sorted.
 Each level merges each open class by a key it reads at the class's rows, galloping, so a class costs in the runs it splits into.
-A class the key does not split stays open with no children; one it splits gets its runs and classes as children.
+An unchanged class stays tied. Refinement replaces a split class with exclusive runs and one tied item per common value, in order. The final items also serve intersection and merge.
 
 The question each case must answer is how it reads its node at a class's rows without listing them.
 The answer the design asks for is a path: a level reads its node at top-level row `j` through the row maps from the top down to it (a sum lane maps a row to its offset, a list position maps a row to `start(row) + p`), evaluated only where the merge probes.
-A probe then costs the depth of the path, and nothing is built per row.
+A probe costs the depth of the path. A level reads known endpoints of tied groups in batches through the same path, then dispatches those groups by lane or list position.
 Position lists (which survey once built for every open class) are allowed only for a work set that is already small (for example, after the class has been narrowed to its rows of one tag, if that is a fraction of the node), and the case must say why.
 
 | constructor | method | addressing |
@@ -199,11 +199,10 @@ Position lists (which survey once built for every open class) are allowed only f
 | unit, or a leaf with no column | decides nothing; classes stay open | none |
 | product | fields in turn over the classes left open | the same path |
 | sum | galloping merge of tags, then each lane over the classes of its tag | path extended by the offset map; when a sum's offsets of one tag rise with its rows, a class's lane rows are a range and need no map |
-| list of leaves | one merge keyed by each row's span (done in flat d0df084; corgi #166) | the path to the row, then its span |
-| list of anything else | position by position: rows that end first (a prefix of the rest), then the elements at position `p` | path extended by `start(row) + p` |
+| list of any element type | position by position: rows that end first (a prefix of the rest), then the elements at position `p` | path extended by `start(row) + p` |
 | list of one element per row | the elements | the same path |
 
-Find is a survey of the sorted needles against the haystack, each needle row's class being its haystack row, and inherits every case, except for lists of leaves, which find searches in batches instead (see "Independent loads").
+Find searches same-width native leaf columns directly in batches. Its general path sorts the needles within each list and surveys those needles against the corresponding haystack range.
 
 ### Group bounds
 
@@ -267,7 +266,7 @@ The whole-program corpus is at a geometric mean of 1.03 flat / corgi.
 - One-needle find costs a fixed 0.5 to 2.5 us per call, growing with the depth of the type, against 0.1 to 0.4 us for one Rust binary search.
   What the fixed cost is (December 5, `callbench`, ns per call in a warm arena, flat against corgi): the evaluator is cheap, 20 per run and about 10 per op (a program of eight adds on one row, 92 against corgi's 194).
   The cost is in the kernels' setup, mostly allocation: on one row, gather 63, group bounds 34, hash 43, survey 105, find 159, and sort as a program op 378 (corgi 404); allocbench counts 5 allocations for find of one integer needle and 40 for a sum of text, and 25 to 41 for survey.
-  So the fixed cost per call is the allocation rule's open question: buffers kept across calls (labels, index, pairs, run lists, the survey tree) would bound how small a batch is still worth a call.
+  So the fixed cost per call is the allocation rule's open question: buffers kept across calls (labels, index, pairs, run lists, survey items) would bound how small a batch is still worth a call.
 - Sorted input still costs 2x to 3x what Rust's run detection does. A profile of `Int, sorted input` (December 5) puts 30% in setting up labels and index (16 bytes a row), 37% in building `(word, row)` pairs (16 bytes a row), 10% in the order check and 7% in labelling.
   Three ways to skip the pairs when a run is in order were tried and dropped: each won on some keys (sorted `List<Int>` 17 to 12 ns a row) and lost on others (sorted lists sharing 48 elements 60 to 73-100, text 10 to 17), as a word can be expensive to read twice and a run can fail its check late.
   The lever left is the setup: `u32` labels and positions, and labels written by the first level rather than initialized.

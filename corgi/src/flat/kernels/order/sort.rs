@@ -100,8 +100,7 @@ impl<'a> Heap<'a> {
             NodeKind::Prod { .. } => {
                 // A product orders as the sequence of its fields with nested products spread out.
                 let mut kids = Vec::new();
-                if emit { self.prepare_fields(n); }
-                self.fields(n, &mut kids);
+                self.fields(n, emit, &mut kids);
                 let (ties, fields) = self.sort_prod(&kids, at, o, ties, ask);
                 (ties, emit.then(|| self.rebuild(n, &mut fields.into_iter())))
             }
@@ -184,23 +183,20 @@ impl<'a> Heap<'a> {
     }
 
     /// The fields of product `n`, nested products spread out, in order.
-    pub(super) fn fields(&self, n: usize, out: &mut Vec<usize>) {
-        let NodeKind::Prod { start, n } = self.hdrs[n].kind else { unreachable!() };
-        for &kid in &self.kids[start..start + n] {
-            if matches!(self.hdrs[kid].kind, NodeKind::Prod { .. }) { self.fields(kid, out); } else { out.push(kid); }
-        }
-    }
-
-    /// When emitting, resolve any routed field with misses before listing the fields:
-    /// both sort and rebuild must see the resulting product. A read-only walk just probes it.
-    fn prepare_fields(&mut self, n: usize) {
-        let NodeKind::Prod { start, n } = self.hdrs[n].kind else { unreachable!() };
-        for i in start..start + n {
-            let kid = self.kids[i];
-            if let NodeKind::Select { positions, .. } = self.hdrs[kid].kind {
+    pub(super) fn fields(&mut self, n: usize, emit: bool, out: &mut Vec<usize>) {
+        let NodeKind::Prod { start, n: k } = self.hdrs[n].kind else { unreachable!() };
+        for i in 0..k {
+            // A routed field stays one field, read through its route by `sort_at`; a routed
+            // product orders as its fields do, so not spreading it changes no order. When the
+            // sort emits rows (at the top, where every row is read), a route that misses a row
+            // is resolved here, as `sort_at` would resolve it, so that the fields listed are the
+            // fields `rebuild` finds. Below the top `sort_at` reads the route at the rows it is
+            // asked for, and nothing here reads it.
+            let kid = self.kids[start + i];
+            if let (true, NodeKind::Select { positions, .. }) = (emit, self.hdrs[kid].kind) {
                 if self.positions_of(positions).contains(&MISS) { self.flat_node(kid); }
             }
-            if matches!(self.hdrs[kid].kind, NodeKind::Prod { .. }) { self.prepare_fields(kid); }
+            if matches!(self.hdrs[kid].kind, NodeKind::Prod { .. }) { self.fields(kid, emit, out) } else { out.push(kid) }
         }
     }
 

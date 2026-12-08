@@ -1,4 +1,5 @@
-//! The arena's one way to move data: [`Heap::gather`]. Row `i` of the result is row `offs[i]` of
+//! Gather rows or spans from one or more sources. The merge writer also uses gather for structural payloads.
+//! Row `i` of the result is row `offs[i]` of
 //! source `srcs[tags[i]]`; [`Heap::gather_spans`] moves runs of rows at once, each run a start and
 //! a length, where one length for every run ([`Lens::All`]) costs no more than the rows alone. A gather from one
 //! source that is not a leaf makes a route rather than a copy. Resolving a route is a gather, so

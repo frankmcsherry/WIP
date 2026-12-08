@@ -2370,25 +2370,14 @@ mod typing {
 }
 
 #[test]
-fn merge_word_preserves_segments_and_checks_its_type() {
-    use crate::flat::kernels::order::OrderOp;
-    let mut h = Heap::new();
-    let mut list = |keys: &[i64], ds: &[i64], ends| {
-        let (keys, ds) = (ints(&mut h, keys), ints(&mut h, ds));
-        let pairs = h.prod([keys, ds]);
-        h.list_with(ends, pairs)
-    };
-    let a = list(&[2, 2, 5], &[3, 8, 2], vec![1, 1, 3, 3]);
-    let b = list(&[2, 1, 2, 6], &[-3, 9, 4, 1], vec![1, 2, 4, 4]);
-    let x = h.prod([a, b]);
-    h.check_order(&OrderOp::Merge, &x).unwrap();
-    let out = h.apply_order(&OrderOp::Merge, x);
-    assert_eq!(h.ends(out.id()).iter().collect::<Vec<_>>(), [0, 1, 4, 4]);
-    let pairs = h.elems(out);
-    let (keys, ds) = h.unpair(pairs);
-    assert_eq!(&*h.ints(&keys), &[1, 2, 5, 6]);
-    assert_eq!(&*h.ints(&ds), &[9, 12, 2, 1]);
-    assert!(h.check_order(&OrderOp::Merge, &keys).is_err());
+#[cfg(debug_assertions)]
+fn merge_checks_strict_order_on_both_sides() {
+    for flip in [false, true] {
+        let mut h = Heap::new();
+        let (a, b, d) = (ints(&mut h, &[3, 1]), ints(&mut h, &[1, 3]), ints(&mut h, &[1, 1]));
+        let (a, b) = if flip { (b, a) } else { (a, b) };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.merge(&a, &d, &b, &d, None))).is_err());
+    }
 }
 
 #[test]
@@ -2448,24 +2437,26 @@ fn survey_counts_virtual_columns_wider_than_u32() {
 
 #[test]
 fn interleave_words_cut_at_survivors() {
-    use crate::flat::heap::{Interleave, Take};
+    use crate::flat::heap::Interleave;
     use std::num::NonZeroUsize;
     let mut plan = Interleave::default();
     let (mut left, mut right, mut expected) = (Vec::new(), Vec::new(), Vec::new());
-    for (take, n) in [(Take::Cancel, 64), (Take::Left, 65), (Take::Both, 2), (Take::Right, 193),
-                     (Take::Cancel, 2), (Take::Right, 1), (Take::Left, 1), (Take::Cancel, 65)] {
+    for (take, n) in [(Interleave::CANCEL, 64), (Interleave::LEFT, 65), (Interleave::BOTH, 2), (Interleave::RIGHT, 193),
+                     (Interleave::CANCEL, 2), (Interleave::RIGHT, 1), (Interleave::LEFT, 1), (Interleave::CANCEL, 65)] {
         plan.push(take, n);
         for _ in 0..n {
             let (a, b) = (left.len() as i64, -(right.len() as i64) - 1);
-            if take != Take::Left { right.push(b); }
-            if take != Take::Right { left.push(a); }
-            if take != Take::Cancel { expected.push(if take == Take::Right { b } else { a }); }
+            if take != Interleave::LEFT { right.push(b); }
+            if take != Interleave::RIGHT { left.push(a); }
+            if take != Interleave::CANCEL { expected.push(if take == Interleave::RIGHT { b } else { a }); }
         }
     }
     let mut h = Heap::new();
     let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
     for size in [1, 2, 63, 64, 65, 128, expected.len() + 1] {
-        let out = h.interleave(&a, &b, &plan, NonZeroUsize::new(size));
+        let (pieces, consumed) = plan.pieces(NonZeroUsize::new(size));
+        assert_eq!(consumed, [left.len(), right.len()]);
+        let out: Vec<_> = pieces.iter().map(|piece| h.interleave_piece([a.id(), b.id()], piece)).collect();
         assert_eq!(out.len(), expected.len().div_ceil(size));
         for (piece, reference) in out.into_iter().zip(expected.chunks(size)) {
             assert_eq!(&*h.ints(&piece), reference);
@@ -2476,23 +2467,28 @@ fn interleave_words_cut_at_survivors() {
 
 #[test]
 fn mixed_words_with_cancellations_use_both_source_ranks() {
-    use crate::flat::heap::{Interleave, Take};
-    let mut plan = Interleave::default();
+    use crate::flat::heap::Interleave;
+    let mut codes = Vec::new();
     let (mut left, mut right, mut expected) = (Vec::new(), Vec::new(), Vec::new());
     let mut state = 12345u32;
     for _ in 0..2048 {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        let take = [Take::Left, Take::Right, Take::Both, Take::Cancel][(state >> 30) as usize];
-        plan.push(take, 1);
+        let take = [Interleave::LEFT, Interleave::RIGHT, Interleave::BOTH, Interleave::CANCEL][(state >> 30) as usize];
+        codes.push(take);
         let (a, b) = (left.len() as i64, -1 - right.len() as i64);
-        if take != Take::Left { right.push(b); }
-        if take != Take::Right { left.push(a); }
-        if take != Take::Cancel { expected.push(if take == Take::Right { b } else { a }); }
+        if take != Interleave::LEFT { right.push(b); }
+        if take != Interleave::RIGHT { left.push(a); }
+        if take != Interleave::CANCEL { expected.push(if take == Interleave::RIGHT { b } else { a }); }
     }
+    let mut plan = Interleave::default();
+    plan.append_codes(&[]);
+    for chunk in codes.chunks(61) { plan.append_codes(chunk); }
     let mut h = Heap::new();
     let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
     for size in [63, 64, 257, expected.len()] {
-        let out = h.interleave(&a, &b, &plan, std::num::NonZeroUsize::new(size));
+        let (pieces, consumed) = plan.pieces(std::num::NonZeroUsize::new(size));
+        assert_eq!(consumed, [left.len(), right.len()]);
+        let out: Vec<_> = pieces.iter().map(|piece| h.interleave_piece([a.id(), b.id()], piece)).collect();
         assert_eq!(out.len(), expected.len().div_ceil(size));
         for (chunk, want) in out.into_iter().zip(expected.chunks(size)) {
             assert_eq!(&*h.ints(&chunk), want);
