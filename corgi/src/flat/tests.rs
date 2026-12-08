@@ -1176,7 +1176,8 @@ mod sort_random {
 
     /// Positions into `n` rows, some of them misses (past the end, or `usize::MAX`).
     fn picks(r: &mut Rng, k: usize, n: usize) -> Vec<usize> {
-        (0..k).map(|_| match r.below(6) { 0 => n + r.below(3) as usize, 1 => usize::MAX, _ => r.below(n.max(1) as u64) as usize }).collect()
+        // A miss just past the rows, at the last position, and at the last position an `i64` holds.
+        (0..k).map(|_| match r.below(7) { 0 => n + r.below(3) as usize, 1 => usize::MAX, 2 => usize::MAX >> 1, _ => r.below(n.max(1) as u64) as usize }).collect()
     }
 
     /// `signs` through a route of a route, with misses in both and at pairs that include misses,

@@ -2,7 +2,8 @@
 //! right, consume both and take left, and consume both and discard. Padding is never read.
 
 use super::{Heap, Lens, NodeKind, NONE, V};
-use crate::flat::col::{by_kind, with_ints, ColData, Elem, Kind};
+use crate::flat::col::{by_kind, with_ints, ColData, ColRef, Elem, Kind};
+use std::borrow::Cow;
 use std::hint::select_unpredictable;
 use std::num::NonZeroUsize;
 
@@ -260,6 +261,35 @@ impl Piece {
         out
     }
 
+    /// The rows the piece reads from each side, as a range of that side's rows. It holds every
+    /// op's start on each side too, reading none or not, so that [`Piece::shifted`] is exact.
+    fn range(&self) -> [(usize, usize); 2] {
+        let mut r = [(usize::MAX, 0); 2];
+        let mut see = |side: usize, start: usize, n: usize| {
+            r[side] = (r[side].0.min(start), r[side].1.max(start + n));
+        };
+        for &op in &self.ops {
+            match op {
+                Op::Block { side, start, n } => see(side, start, n),
+                Op::Mixed(w) => {
+                    see(0, w.a, w.left.count_ones() as usize);
+                    see(1, w.b, w.right.count_ones() as usize);
+                }
+            }
+        }
+        r.map(|(lo, hi)| if lo > hi { (0, 0) } else { (lo, hi) })
+    }
+
+    /// The piece with every side's row numbers less `base[side]`: its rows read from slices that
+    /// start at those rows.
+    fn shifted(&self, base: [usize; 2]) -> Piece {
+        let ops = self.ops.iter().map(|&op| match op {
+            Op::Block { side, start, n } => Op::Block { side, start: start - base[side], n },
+            Op::Mixed(w) => Op::Mixed(Word { a: w.a - base[0], b: w.b - base[1], ..w }),
+        }).collect();
+        Piece { ops, rows: self.rows }
+    }
+
     fn slices<T: Elem>(&self, src: [&[T]; 2]) -> Vec<T> {
         let mut out = Vec::with_capacity(self.rows + 64);
         for &op in &self.ops {
@@ -286,6 +316,54 @@ impl Piece {
 }
 
 impl Heap<'_> {
+    /// Integer leaf `id`'s rows `lo .. hi` as `T`, and the row the result starts at: the column
+    /// itself, from row 0, when it is stored as `T`; otherwise those rows read at its storage and
+    /// written through `to`.
+    fn side_at<T: Elem>(&self, id: usize, (lo, hi): (usize, usize), to: impl Fn(i64) -> T) -> (Cow<'_, [T]>, usize) {
+        let col = self.leaf_col(&V(id));
+        if col == NONE { return (Cow::Borrowed(&[]), 0); }
+        let c = self.col(col);
+        match T::of_ref(c) {
+            Some(s) => (Cow::Borrowed(s), 0),
+            None => (Cow::Owned(with_ints!(c, |f| (lo..hi).map(|i| to(f(i))).collect())), lo),
+        }
+    }
+
+    /// The piece of two integer leaves not at one slice storage. Kept out of
+    /// [`Heap::interleave_piece`], so that its slice path compiles as it did before.
+    #[inline(never)]
+    fn interleave_ints(&self, ids: [usize; 2], p: &Piece) -> ColData {
+        if ids.iter().all(|&id| matches!(self.int_col(&V(id)), ColRef::Affine(_))) {
+            // Both sides affine: each row is computed, with no storage to choose.
+            let [a, b] = ids.map(|id| self.int_col(&V(id)));
+            macro_rules! ints {
+                ($ty:ty) => {
+                    with_ints!(a, |left| with_ints!(b, |right| p.write(
+                        |s, i| if s == 0 { left(i) as $ty } else { right(i) as $ty },
+                        |s, i, dst| if s == 0 {
+                            for (j, d) in dst.iter_mut().enumerate() { *d = left(i + j) as $ty; }
+                        } else {
+                            for (j, d) in dst.iter_mut().enumerate() { *d = right(i + j) as $ty; }
+                        },
+                    )))
+                };
+            }
+            match self.common_kind(&ids) {
+                Some(Kind::U8) => ColData::u8(ints!(u8)),
+                _ => ColData::i64(ints!(i64)),
+            }
+        } else {
+            // Sides at different storages: each side's rows this piece reads, at the
+            // output's storage (a side already there borrowed, bytes widened and an affine
+            // column written out, in one block), then the slice path.
+            let range = p.range();
+            match self.common_kind(&ids) {
+                Some(Kind::U8) => { let [(a, x), (b, y)] = [0, 1].map(|s| self.side_at(ids[s], range[s], |v| v as u8)); ColData::u8(p.shifted([x, y]).slices([&a, &b])) }
+                _ => { let [(a, x), (b, y)] = [0, 1].map(|s| self.side_at(ids[s], range[s], |v| v)); ColData::i64(p.shifted([x, y]).slices([&a, &b])) }
+            }
+        }
+    }
+
     pub(crate) fn interleave_piece(&mut self, ids: [usize; 2], p: &Piece) -> V {
         match (self.hdrs[ids[0]].kind, self.hdrs[ids[1]].kind) {
             (NodeKind::Leaf { .. }, NodeKind::Leaf { .. }) => {
@@ -298,23 +376,7 @@ impl Heap<'_> {
                         ColData::new(p.slices(src))
                     })
                 } else {
-                    let [a, b] = ids.map(|id| self.int_col(&V(id)));
-                    macro_rules! ints {
-                        ($ty:ty) => {
-                            with_ints!(a, |left| with_ints!(b, |right| p.write(
-                                |s, i| if s == 0 { left(i) as $ty } else { right(i) as $ty },
-                                |s, i, dst| if s == 0 {
-                                    for (j, d) in dst.iter_mut().enumerate() { *d = left(i + j) as $ty; }
-                                } else {
-                                    for (j, d) in dst.iter_mut().enumerate() { *d = right(i + j) as $ty; }
-                                },
-                            )))
-                        };
-                    }
-                    match self.common_kind(&ids) {
-                        Some(Kind::U8) => ColData::u8(ints!(u8)),
-                        _ => ColData::i64(ints!(i64)),
-                    }
+                    self.interleave_ints(ids, p)
                 };
                 self.leaf(data)
             }

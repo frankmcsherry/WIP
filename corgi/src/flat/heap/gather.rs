@@ -7,6 +7,7 @@
 
 use crate::flat::col::{by_kind, with_ints};
 use crate::flat::col::{Affine, ColData, ColRef, Kind};
+use std::hint::select_unpredictable;
 use crate::flat::heap::{Ends, Heap, NodeKind, Slot, MISS, NONE, V};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -84,10 +85,9 @@ impl<'a> Heap<'a> {
                 // and written as `i64`, or as bytes when every source stands for bytes (a byte
                 // constant among them).
                 let Some(kind) = self.slice_kind(ids) else {
-                    let out = if by_rows { self.ints_at(ids, tags, starts) } else { self.int_runs(ids, tags, starts, lens, rows) };
                     let (data, kind) = match self.common_kind(ids) {
-                        Some(Kind::U8) => (ColData::u8(out.into_iter().map(|x| x as u8).collect()), Kind::U8),
-                        _ => (ColData::i64(out), Kind::I64),
+                        Some(Kind::U8) => (ColData::u8(if by_rows { self.ints_at(ids, tags, starts, |x| x as u8) } else { self.int_runs(ids, tags, starts, lens, rows, |x| x as u8) }), Kind::U8),
+                        _ => (ColData::i64(if by_rows { self.ints_at(ids, tags, starts, |x| x) } else { self.int_runs(ids, tags, starts, lens, rows, |x| x) }), Kind::I64),
                     };
                     let col = self.push_col(Slot::Local(data));
                     return self.push(rows, NodeKind::Leaf { col, kind });
@@ -344,34 +344,64 @@ impl<'a> Heap<'a> {
         if affine { None } else { self.common_kind(ids) }
     }
 
-    /// Integer leaves `ids` read at rows `offs` (row `i` from source `tags[i]`) as `i64`, each at
-    /// its own storage (an affine column as `a + b * i`). A position past a source's rows is a
-    /// miss, and reads as zero. One source is read with its storage matched once; several by a
-    /// match per row on the source's storage, which needs no pass to split the rows by source.
-    fn ints_at(&self, ids: &[usize], tags: &[usize], offs: &[usize]) -> Vec<i64> {
+    /// The integer leaves `ids` as affine columns, when every one is: each row is then its
+    /// arithmetic alone.
+    fn affines(&self, ids: &[usize]) -> Option<Vec<Affine>> {
+        ids.iter().map(|&s| self.int_col(&V(s)).affine()).collect()
+    }
+
+    /// Integer leaves `ids` read at rows `offs` (row `i` from source `tags[i]`), each at its own
+    /// storage (an affine column as `a + b * i`), written through `to` (`i64`, or bytes when every
+    /// source stands for bytes). A position past a source's rows is a miss, and reads as zero.
+    /// Several sources are read in one pass, as affine columns when all are ([`Heap::affines`]),
+    /// else as [`Sources`]: each row's value is the same arithmetic whatever its source's
+    /// storage, so no row chooses a storage.
+    fn ints_at<T: Copy + Default>(&self, ids: &[usize], tags: &[usize], offs: &[usize], to: impl Fn(i64) -> T) -> Vec<T> {
         if let [s] = ids {
             let c = self.int_col(&V(*s));
             let len = c.len();
-            return with_ints!(c, |f| offs.iter().map(|&o| if o < len { f(o) } else { 0 }).collect());
+            return with_ints!(c, |f| offs.iter().map(|&o| if o < len { to(f(o)) } else { T::default() }).collect());
         }
-        let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
-        tags.iter().zip(offs).map(|(&t, &o)| { let c = cols[t]; if o < c.len() { c.int(o) } else { 0 } }).collect()
+        // A miss reads row 0, so the arithmetic does not overflow and the stand-ins are in
+        // bounds, and is then zero.
+        if let Some(fs) = self.affines(ids) {
+            return tags.iter().zip(offs).map(|(&t, &o)| {
+                let (f, hit) = (fs[t], o < fs[t].len);
+                to(select_unpredictable(hit, f.at(select_unpredictable(hit, o, 0)), 0))
+            }).collect();
+        }
+        let src = Sources::of(ids.iter().map(|&s| self.int_col(&V(s))));
+        tags.iter().zip(offs).map(|(&t, &o)| {
+            let s = &src.0[t];
+            let hit = o < s.len;
+            to(select_unpredictable(hit, s.at(select_unpredictable(hit, o, 0)), 0))
+        }).collect()
     }
 
     /// Integer leaves `ids` read at runs of `lens.at(i)` rows from `starts[i]` of source `tags[i]`,
-    /// appended in order as `i64` (`rows` in all), each run at its source's storage: a slice of
-    /// `i64` copied as one, bytes widened, an affine column as `a + b * i`.
-    fn int_runs(&self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens, rows: usize) -> Vec<i64> {
-        let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
+    /// appended in order (`rows` in all) through `to`, each run at its source's storage: one source
+    /// with its storage matched once, several as in [`Heap::ints_at`], with no choice of storage
+    /// per run.
+    fn int_runs<T: Copy + Default>(&self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens, rows: usize, to: impl Fn(i64) -> T) -> Vec<T> {
         let mut out = Vec::with_capacity(rows);
-        for i in 0..tags.len() {
-            let (a, z) = (starts[i], starts[i] + lens.at(i));
-            match cols[tags[i]] {
-                ColRef::I64(s) => out.extend_from_slice(&s[a..z]),
-                ColRef::U8(s) => out.extend(s[a..z].iter().map(|&x| x as i64)),
-                ColRef::Affine(f) => out.extend((a..z).map(|r| f.at(r))),
+        let runs = (0..tags.len()).map(|i| (starts[i], starts[i] + lens.at(i)));
+        if let [s] = ids {
+            match self.int_col(&V(*s)) {
+                ColRef::I64(s) => runs.for_each(|(a, z)| out.extend(s[a..z].iter().map(|&x| to(x)))),
+                ColRef::U8(s) => runs.for_each(|(a, z)| out.extend(s[a..z].iter().map(|&x| to(x as i64)))),
+                ColRef::Affine(f) => runs.for_each(|(a, z)| out.extend((a..z).map(|r| to(f.at(r))))),
                 ColRef::F64(_) => panic!("integers expected, found floats"),
             }
+            return out;
+        }
+        if let Some(fs) = self.affines(ids) {
+            for (&t, (a, z)) in tags.iter().zip(runs) { for r in a..z { out.push(to(fs[t].at(r))); } }
+            return out;
+        }
+        let src = Sources::of(ids.iter().map(|&s| self.int_col(&V(s))));
+        for (&t, (a, z)) in tags.iter().zip(runs) {
+            let s = &src.0[t];
+            for r in a..z { out.push(to(s.at(r))); }
         }
         out
     }
@@ -469,6 +499,44 @@ fn demux(tags: &[usize], sources: usize) -> Vec<Vec<usize>> {
     if sources == 1 { out[0] = (0..tags.len()).collect(); return out; }
     for (i, &t) in tags.iter().enumerate() { out[t].push(i); }
     out
+}
+
+/// Integer sources, each read as one sum whatever its storage (see [`Source`]).
+struct Sources<'s>(Vec<Source<'s>>);
+
+/// An integer source as `p + q * i + wide[i & mw] + bytes[i & mb]`: a slice is read through its
+/// mask, an affine column is `p` and `q`, and the parts it does not have are zero, a one-zero
+/// stand-in read through a zero mask. A source with no rows is all stand-in, as every pick of it
+/// misses.
+struct Source<'s> {
+    wide: &'s [i64],
+    bytes: &'s [u8],
+    mw: usize,
+    mb: usize,
+    p: i64,
+    q: i64,
+    len: usize,
+}
+
+impl Source<'_> {
+    /// Row `i`, which is less than `len`, or zero when `len` is zero.
+    #[inline]
+    fn at(&self, i: usize) -> i64 {
+        self.p + self.q * i as i64 + self.wide[i & self.mw] + self.bytes[i & self.mb] as i64
+    }
+}
+
+impl<'s> Sources<'s> {
+    fn of(cols: impl Iterator<Item = ColRef<'s>>) -> Self {
+        let none = Source { wide: &[0], bytes: &[0], mw: 0, mb: 0, p: 0, q: 0, len: 0 };
+        Sources(cols.map(|c| match c {
+            _ if c.len() == 0 => Source { ..none },
+            ColRef::I64(s) => Source { wide: s, mw: usize::MAX, len: s.len(), ..none },
+            ColRef::U8(s) => Source { bytes: s, mb: usize::MAX, len: s.len(), ..none },
+            ColRef::Affine(f) => Source { p: f.a, q: f.b, len: f.len, ..none },
+            ColRef::F64(_) => panic!("integers expected, found floats"),
+        }).collect())
+    }
 }
 
 /// The runs `tags`, `starts` and `lens` describe, with each run that continues the one before it
