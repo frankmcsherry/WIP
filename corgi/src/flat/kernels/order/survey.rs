@@ -16,8 +16,9 @@
 //! share a stream with cursor resets. Their known endpoints can be read in one batch.
 
 use super::{zero_word, Run};
+use crate::flat::col::{key, ColRef};
 use crate::flat::heap::path::Path;
-use crate::flat::heap::{Ends, Heap, Interleave, NodeKind, V, MISS, NONE};
+use crate::flat::heap::{Bounds, Ends, Heap, Interleave, NodeKind, V, MISS, NONE};
 use std::cmp::Ordering;
 
 pub(super) type Rows = (usize, usize);
@@ -405,6 +406,9 @@ impl Heap<'_> {
                         return self.survey_level(ea, eb, &pa, &pb, items),
                     _ => {}
                 }
+                // Lists of leaves compare a row's elements as one slice, in one merge, rather than
+                // in a round per element position.
+                if self.survey_slices((ea, ex, &pa), (eb, ey, &pb), items) { return; }
                 // Probe lengths lazily during a gallop. Read the known class endpoints in batches.
                 let lengths = |group: &Items, last: bool| {
                     let row = |(lo, hi): Rows| if last { hi - 1 } else { lo };
@@ -433,7 +437,61 @@ impl Heap<'_> {
             (p, q) => panic!("survey: shape mismatch, {p:?} against {q:?}"),
         }
     }
+
+    /// Lists whose elements are leaves at one slice storage, read at the named rows through
+    /// `pa` and `pb`: each row is the slice of its elements (a miss the empty list), in corgi's
+    /// order, element by element and a proper prefix first. False, with `items` untouched, for
+    /// lists of anything else, or of leaves at two storages or affine.
+    fn survey_slices(&self, (ea, ex, pa): (usize, Ends, &Path), (eb, ey, pb): (usize, Ends, &Path), items: &mut Items) -> bool {
+        let leaf = |e: usize| match self.hdrs[e].kind {
+            NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)),
+            _ => None,
+        };
+        let (Some(ca), Some(cb)) = (leaf(ea), leaf(eb)) else { return false };
+        let (sa, sb) = (ex.bounds(), ey.bounds());
+        // At the top the named rows are the lists' rows, read with no path.
+        let top = pa.is_top() && pb.is_top();
+        macro_rules! slices {
+            ($a:expr, $b:expr, $key:expr) => {
+                if top {
+                    merge(|j| $key(row($a, sa, j)), |j| $key(row($b, sb, j)), items)
+                } else {
+                    merge(|j| $key(row($a, sa, pa.at(j))), |j| $key(row($b, sb, pb.at(j))), items)
+                }
+            };
+        }
+        match (ca, cb) {
+            (ColRef::I64(a), ColRef::I64(b)) => slices!(a, b, |s| s),
+            (ColRef::U8(a), ColRef::U8(b)) => slices!(a, b, |s| s),
+            (ColRef::F64(a), ColRef::F64(b)) => slices!(a, b, Floats),
+            _ => return false,
+        }
+        true
+    }
 }
+
+/// Row `r`'s elements: its span of `elems`, empty for a miss.
+#[inline]
+fn row<'s, T>(elems: &'s [T], ends: Bounds, r: usize) -> &'s [T] {
+    let (a, z) = ends.span(r);
+    &elems[a..z]
+}
+
+/// A row of floats in corgi's order: element by element by the floats' order key, a proper
+/// prefix first.
+#[derive(Clone, Copy)]
+struct Floats<'s>(&'s [f64]);
+
+impl Ord for Floats<'_> {
+    fn cmp(&self, o: &Self) -> Ordering { self.0.iter().map(|&f| key(f)).cmp(o.0.iter().map(|&f| key(f))) }
+}
+impl PartialOrd for Floats<'_> {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) }
+}
+impl PartialEq for Floats<'_> {
+    fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal }
+}
+impl Eq for Floats<'_> {}
 
 /// Rank runs within each still-tied pair of ranges. Each gallop starts after a known match.
 fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items: &mut Items) {

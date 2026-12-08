@@ -1,7 +1,7 @@
 //! A merge plan has two bit planes. Left, right, both and neither mean take left, take
 //! right, consume both and take left, and consume both and discard. Padding is never read.
 
-use super::{Heap, Lens, NodeKind, NONE, V};
+use super::{BoundsIn, Bounds, Heap, Lens, NodeKind, NONE, V};
 use crate::flat::col::{by_kind, with_ints, ColData, Elem, Kind};
 use std::hint::select_unpredictable;
 use std::num::NonZeroUsize;
@@ -203,6 +203,21 @@ impl Word {
             keep >>= 8;
         }
     }
+    /// Each kept row's side and row, in order. A row from the left where its left bit is set:
+    /// a row both sides hold too, and a cancelled pair, which is not kept.
+    #[inline]
+    fn kept(self, mut f: impl FnMut(usize, usize)) {
+        let Self { mut a, mut b, mut left, mut right, mut keep, n } = self;
+        for _ in 0..n {
+            let s = usize::from(left & 1 == 0);
+            if keep & 1 != 0 { f(s, select_unpredictable(s == 0, a, b)); }
+            a += (left & 1) as usize;
+            b += (right & 1) as usize;
+            left >>= 1;
+            right >>= 1;
+            keep >>= 1;
+        }
+    }
     /// One spare slot allows the final cancelled candidate to store unconditionally.
     fn write<T>(self, out: &mut [T], at: impl Fn(usize, usize) -> T) -> usize {
         let Self { mut a, mut b, mut left, mut right, mut keep, n } = self;
@@ -283,9 +298,40 @@ impl Piece {
         }
         out
     }
+
+    /// Rows of two lists of leaves: each row's elements copied from its side as one slice, a
+    /// block of rows as one slice, and with `ends` the rows' ends, rebased to the output.
+    fn lists<T: Elem>(&self, bounds: [Bounds; 2], src: [&[T]; 2], ends: bool) -> (Vec<i64>, Vec<T>) {
+        let mut out = Vec::with_capacity(if ends { self.rows } else { 0 });
+        let mut elems = Vec::new();
+        for &op in &self.ops {
+            match op {
+                Op::Block { side, start, n } => {
+                    let e = bounds[side];
+                    let lo = e.start(start);
+                    if ends {
+                        let shift = elems.len() as i64 - lo as i64;
+                        out.extend((start..start + n).map(|r| e.end(r) as i64 + shift));
+                    }
+                    elems.extend_from_slice(&src[side][lo..e.end(start + n - 1)]);
+                }
+                Op::Mixed(w) => w.kept(|s, r| {
+                    elems.extend_from_slice(&src[s][bounds[s].start(r)..bounds[s].end(r)]);
+                    if ends { out.push(elems.len() as i64); }
+                }),
+            }
+        }
+        (out, elems)
+    }
 }
 
 impl Heap<'_> {
+    /// The storage of elements `ea` and `eb`, if both are leaves and share it as slices.
+    fn leaf_elems(&self, ea: usize, eb: usize) -> Option<Kind> {
+        let leaves = matches!((self.hdrs[ea].kind, self.hdrs[eb].kind), (NodeKind::Leaf { .. }, NodeKind::Leaf { .. }));
+        if leaves { self.slice_kind(&[ea, eb]) } else { None }
+    }
+
     pub(crate) fn interleave_piece(&mut self, ids: [usize; 2], p: &Piece) -> V {
         match (self.hdrs[ids[0]].kind, self.hdrs[ids[1]].kind) {
             (NodeKind::Leaf { .. }, NodeKind::Leaf { .. }) => {
@@ -325,6 +371,30 @@ impl Heap<'_> {
                 let fields: Vec<_> =
                     (0..n).map(|f| self.interleave_piece([self.kids[a + f], self.kids[b + f]], p)).collect();
                 self.prod(fields)
+            }
+            (NodeKind::List { elems: ea, .. }, NodeKind::List { elems: eb, .. }) if self.leaf_elems(ea, eb).is_some() => {
+                let kind = self.leaf_elems(ea, eb).unwrap();
+                // Rows of one length `k` on every side that has rows stay so.
+                let widths: Vec<_> = ids.iter().filter(|&&s| self.hdrs[s].rows > 0).map(|&s| self.ends(s).width()).collect();
+                let stride = match widths[..] {
+                    [Some(k)] => Some(k),
+                    [Some(j), Some(k)] if j == k => Some(k),
+                    _ => None,
+                };
+                let (ends, elems) = by_kind!(kind, T => {
+                    let src = [ea, eb].map(|id| {
+                        let col = self.leaf_col(&V(id));
+                        if col == NONE { &[][..] } else { self.col(col).get::<T>() }
+                    });
+                    let (ends, elems) = p.lists(ids.map(|id| self.ends(id).bounds()), src, stride.is_none());
+                    (ends, ColData::new(elems))
+                });
+                let elems = self.leaf(elems);
+                let bounds = match stride {
+                    Some(k) => BoundsIn::Stride { k, rows: p.rows },
+                    None => BoundsIn::Ends(ColData::i64(ends).into()),
+                };
+                self.list(bounds, elems)
             }
             _ => {
                 let picks = p.write(|s, i| (s, i), |s, i, dst| {
