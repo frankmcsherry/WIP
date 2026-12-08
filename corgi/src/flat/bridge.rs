@@ -350,10 +350,29 @@ impl Readout<'_> {
             NodeKind::Sum { start, n: k, in_order, .. } => {
                 // Lane `l` in corgi is its rows in row order; flat's offsets may name them in any
                 // order, and a lane may hold rows no tag names.
-                let (tags, offs) = h.tag_columns(n);
                 let lanes: Vec<usize> = h.kids[start..start + k].to_vec();
+                if in_order {
+                    // Each lane is already its rows in row order, so flat's offsets are corgi's:
+                    // the tags and offsets go across at their storage, a constant tag as
+                    // `Tags::Const` with no column written.
+                    assert!(0 < k && k <= 256, "Value::sum: {k} variants, where 1 to 256 fit the u8 tag");
+                    let rows = h.hdrs[n].rows;
+                    let tags = match h.const_tag(n) {
+                        Some(t) if rows > 0 => crate::Tags::Const(t, rows),
+                        _ => {
+                            let NodeKind::Sum { tags, offs, .. } = h.hdrs[n].kind else { unreachable!() };
+                            let t = match h.col(tags) {
+                                ColRef::U8(s) => s.to_vec(),
+                                c => c.map_ints(|t| t as u8),
+                            };
+                            crate::Tags::column(Prim::U8(std::sync::Arc::new(t)), h.col(offs).map_ints(|o| o as usize))
+                        }
+                    };
+                    let lanes = lanes.into_iter().map(|lane| self.value(h, lane)).collect();
+                    return Value::sum_tagged(tags, lanes);
+                }
+                let (tags, offs) = h.tag_columns(n);
                 let lanes = lanes.into_iter().enumerate().map(|(l, lane)| {
-                    if in_order { return self.value(h, lane); }
                     let at: Vec<usize> = tags.iter().zip(&offs).filter(|(t, _)| **t == l).map(|(_, &o)| o).collect();
                     let src = h.handle(lane);
                     let g = h.gather_copy(&[&src], &vec![0; at.len()], &at);
