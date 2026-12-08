@@ -2392,16 +2392,47 @@ fn merge_word_preserves_segments_and_checks_its_type() {
 }
 
 #[test]
-fn merge_rejects_unconsolidated_inputs_in_release() {
-    for (keys, diffs) in [(vec![1, 1], vec![1, 1]), (vec![2], vec![0])] {
+fn merge_checks_consolidation() {
+    let cases = [
+        (vec![1, 1], vec![1, 1], 1), (vec![2], vec![0], 9),
+        #[cfg(debug_assertions)] (vec![1, 1], vec![1, 1], 9),
+    ];
+    for (keys, diffs, other) in cases {
         for flip in [false, true] {
             let mut h = Heap::new();
             let (a, da) = (ints(&mut h, &keys), ints(&mut h, &diffs));
-            let (b, db) = (ints(&mut h, &[9]), ints(&mut h, &[1]));
+            let (b, db) = (ints(&mut h, &[other]), ints(&mut h, &[1]));
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if flip { h.merge(&b, &db, &a, &da, None) } else { h.merge(&a, &da, &b, &db, None) }
             })).is_err());
         }
+    }
+}
+
+#[test]
+fn merge_prefix_returns_the_final_input_range() {
+    use crate::flat::kernels::order::Run;
+    for flip in [false, true] {
+        let mut h = Heap::new();
+        let keys = (0..150).collect::<Vec<_>>();
+        let (a, da) = (ints(&mut h, &keys), ints(&mut h, &vec![1; keys.len()]));
+        let (b, db) = (ints(&mut h, &[0, 2, 5]), ints(&mut h, &[-1, 2, -1]));
+        let (body, tail) = if flip {
+            h.merge_prefix(&b, &db, &a, &da, std::num::NonZeroUsize::new(2))
+        } else {
+            h.merge_prefix(&a, &da, &b, &db, std::num::NonZeroUsize::new(2))
+        };
+        assert_eq!(tail, Some(if flip { Run::B(6, 150) } else { Run::A(6, 150) }));
+        let chunks = body.into_iter().map(|(r, d)| (h.ints(&r).to_vec(), h.ints(&d).to_vec())).collect::<Vec<_>>();
+        assert_eq!(chunks, [(vec![1, 2], vec![1, 3]), (vec![3, 4], vec![1, 1])]);
+        let emp = ints(&mut h, &[]);
+        let (body, tail) = h.merge_prefix(&a, &da, &emp, &emp, None);
+        assert!(body.is_empty());
+        assert_eq!(tail, Some(Run::A(0, 150)));
+        let (_, tail) = h.merge_prefix(&b, &db, &b, &db, None);
+        assert_eq!(tail, None);
+        let (body, tail) = h.merge_prefix(&emp, &emp, &emp, &emp, None);
+        assert!(body.is_empty() && tail.is_none());
     }
 }
 
@@ -2441,4 +2472,45 @@ fn interleave_words_cut_at_survivors() {
             h.release(piece);
         }
     }
+}
+
+#[test]
+fn mixed_words_with_cancellations_use_both_source_ranks() {
+    use crate::flat::heap::{Interleave, Take};
+    let mut plan = Interleave::default();
+    let (mut left, mut right, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+    let mut state = 12345u32;
+    for _ in 0..2048 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let take = [Take::Left, Take::Right, Take::Both, Take::Cancel][(state >> 30) as usize];
+        plan.push(take, 1);
+        let (a, b) = (left.len() as i64, -1 - right.len() as i64);
+        if take != Take::Left { right.push(b); }
+        if take != Take::Right { left.push(a); }
+        if take != Take::Cancel { expected.push(if take == Take::Right { b } else { a }); }
+    }
+    let mut h = Heap::new();
+    let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
+    for size in [63, 64, 257, expected.len()] {
+        let out = h.interleave(&a, &b, &plan, std::num::NonZeroUsize::new(size));
+        assert_eq!(out.len(), expected.len().div_ceil(size));
+        for (chunk, want) in out.into_iter().zip(expected.chunks(size)) {
+            assert_eq!(&*h.ints(&chunk), want);
+            h.release(chunk);
+        }
+    }
+}
+
+#[test]
+fn survey_shared_prefix_can_end_inside_a_repeated_value() {
+    use crate::flat::kernels::order::Run;
+    let mut h = Heap::new();
+    let mut left: Vec<_> = (0..64).collect();
+    left.extend([63, 63, 70]);
+    let mut right: Vec<_> = (0..64).collect();
+    right.extend([63, 65]);
+    let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
+    let mut expected: Vec<_> = (0..63).map(|i| Run::Both(i, i + 1, i, i + 1)).collect();
+    expected.extend([Run::Both(63, 66, 63, 65), Run::B(65, 66), Run::A(66, 67)]);
+    assert_eq!(h.survey(&a, &b), expected);
 }

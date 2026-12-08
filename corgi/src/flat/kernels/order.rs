@@ -180,60 +180,58 @@ impl<'a> Heap<'a> {
 
     /// Merge two sorted, consolidated (row, integer diff) inputs. Equal rows add with
     /// wrapping i64 arithmetic. Pieces contain at most `size` survivors, including the
-    /// final one-sided suffix. Sortedness is a precondition; duplicate rows and zero
-    /// input diffs are rejected in release builds as well.
+    /// final one-sided suffix. Sortedness and consolidation are preconditions. Debug builds
+    /// check adjacent rows. All builds reject non-singleton matches and zero input diffs.
     pub fn merge(&mut self, a: &V, da: &V, b: &V, db: &V, size: Option<std::num::NonZeroUsize>) -> Vec<(V, V)> {
-        self.merge_ranges([(a, da), (b, db)], &[((0, self.rows(a)), (0, self.rows(b)))], size).0
+        self.merge_ranges([(a, da), (b, db)], &[((0, self.rows(a)), (0, self.rows(b)))], size, false).0
+    }
+
+    /// Merge the body and return the last one-sided run as a range in the original input.
+    /// No rows from that run are written. A final match (including a cancellation) has no suffix.
+    pub fn merge_prefix(&mut self, a: &V, da: &V, b: &V, db: &V, size: Option<std::num::NonZeroUsize>) -> (Vec<(V, V)>, Option<Run>) {
+        let (pieces, _, suffix) = self.merge_ranges([(a, da), (b, db)], &[((0, self.rows(a)), (0, self.rows(b)))], size, true);
+        (pieces, suffix)
     }
 
     fn merge_ranges(&mut self, sides: [(&V, &V); 2], ranges: &[(survey::Rows, survey::Rows)],
-                    size: Option<std::num::NonZeroUsize>) -> (Vec<(V, V)>, Vec<usize>) {
-        use crate::flat::heap::{Interleave, Take};
+                    size: Option<std::num::NonZeroUsize>, withhold: bool) -> (Vec<(V, V)>, Vec<usize>, Option<Run>) {
         let [(a, da), (b, db)] = sides;
-        for (side, (rows, diffs)) in sides.into_iter().enumerate() {
+        for (_side, (rows, diffs)) in sides.into_iter().enumerate() {
             assert_eq!(self.rows(rows), self.rows(diffs), "merge: diff length");
             assert!(self.sh(diffs).is_int(), "merge: expected integer diffs");
-            let mut distinct = vec![0; self.rows(rows).saturating_sub(1)];
-            self.pairs_differ(rows.0, Pairs::Adjacent, &mut distinct);
-            for &(left, right) in ranges {
-                let (start, end) = [left, right][side];
-                if start < end && start != 0 { distinct[start - 1] = 1; }
-            }
-            assert!(!distinct.contains(&0), "merge: unconsolidated duplicate rows");
-            let ds = self.int_col(diffs);
-            assert!(crate::flat::col::with_ints!(ds, |d| (0..ds.len()).all(|i| d(i) != 0)), "merge: zero input diff");
-        }
-        let (left, right) = (self.int_col(da), self.int_col(db));
-        let (mut plan, mut sums, mut kept) = (Interleave::default(), Vec::new(), 0);
-        let mut ends = Vec::with_capacity(ranges.len());
-        for event in self.survey_ranges(a.0, b.0, ranges).segment_runs().skip(1) {
-            let Some(run) = event else { ends.push(kept); continue };
-
-            let (take, n) = match run {
-                Run::A(s, e) => (Take::Left, e - s),
-                Run::B(s, e) => (Take::Right, e - s),
-                Run::Both(i, _, j, _) => {
-                    let sum = left.int(i).wrapping_add(right.int(j));
-                    if sum == 0 { (Take::Cancel, 1) } else {
-                        sums.push((kept, sum));
-                        (Take::Both, 1)
-                    }
+            #[cfg(debug_assertions)]
+            {
+                let mut distinct = vec![0; self.rows(rows).saturating_sub(1)];
+                self.pairs_differ(rows.0, Pairs::Adjacent, &mut distinct);
+                for &(left, right) in ranges {
+                    let (start, end) = [left, right][_side];
+                    if start < end && start != 0 { distinct[start - 1] = 1; }
                 }
+                assert!(!distinct.contains(&0), "merge: unconsolidated duplicate rows");
+            }
+            let ds = self.int_col(diffs);
+            use crate::flat::col::ColRef;
+            let zero = match ds {
+                ColRef::I64(s) => s.contains(&0),
+                ColRef::U8(s) => s.contains(&0),
+                ColRef::Affine(f) => (0..f.len).any(|i| f.at(i) == 0),
+                ColRef::F64(_) => unreachable!("checked integer diffs"),
             };
-            plan.push(take, n);
-            if take != Take::Cancel { kept += n; }
+            assert!(!zero, "merge: zero input diff");
         }
-        let mut pair = |v, d| {
-            let (v, d) = (self.share(v), self.share(d));
-            self.prod([v, d])
-        };
-        let (x, y) = (pair(a, da), pair(b, db));
-        let chunks = self.interleave(&x, &y, &plan, size);
-        self.release(x);
-        self.release(y);
+        assert!(self.sh(a).same_type(self.sh(b)), "merge: source types");
+        let mut items = self.survey_ranges(a.0, b.0, ranges);
+        let suffix = if withhold { items.pop_suffix(self.rows(a), self.rows(b)) } else { None };
+        let (mut plan, mut ends) = items.interleave();
+        let sums = if items.has_matches() {
+            plan.consolidate(self.int_col(da), self.int_col(db), &mut ends)
+        } else { Vec::new() };
+        drop(items);
+        let (chunks, _) = plan.pieces(size);
         let (mut start, mut patches) = (0, sums.into_iter().peekable());
-        let pieces = chunks.into_iter().map(|p| {
-            let (rows, mut ds) = self.unpair(p);
+        let pieces = chunks.iter().map(|piece| {
+            let rows = self.interleave_piece([a.0, b.0], piece);
+            let mut ds = self.interleave_piece([da.0, db.0], piece);
             let end = start + self.rows(&rows);
             if patches.peek().is_some_and(|&(i, _)| i < end) {
                 if self.leaf_i64s_mut(&ds).is_none() {
@@ -247,8 +245,7 @@ impl<'a> Heap<'a> {
             start = end;
             (rows, ds)
         }).collect();
-        if !ranges.is_empty() { ends.push(kept); }
-        (pieces, ends)
+        (pieces, ends, suffix)
     }
 
     fn merge_lists(&mut self, x: V) -> V {
@@ -258,7 +255,7 @@ impl<'a> Heap<'a> {
         let (lh, rh) = (self.handle(l), self.handle(r));
         let (a, da) = self.unpair(lh);
         let (b, db) = self.unpair(rh);
-        let (mut pieces, ends) = self.merge_ranges([(&a, &da), (&b, &db)], &ranges, None);
+        let (mut pieces, ends, _) = self.merge_ranges([(&a, &da), (&b, &db)], &ranges, None, false);
         let elems = match pieces.pop() {
             Some((v, d)) => self.prod([v, d]),
             None => self.empty(&self.sh(&V(l)).shape()),

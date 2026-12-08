@@ -12,13 +12,18 @@ const LEFT: u8 = 0;
 const RIGHT: u8 = 1;
 const TIED: u8 = 2;
 const START: u8 = 3;
-const SINGLE: u8 = 4; // Tied(1, 1) needs no count words.
+// Inline codes use two low bits for left (0), right (1), equal counts (2), or a shared singleton (3).
+// The high six bits are length - 1; 63 escapes to the count column.
+const SINGLE: u8 = 3;
+const WIDE: u8 = 252;
+const RESET: u8 = WIDE | START;
+const COMMON: u8 = WIDE | TIED;
 
 /// The counts of a single survey item. A tied item identifies one common value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item { Left(usize), Right(usize), Tied(usize, usize) }
 
-/// Columnar survey. An exclusive run has one count. A common value has two, or none for a singleton pair.
+/// Columnar survey. Short exclusive runs and equal-length ties occupy one byte. Other items carry counts.
 /// Counts are normally u32; virtual columns can have more than u32::MAX rows.
 #[derive(Default)]
 pub struct Items {
@@ -27,6 +32,7 @@ pub struct Items {
     wide: std::collections::HashMap<usize, usize>,
     ties: usize,
     skew: bool,
+    repeated_match: bool,
 }
 
 impl Items {
@@ -39,23 +45,29 @@ impl Items {
         self.wide.insert(i, n);
         u32::MAX
     }
-    fn set(&mut self, i: usize, n: usize) {
-        self.counts[i] = if n >= u32::MAX as usize {
-            self.store_wide(i, n)
-        } else { n as u32 };
+    fn word(&mut self, i: usize, n: usize) -> u32 {
+        if n >= u32::MAX as usize { self.store_wide(i, n) } else { n as u32 }
     }
     fn push_count(&mut self, n: usize) {
-        let i = self.counts.len();
-        self.counts.push(0);
-        self.set(i, n);
+        let word = self.word(self.counts.len(), n);
+        self.counts.push(word);
     }
     fn side(&mut self, kind: u8, n: usize) {
         if n == 0 { return; }
-        if self.kinds.last() == Some(&kind) {
-            let i = self.counts.len() - 1;
-            self.set(i, self.count(i) + n);
-        } else {
-            self.kinds.push(kind);
+        if let Some(last) = self.kinds.last_mut().filter(|k| **k & 3 == kind) {
+            if *last >= WIDE {
+                let i = self.counts.len() - 1;
+                self.counts[i] = self.word(i, self.count(i) + n);
+                return;
+            }
+            let len = usize::from(*last >> 2) + 1 + n;
+            if len <= 63 { *last = ((len as u8 - 1) << 2) | kind; return; }
+            *last = WIDE | kind;
+            self.push_count(len);
+            return;
+        }
+        if n <= 63 { self.kinds.push(((n as u8 - 1) << 2) | kind); } else {
+            self.kinds.push(WIDE | kind);
             self.push_count(n);
         }
     }
@@ -63,12 +75,22 @@ impl Items {
         if kind == TIED {
             self.ties += 1;
             if a == 1 && b == 1 { self.kinds.push(SINGLE); return; }
+            self.repeated_match = true;
+            if a == b && a <= 63 { self.kinds.push(((a as u8 - 1) << 2) | TIED); return; }
             self.skew |= searched(a, b);
         }
-        self.kinds.push(kind);
+        self.kinds.push(WIDE | kind);
         self.push_count(a);
         self.push_count(b);
     }
+    /// A pair of singleton prefixes either stays tied or emits one row from each side.
+    fn singleton(&mut self, order: Ordering) {
+        if order == Ordering::Equal { self.pair(TIED, 1, 1); return; }
+        let first = u8::from(order == Ordering::Greater);
+        self.side(first, 1);
+        self.kinds.push(first ^ 1);
+    }
+
     fn group(&mut self, a: Rows, b: Rows) {
         self.pair(START, a.0, b.0);
         match (a.1 - a.0, b.1 - b.0) {
@@ -80,13 +102,17 @@ impl Items {
     fn events(&self) -> impl Iterator<Item = (u8, Rows, Rows)> + '_ {
         let (mut i, mut a, mut b) = (0, 0, 0);
         self.kinds.iter().map(move |&kind| {
-            if kind == SINGLE {
-                a += 1;
-                b += 1;
-                return (TIED, (a - 1, a), (b - 1, b));
+            if kind < WIDE && kind & 2 != 0 {
+                let n = usize::from(kind >> 2) + 1;
+                a += n;
+                b += n;
+                return (TIED, (a - n, a), (b - n, b));
             }
-            let n = self.count(i);
-            i += 1;
+            let n = if kind < WIDE { usize::from(kind >> 2) + 1 } else {
+                i += 1;
+                self.count(i - 1)
+            };
+            let kind = kind & 3;
             let (lo, ro) = (a, b);
             match kind {
                 LEFT => a += n,
@@ -105,6 +131,49 @@ impl Items {
             (kind, (lo, a), (ro, b))
         })
     }
+    /// Remove the final exclusive run from a single survey, leaving its input rows untouched.
+    pub(super) fn pop_suffix(&mut self, na: usize, nb: usize) -> Option<Run> {
+        let &tag = self.kinds.last()?;
+        let side = tag & 3;
+        if side != LEFT && side != RIGHT { return None; }
+        let n = if tag < WIDE { usize::from(tag >> 2) + 1 } else {
+            let last = self.counts.len() - 1;
+            let n = self.count(last);
+            if self.counts.pop() == Some(u32::MAX) { self.wide.remove(&last); }
+            n
+        };
+        self.kinds.pop();
+        Some(if side == LEFT { Run::A(na - n, na) } else { Run::B(nb - n, nb) })
+    }
+    /// Encode a consolidated survey, batching runs whose counts are inline.
+    pub(super) fn interleave(&self) -> (crate::flat::heap::Interleave, Vec<usize>) {
+        use crate::flat::heap::{Interleave, Take};
+        assert!(!self.repeated_match, "merge: unconsolidated tied rows");
+        let mut plan = Interleave::with_capacity(self.kinds.len());
+        let Some((&first, tags)) = self.kinds.split_first() else { return (plan, Vec::new()) };
+        debug_assert_eq!(first, RESET);
+        let (mut ends, mut i) = (Vec::new(), 2);
+        let mut scratch = [0u8; 64 * 32 + 8];
+        for block in tags.chunks(64) {
+            let max = *block.iter().max().unwrap();
+            if max < WIDE { plan.short_runs(block, max, &mut scratch); continue; }
+            // Cursor resets and wide counts are infrequent. Split only their block.
+            for tags in block.chunk_by(|a, b| (*a < WIDE) == (*b < WIDE)) {
+                if tags[0] < WIDE { plan.short_runs(tags, *tags.iter().max().unwrap(), &mut scratch); continue; }
+                for &tag in tags {
+                    match tag & 3 {
+                        START => { ends.push(plan.len()); i += 2; }
+                        TIED => unreachable!("checked tied counts"),
+                        side => { plan.push(if side == LEFT { Take::Left } else { Take::Right }, self.count(i)); i += 1; }
+                    }
+                }
+            }
+        }
+        ends.push(plan.len());
+        (plan, ends)
+    }
+
+    pub(super) fn has_matches(&self) -> bool { self.ties > 0 }
     /// Counts in input order, without expanding the survey into absolute ranges.
     pub fn iter(&self) -> impl Iterator<Item = Item> + '_ {
         self.events().filter_map(|(k, a, b)| match k {
@@ -181,7 +250,7 @@ impl Items {
                 break;
             }
             // No split or termination: reuse the same groups for the next position.
-            if !live.contains(&false) && active.kinds.chunks(2).all(|c| matches!(c, [START, TIED | SINGLE])) { continue; }
+            if !live.contains(&false) && active.kinds.chunks(2).all(|c| matches!(c, [RESET, COMMON | SINGLE])) { continue; }
             let mut next = Items::default();
             for ((a, b), &keep) in active.intersection().zip(&live) { if keep { next.group(a, b); } }
             levels.push((active, live));
@@ -300,6 +369,19 @@ impl Heap<'_> {
 
 /// Rank runs within each still-tied pair of ranges. Each gallop starts after a known match.
 fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items: &mut Items) {
+    // A single segment of shared singletons has no stored counts after the two
+    // starting offsets. Rank contiguous pairs directly, each by one comparison.
+    if !items.repeated_match && items.kinds.len() == items.ties + 1 && items.counts.len() == 2 {
+        let (a, b, n) = (items.count(0), items.count(1), items.ties);
+        let first = (0..n).find(|&q| ka(a + q) != kb(b + q));
+        if let Some(q) = first {
+            items.kinds.truncate(q + 1);
+            items.ties = q;
+            items.kinds.reserve(2 * (n - q));
+            for i in q..n { items.singleton(ka(a + i).cmp(&kb(b + i))); }
+        }
+        return;
+    }
     // Sorted endpoints certify a whole tied range. An uninformative column leaves the
     // item buffers in place, even if it was reached through a lane or a list position.
     if items.intersection().all(|((i, ei), (j, ej))| {
@@ -327,11 +409,7 @@ fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items:
     let mut groups = groups.into_iter();
     items.refine(|(mut i, ei), (mut j, ej), out| {
         if ei - i == 1 && ej - j == 1 {
-            match ka(i).cmp(&kb(j)) {
-                Ordering::Less => { out.side(LEFT, 1); out.side(RIGHT, 1); }
-                Ordering::Greater => { out.side(RIGHT, 1); out.side(LEFT, 1); }
-                Ordering::Equal => out.pair(TIED, 1, 1),
-            }
+            out.singleton(ka(i).cmp(&kb(j)));
             return;
         }
         if searched(ei - i, ej - j) {
@@ -349,32 +427,63 @@ fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items:
             out.side(large, z - at);
             return;
         }
+        let mut check_prefix = true;
         while i < ei && j < ej {
             let (a, b) = (ka(i), kb(j));
             let (si, sj) = (i, j);
-            match a.cmp(&b) {
-                Ordering::Less => {
-                    i += 1;
-                    gallop(&mut i, ei, |r| ka(r) < b);
-                    out.side(LEFT, i - si);
+            if a < b {
+                i += 1;
+                gallop(&mut i, ei, |r| ka(r) < b);
+                out.side(LEFT, i - si);
+            } else if b < a {
+                j += 1;
+                gallop(&mut j, ej, |r| kb(r) < a);
+                out.side(RIGHT, j - sj);
+            } else {
+                if check_prefix {
+                    if let Some((x, y)) = shared_prefix(&ka, &kb, (i, ei), (j, ej), out) {
+                        (i, j) = (x, y);
+                        continue;
+                    }
+                    check_prefix = false;
                 }
-                Ordering::Greater => {
-                    j += 1;
-                    gallop(&mut j, ej, |r| kb(r) < a);
-                    out.side(RIGHT, j - sj);
-                }
-                Ordering::Equal => {
-                    i += 1;
-                    j += 1;
-                    gallop(&mut i, ei, |r| ka(r) == a);
-                    gallop(&mut j, ej, |r| kb(r) == b);
-                    out.pair(TIED, i - si, j - sj);
-                }
+                i += 1;
+                j += 1;
+                gallop(&mut i, ei, |r| ka(r) == a);
+                gallop(&mut j, ej, |r| kb(r) == b);
+                out.pair(TIED, i - si, j - sj);
             }
         }
         out.side(LEFT, ei - i);
         out.side(RIGHT, ej - j);
     });
+}
+
+/// Starting at an equal key, emit a block on which both sorted sides agree. Distinct endpoints bound the work
+/// per reported group. Gallop past any copies of the final key beyond the block.
+fn shared_prefix<K: Ord + Copy>(a: impl Fn(usize) -> K, b: impl Fn(usize) -> K,
+                                (i, ei): Rows, (j, ej): Rows, out: &mut Items) -> Option<(usize, usize)> {
+    const N: usize = 64;
+    if ei - i < N || ej - j < N || a(i + N - 1) == a(i) || !(1..N).all(|q| a(i + q) == b(j + q)) { return None; }
+    let mut start = 0;
+    if (1..N).all(|q| a(i + q - 1) != a(i + q)) {
+        out.kinds.resize(out.kinds.len() + N - 1, SINGLE);
+        out.ties += N - 1;
+        start = N - 1;
+    } else {
+        for q in 1..N {
+            if a(i + q - 1) != a(i + q) {
+                out.pair(TIED, q - start, q - start);
+                start = q;
+            }
+        }
+    }
+    let last = a(i + N - 1);
+    let (mut x, mut y) = (i + N, j + N);
+    gallop(&mut x, ei, |r| a(r) == last);
+    gallop(&mut y, ej, |r| b(r) == last);
+    out.pair(TIED, x - i - start, y - j - start);
+    Some((x, y))
 }
 
 /// The existing independent-load crossover (flat/DESIGN.md).
