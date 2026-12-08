@@ -4,7 +4,7 @@
 //! and everything else becomes a route.
 
 use crate::flat::col::{Affine, ColData, ColRef, Kind};
-use crate::flat::col::with_ints;
+use crate::flat::col::{by_kind, with_ints};
 use crate::flat::heap::{Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
 
 impl<'a> Heap<'a> {
@@ -37,10 +37,13 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn flat_node(&mut self, n: usize) {
         let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
-        let offs = self.positions_of(positions);
-        let m = match self.one_level(base, positions, &offs) {
+        let m = match self.one_level(base, positions) {
             Some(m) => m,
-            None => self.gather_runs(&[base], &vec![0; offs.len()], &offs, Lens::All(1)),
+            None if matches!(self.hdrs[base].kind, NodeKind::Leaf { .. }) => self.route_leaf(base, positions),
+            None => {
+                let offs = self.positions_of(positions);
+                self.gather_runs(&[base], &vec![0; offs.len()], &offs, Lens::All(1))
+            }
         };
         // The copy's header moves into the route's slot; its own slot is left unreachable.
         self.hdrs[n].kind = self.hdrs[m].kind;
@@ -53,8 +56,10 @@ impl<'a> Heap<'a> {
     /// sum's lanes become routes into the base's, unless they are leaves, which are copied.
     /// So resolving never copies what lies below a non-leaf, which may be large and shared.
     /// `None` for a leaf, or a list of leaves, which [`Heap::gather_runs`] copies by spans.
-    fn one_level(&mut self, base: usize, positions: usize, offs: &[usize]) -> Option<usize> {
-        let rows = offs.len();
+    /// The positions are read as `usize` only where a list or a sum needs them so; a product's
+    /// fields share them as they are.
+    fn one_level(&mut self, base: usize, positions: usize) -> Option<usize> {
+        let rows = self.hdrs[positions].rows;
         match self.hdrs[base].kind {
             NodeKind::Prod { start, n } => {
                 // Every field that is not a leaf shares `positions`.
@@ -65,9 +70,10 @@ impl<'a> Heap<'a> {
             }
             NodeKind::List { elems, .. } if !matches!(self.hdrs[elems].kind, NodeKind::Leaf { .. }) => {
                 // A miss is an empty row.
+                let offs = self.positions_of(positions);
                 let be = self.ends(base);
                 let (mut ends, mut at, mut acc) = (Vec::with_capacity(rows), Vec::new(), 0);
-                for &p in offs {
+                for &p in &offs {
                     let (a, z) = be.span(p);
                     at.extend(a as i64..z as i64);
                     acc += z - a;
@@ -80,7 +86,8 @@ impl<'a> Heap<'a> {
             }
             NodeKind::Sum { start, n, .. } => {
                 // Each row's lane and offset; a miss is lane 0 at a miss, which reads its default.
-                let (lane_of, within) = self.lanes_of(base, offs);
+                let offs = self.positions_of(positions);
+                let (lane_of, within) = self.lanes_of(base, &offs);
                 let mut picks: Vec<Vec<i64>> = vec![Vec::new(); n];
                 let mut new_offs = Vec::with_capacity(rows);
                 for (&l, &w) in lane_of.iter().zip(&within) {
@@ -116,10 +123,7 @@ impl<'a> Heap<'a> {
     pub(crate) fn route(&mut self, base: usize, positions: usize) -> usize {
         let rows = self.hdrs[positions].rows;
         match self.hdrs[base].kind {
-            NodeKind::Leaf { .. } => {
-                let offs = self.positions_of(positions);
-                self.gather_runs(&[base], &vec![0; rows], &offs, Lens::All(1))
-            }
+            NodeKind::Leaf { .. } => self.route_leaf(base, positions),
             NodeKind::Select { base: b, positions: inner } => {
                 // The composed positions: the inner route's positions, read in place at these
                 // only. A miss in either stays a miss.
@@ -157,6 +161,37 @@ impl<'a> Heap<'a> {
             return self.gather_copy(&[base], &vec![0; offs.len()], &offs);
         }
         V(self.route(base.0, positions.0))
+    }
+
+    /// Rows `positions` of leaf `base`, as a copy (count 1). The positions are read in place, at
+    /// their own storage: resolving a route over a product copies each leaf field this way, and
+    /// a `usize` copy of the positions, or a column of tags naming the one source, would be
+    /// written once per field, as much again as the data. A miss (-1, or past the base's rows)
+    /// reads as the default, as [`Heap::gather`] reads it.
+    fn route_leaf(&mut self, base: usize, positions: usize) -> usize {
+        let rows = self.hdrs[positions].rows;
+        let len = self.hdrs[base].rows;
+        let NodeKind::Leaf { col, kind } = self.hdrs[base].kind else { unreachable!("a leaf") };
+        if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
+        let at = self.positions(positions);
+        // A constant, read anywhere in its rows, is the same constant (a miss reads zero).
+        if let Some(k) = self.const_int(&V(base)) {
+            if with_ints!(at, |q| (0..rows).all(|i| (q(i) as usize) < len)) { return self.affine_leaf(Affine::constant(k, rows), kind).0; }
+        }
+        let data = match (col != NONE).then(|| self.col(col)) {
+            // An affine column has no slice to read: its rows are computed, and written at its
+            // storage (`i64`, or bytes for a byte constant read with misses).
+            Some(ColRef::Affine(f)) => {
+                let xs: Vec<i64> = with_ints!(at, |q| (0..rows).map(|i| { let o = q(i) as usize; if o < len { f.at(o) } else { 0 } }).collect());
+                match kind { Kind::U8 => ColData::u8(xs.into_iter().map(|x| x as u8).collect()), _ => ColData::i64(xs) }
+            }
+            c => by_kind!(kind, T => {
+                let src: &[T] = c.map_or(&[], |c| c.get::<T>());
+                ColData::new(with_ints!(at, |q| (0..rows).map(|i| src.get(q(i) as usize).copied().unwrap_or_default()).collect::<Vec<T>>()))
+            }),
+        };
+        let col = self.push_col(Slot::Local(data));
+        self.push(rows, NodeKind::Leaf { col, kind })
     }
 
     fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {
