@@ -88,18 +88,13 @@ impl<'a> Heap<'a> {
                 // Each row's lane and offset; a miss is lane 0 at a miss, which reads its default.
                 let offs = self.positions_of(positions);
                 let (lane_of, within) = self.lanes_of(base, &offs);
-                let mut picks: Vec<Vec<i64>> = vec![Vec::new(); n];
-                let mut new_offs = Vec::with_capacity(rows);
-                for (&l, &w) in lane_of.iter().zip(&within) {
-                    new_offs.push(picks[l].len() as i64);
-                    picks[l].push(if w == MISS { -1 } else { w as i64 });
-                }
-                let one_lane = (0..n).find(|&l| picks[l].len() == rows);
+                let by = crate::flat::kernels::by_lane(rows, n, |i| lane_of[i], |i| if within[i] == MISS { -1 } else { within[i] as i64 }, true);
+                let one_lane = (0..n).find(|&l| by.lane(l).len() == rows);
                 let lanes: Vec<usize> = (start..start + n).map(|i| self.kids[i]).collect();
                 let mut out = Vec::with_capacity(n);
-                for (l, p) in lanes.into_iter().zip(picks) {
-                    let pos = self.push_leaf_i64(p);
-                    out.push(self.route(l, pos));
+                for (l, k) in lanes.into_iter().enumerate() {
+                    let pos = self.push_leaf_i64(by.lane(l).to_vec());
+                    out.push(self.route(k, pos));
                     self.release_node(pos);
                 }
                 // Every row in one lane is a constant tag, at the row numbers, as a gather makes it.
@@ -107,7 +102,7 @@ impl<'a> Heap<'a> {
                     Some(l) => (self.push_affine(Affine::constant(l as i64, rows)), self.push_affine(Affine::iota(rows))),
                     None => (
                         self.push_col(Slot::Local(ColData::u8(lane_of.iter().map(|&l| l as u8).collect()))),
-                        self.push_col(Slot::Local(ColData::i64(new_offs))),
+                        self.push_col(Slot::Local(ColData::i64(by.places))),
                     ),
                 };
                 let (start, n) = self.push_kids(out);

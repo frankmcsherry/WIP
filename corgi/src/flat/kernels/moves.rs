@@ -337,18 +337,17 @@ impl<'a> Heap<'a> {
         let last = n.saturating_sub(1) as u64;
         let t: Vec<usize> = self.ints(&tags).iter().map(|&t| (t as u64).min(last) as usize).collect();
         self.release(tags);
-        // One pass: each row's offset in its lane, and each lane's rows.
-        let mut rows_of: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let offs: Vec<i64> = t.iter().enumerate().map(|(i, &l)| { rows_of[l].push(i); (rows_of[l].len() - 1) as i64 }).collect();
+        // Each lane's rows, and each row's offset in its lane.
+        let by = crate::flat::kernels::by_lane(t.len(), n, |i| t[i], |i| i, true);
         let mut lanes = Vec::with_capacity(n);
-        for rows in &rows_of { lanes.push(self.gather_rows(&data, rows)); }
+        for l in 0..n { lanes.push(self.gather_rows(&data, by.lane(l))); }
         self.release(data);
         // Every row in one lane is a constant tag, as a gather makes it, so that `unwrap` and
         // others read the lane as it is.
-        if let Some(l) = (0..n).find(|&l| rows_of[l].len() == t.len()) {
+        if let Some(l) = (0..n).find(|&l| by.lane(l).len() == t.len()) {
             return self.sum(TagsIn::Const { tag: l, rows: t.len() }, lanes);
         }
-        self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs }, lanes)
+        self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs: by.places }, lanes)
     }
 
     /// A sum whose lanes all have one shape → that shape, each row read from its lane.

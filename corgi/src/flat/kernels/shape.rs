@@ -249,18 +249,20 @@ impl<'a> Heap<'a> {
         let NodeKind::Sum { tags: t, start, n, .. } = self.hdrs[e].kind else { panic!("unweave of a list of non-sums") };
         let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
         let (tags, offs) = self.tag_columns(e);
-        let (mut at, mut lane_ends) = (vec![Vec::new(); n], vec![Vec::new(); n]);
-        let mut a = 0;
-        for z in self.ends(x.0).iter() {
-            for i in a..z { at[tags[i]].push(offs[i]); }
-            for (l, ends) in lane_ends.iter_mut().enumerate() { ends.push(at[l].len()); }
-            a = z;
-        }
+        // For each of `len` places, how many of `marks` are at or below it.
+        let counts = |marks: &[usize], len: usize| { let mut c = vec![0usize; len]; for &m in marks { c[m] += 1; } for i in 1..len { c[i] += c[i - 1]; } c };
+        // Each element's row (the row ends at or before it), and each lane's (row, offset) pairs.
+        let ends: Vec<usize> = self.ends(x.0).iter().collect();
+        let row = counts(&ends, tags.len() + 1);
+        let by = crate::flat::kernels::by_lane(tags.len(), n, |i| tags[i], |i| (row[i], offs[i]), false);
         let tag_leaf = self.leaf_on(t);
         let mut out = vec![self.list_like(x.0, tag_leaf)];
-        for ((&l, at), ends) in lanes.iter().zip(&at).zip(lane_ends) {
+        for (k, &l) in lanes.iter().enumerate() {
+            let (rs, at): (Vec<usize>, Vec<usize>) = by.lane(k).iter().copied().unzip();
+            // Under each row, the count of the lane's elements up to the row's end.
+            let ends = counts(&rs, ends.len());
             let in_order = at.len() == self.hdrs[l].rows && at.iter().enumerate().all(|(i, &p)| i == p);
-            let lane = if in_order { self.handle(l) } else { self.gather_rows(&V(l), at) };
+            let lane = if in_order { self.handle(l) } else { self.gather_rows(&V(l), &at) };
             out.push(self.list_with(ends, lane));
         }
         self.release(x);
