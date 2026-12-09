@@ -757,6 +757,11 @@ fn a_scope_declares_structs_for_every_program() {
     scope.declare("struct Hand = { id: int, bid: int }").unwrap();
     let own = parse_ml("struct Hand = { id: int, bid: int } in input map (h : Hand -> h.bid)").unwrap();
     assert_eq!(parse_ml_in("input map (h : Hand -> h.bid)", &scope).unwrap(), own);
+    // DDIR writes its lambda `(_, h : Hand) -> (h.bid, h.id)` as a `let` over the input
+    let row = Shape::Prod(vec![Shape::Int, Shape::Prod(vec![Shape::Int, Shape::Int])]);
+    let ddir = corgi::compile(parse_ml_in("let (_, h : Hand) = input in (h.bid, h.id)", &scope).unwrap(), &row).unwrap();
+    let positional = corgi::compile(parse_ml("let (_, (id, bid)) = input in (bid, id)").unwrap(), &row).unwrap();
+    assert_eq!(ddir.graph(), positional.graph());
     // the host reads the fields back, to name its columns
     let fields: Vec<String> = scope.fields("Hand").unwrap().iter().map(|(f, p)| format!("{f}: {p}")).collect();
     assert_eq!(fields, ["id: int", "bid: int"]);

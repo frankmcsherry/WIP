@@ -844,36 +844,14 @@ impl<'a> P<'a> {
         }
         let name = self.ident()?;
         match name.as_str() {
-            "map" => {
-                self.eat(&Tok::LParen)?;
-                let (x, body) = self.lambda()?;
-                self.eat(&Tok::RParen)?;
-                Ok(Apply::Map(x, Box::new(body)))
-            }
+            "map" => { let (x, body) = self.lambda()?; Ok(Apply::Map(x, Box::new(body))) }
             // fold / scan: the value is a pair (seed, list); the lambda destructures (acc, x).
-            "fold" => {
-                self.eat(&Tok::LParen)?;
-                let (x, body) = self.lambda()?;
-                self.eat(&Tok::RParen)?;
-                Ok(Apply::Fold(x, Box::new(body)))
-            }
-            "scan" => {
-                self.eat(&Tok::LParen)?;
-                let (x, body) = self.lambda()?;
-                self.eat(&Tok::RParen)?;
-                Ok(Apply::Scan(x, Box::new(body)))
-            }
-            "foldscan" => {
-                self.eat(&Tok::LParen)?;
-                let (x, body) = self.lambda()?;
-                self.eat(&Tok::RParen)?;
-                Ok(Apply::FoldScan(x, Box::new(body)))
-            }
+            "fold" => { let (x, body) = self.lambda()?; Ok(Apply::Fold(x, Box::new(body))) }
+            "scan" => { let (x, body) = self.lambda()?; Ok(Apply::Scan(x, Box::new(body))) }
+            "foldscan" => { let (x, body) = self.lambda()?; Ok(Apply::FoldScan(x, Box::new(body))) }
             "map_variant" => {
                 let (k, _) = self.variant()?;
-                self.eat(&Tok::LParen)?;
                 let (x, body) = self.lambda()?;
-                self.eat(&Tok::RParen)?;
                 Ok(Apply::MapVariant(k, x, Box::new(body)))
             }
             // match: one arm per variant — `match (k0 (x -> b0), k1 (y -> b1), …)`.
@@ -882,9 +860,7 @@ impl<'a> P<'a> {
                 let mut arms = Vec::new();
                 loop {
                     let (k, _) = self.variant()?;
-                    self.eat(&Tok::LParen)?;
                     let (x, body) = self.lambda()?;
-                    self.eat(&Tok::RParen)?;
                     arms.push((k, x, body));
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
@@ -947,14 +923,16 @@ impl<'a> P<'a> {
     }
 
     fn lambda(&mut self) -> Result<(Pat, E), String> {
-        // a lambda is `pat -> body`; the `->` is the marker (no `fun` keyword). The pattern mirrors
+        // a lambda is `(pat -> body)`; the `->` is the marker (no `fun` keyword). The pattern mirrors
         // `let`: a tuple pattern destructures the parameter.
+        self.eat(&Tok::LParen)?;
         let x = self.pat()?;
         self.eat(&Tok::Arrow)?;
         let mark = self.named.len();
         self.bind_names(&x, None);
         let body = self.expr()?;
         self.named.truncate(mark);
+        self.eat(&Tok::RParen)?;
         Ok((x, body))
     }
 

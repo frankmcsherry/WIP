@@ -201,7 +201,7 @@ src/
   frontend/
     mod.rs     the op-name resolve table (the whole vocabulary the surface reaches, apart from the
                words a host binds in a `Scope`).
-    ml.rs      the one surface: ML-flavoured (let / enum / juxtaposed stages / match / inject), lowering to Graph<NumOp>.
+    ml.rs      the one surface: ML-flavoured (let / enum / struct / juxtaposed stages / match / inject), lowering to Graph<NumOp>.
                The words are built here. sort/dedup/group over sort_by, hash_group, slices and head
                are written in corgi, as source grafted in (`word`); all/any over a written tuple and the
                checked ops try_get/try_gather/try_zip/try_chunk (check, branch, lossy op on lane 0) are
@@ -506,7 +506,7 @@ the per-batch linear/expression engine; DD keeps Join/Reduce/Arrange/iteration. 
 - **Recursion / μ-types** — arbitrary-depth JSON; needs a recursive-column construct, and a
   length-carrying `Unit` for `null` / `Option` None.
 - **JSONL / Extern** — `split`/`parse_int` landed as the `text` bucket (typed, not `Op::Extern`); `parse_json` remains open and still wants `Extern` or recursion (μ-types below).
-- **Named declarations — enum half DONE; struct half deliberately skipped.**
+- **Named declarations — enums and structs DONE.**
   `enum Name = V0 | V1 in …` is a parse-time table (variant-name → (tag, arity)); names erase at parse and the core stays positional.
   Two enums may declare the same variant name; a use of it then names its enum, `Foo::Bar` (nothing is typed while parsing, so the
   name must pick the tag by itself), and an unqualified use of a shared name is a parse error that lists the choices.
@@ -517,9 +517,13 @@ the per-batch linear/expression engine; DD keeps Join/Reduce/Arrange/iteration. 
   naming an earlier enum; no recursion (μ-types are the backlog item below). There is no `⊥`: every Sum lane, in values and in shapes,
   is concrete, so `shape::join` is gone and every merge (`Unwrap`/`Select`/`Find`/`Append`/fold state) is an equality check.
   Companions landed with it: lambda parameters take `let`-style tuple patterns (`map ((lo, hi) -> …)`), and constant operands are literals (`(x, 1) sub`; the core's `And`/`Shr`/`Gt` immediate kernels are ops with a parameter, `x shr 3`; `shr` later retired for `shr_b64` and `div`).
-  Field-name projection (`s.a`) and record literals stay OUT: parse-time resolution would need globally-unique field names (a misapplied name silently projects the wrong index) or typed resolution, and destructuring covers the corpus without either.
-  A host declares enums once for many programs with `Scope::declare("enum Size = Small int | Big (int, int)")`; each program parsed in
-  the scope uses them as if it had declared them. Enum names are unique across the scope and its programs; variant names may be shared.
+  Structs (`struct Msg = { id: int, author: Person } in …`) are the product half: `Msg` in a shape is the tuple of its fields in declared order, and the names erase at parse.
+  A field name resolves only through a struct the text names, never globally: `.f` reads a value known to be a struct (a name bound by an ascribed or struct pattern, an ascription stage, or a field declared as a struct), so two structs may each have an `id`.
+  `Msg { id = i, author }` builds the tuple and checks it is the struct (a check `compile` removes), and `Msg { id, .. }` takes one apart.
+  A named program compiles to the graph of its positional one.
+  What it does not catch: two structs of one shape with fields in different orders, where an ascription of the wrong one reads the wrong position, as an enum matched with another's arms does.
+  A host declares enums and structs once for many programs with `Scope::declare("enum Size = Small int | Big (int, int)")`; each program parsed in
+  the scope uses them as if it had declared them, and `Scope::fields` lists a struct's fields. Type names are unique across the scope and its programs; variant names may be shared.
   Mechanical closure capture (free vars threaded via `CapList`/`CapSum`) remains the open companion pass.
   Programs/28 exercises the whole bundle and the sum-heavy programs (09, 11, 18, 19, 23–25) use the named style; the numeric `inject tag arity` form is gone (a sum is only built from a declaration).
 
