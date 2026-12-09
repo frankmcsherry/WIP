@@ -1105,7 +1105,8 @@ mod sort_random {
 
     /// Lists of leaves at each storage: empty, short and long rows, many of them prefixes of one
     /// random row, some with another element after, from a few values so that rows tie.
-    fn lists(h: &mut Heap, r: &mut Rng, e: &Sh, n: usize) -> V {
+    /// With `wide`, byte elements are held as `i64`, at the same values.
+    fn lists(h: &mut Heap, r: &mut Rng, e: &Sh, n: usize, wide: bool) -> V {
         let base: Vec<u64> = (0..300).map(|_| r.below(3)).collect();
         let (mut ends, mut elems) = (Vec::with_capacity(n), Vec::new());
         for _ in 0..n {
@@ -1121,6 +1122,7 @@ mod sort_random {
         }
         let leaf = match e {
             Sh::Int => ColData::i64(elems.iter().map(|&x| x as i64 - 1).collect()),
+            Sh::Byte if wide => ColData::i64(elems.iter().map(|&x| x as i64).collect()),
             Sh::Byte => ColData::u8(elems.iter().map(|&x| x as u8).collect()),
             _ => ColData::f64(elems.iter().map(|&x| [-0.5, 0.0, 1.5][x as usize]).collect()),
         };
@@ -1130,29 +1132,33 @@ mod sort_random {
 
     /// The survey and the merge of rows holding lists of leaves, which compare a row's elements
     /// as one slice: alone, beside an integer on either side, and two lists; read through routes
-    /// and flat.
+    /// and flat; and with bytes on one side against the same values as `i64` on the other.
     #[test]
     fn merge_lists_of_leaves_against_reference() {
         use crate::arrange::{self, GroupRun};
         use crate::flat::{bridge::to_corgi, kernels::order::Run};
         use std::num::NonZeroUsize;
         let mut r = Rng(0x5eed_1157_0f1e_af00);
-        for case in 0..300 {
+        for case in 0..400 {
             let e = [Sh::Int, Sh::Byte, Sh::Float][case % 3].clone();
+            let mixed = matches!(e, Sh::Byte) && (case / 48) % 2 == 1;
             let mut h = Heap::new();
             let n = r.below(160) as usize;
             let small = |h: &mut Heap, r: &mut Rng, n| h.leaf(ColData::i64((0..n).map(|_| r.below(3) as i64).collect()));
-            let pool = match (case / 3) % 4 {
-                0 => lists(&mut h, &mut r, &e, n),
-                1 => { let (l, i) = (lists(&mut h, &mut r, &e, n), small(&mut h, &mut r, n)); h.prod([l, i]) }
-                2 => { let (i, l) = (small(&mut h, &mut r, n), lists(&mut h, &mut r, &e, n)); h.prod([i, l]) }
-                _ => { let (l, m) = (lists(&mut h, &mut r, &e, n), lists(&mut h, &mut r, &e, n)); h.prod([l, m]) }
+            let pool = |h: &mut Heap, r: &mut Rng, wide| match (case / 3) % 4 {
+                0 => lists(h, r, &e, n, wide),
+                1 => { let (l, i) = (lists(h, r, &e, n, wide), small(h, r, n)); h.prod([l, i]) }
+                2 => { let (i, l) = (small(h, r, n), lists(h, r, &e, n, wide)); h.prod([i, l]) }
+                _ => { let (l, m) = (lists(h, r, &e, n, wide), lists(h, r, &e, n, wide)); h.prod([l, m]) }
             };
-            // Each side some rows of the pool, so the sides share rows; sorted, then its distinct rows.
-            let mut side = |h: &mut Heap| {
+            // Mixed, the second side's pool is the first's with its bytes held as `i64`.
+            let seed = r.0;
+            let pools = [pool(&mut h, &mut r, false), pool(&mut h, &mut Rng(seed), mixed)];
+            // Each side some rows of its pool, so the sides share rows; sorted, then its distinct rows.
+            let mut side = |h: &mut Heap, pool: &V| {
                 let k = if n == 0 { 0 } else { r.below(n as u64 + 1) as usize };
                 let picks: Vec<usize> = (0..k).map(|_| r.below(n as u64) as usize).collect();
-                let v = h.gather_rows(&pool, &picks);
+                let v = h.gather_rows(pool, &picks);
                 let (perm, starts) = h.sort_rows(&v, Ends::Col(&[k as i64]));
                 let sorted = h.gather_rows(&v, &perm);
                 let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
@@ -1161,8 +1167,8 @@ mod sort_random {
                 let diff = h.leaf(ColData::i64((0..unique.len()).map(|_| [-1, 1, i64::MIN, 3][r.below(4) as usize]).collect()));
                 (sorted, rows, diff)
             };
-            let ((x, a, da), (y, b, db)) = (side(&mut h), side(&mut h));
-            let what = format!("case {case} {e:?}");
+            let ((x, a, da), (y, b, db)) = (side(&mut h, &pools[0]), side(&mut h, &pools[1]));
+            let what = format!("case {case} {e:?} mixed {mixed}");
             let (cx, cy) = (to_corgi(&mut h, &x), to_corgi(&mut h, &y));
             let expected: Vec<_> = arrange::survey_groups(&cx, &cy).into_iter().map(|g| match g {
                 GroupRun::A(a, b) => Run::A(a, b), GroupRun::B(a, b) => Run::B(a, b),

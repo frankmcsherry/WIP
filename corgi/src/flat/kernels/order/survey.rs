@@ -440,10 +440,11 @@ impl Heap<'_> {
         }
     }
 
-    /// Lists whose elements are leaves at one slice storage, read at the named rows through
-    /// `pa` and `pb`: each row is the slice of its elements (a miss the empty list), in corgi's
-    /// order, element by element and a proper prefix first. False, with `items` untouched, for
-    /// lists of anything else, or of leaves at two storages or affine.
+    /// Lists whose elements are leaves at one slice storage, or integers as bytes on one side and
+    /// as `i64` on the other, read at the named rows through `pa` and `pb`: each row is the slice
+    /// of its elements (a miss the empty list), in corgi's order, element by element and a proper
+    /// prefix first. False, with `items` untouched, for lists of anything else, or of leaves that
+    /// are affine or at other pairs of storages.
     fn survey_slices(&self, (ea, ex, pa): (usize, Ends, &Path), (eb, ey, pb): (usize, Ends, &Path), items: &mut Items) -> bool {
         let leaf = |e: usize| match self.hdrs[e].kind {
             NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)),
@@ -453,12 +454,14 @@ impl Heap<'_> {
         let (sa, sb) = (ex.bounds(), ey.bounds());
         // At the top the named rows are the lists' rows, read with no path.
         let top = pa.is_top() && pb.is_top();
+        // `$ka` and `$kb` each side's row key, one type, which compares the two sides' rows.
         macro_rules! slices {
-            ($a:expr, $b:expr, $key:expr) => {
+            ($a:expr, $b:expr, $key:expr) => { slices!($a, $b, $key, $key) };
+            ($a:expr, $b:expr, $ka:expr, $kb:expr) => {
                 if top {
-                    merge(|j| $key(row($a, sa, j)), |j| $key(row($b, sb, j)), items)
+                    merge(|j| $ka(row($a, sa, j)), |j| $kb(row($b, sb, j)), items)
                 } else {
-                    merge(|j| $key(row($a, sa, pa.at(j))), |j| $key(row($b, sb, pb.at(j))), items)
+                    merge(|j| $ka(row($a, sa, pa.at(j))), |j| $kb(row($b, sb, pb.at(j))), items)
                 }
             };
         }
@@ -466,6 +469,8 @@ impl Heap<'_> {
             (ColRef::I64(a), ColRef::I64(b)) => slices!(a, b, |s| s),
             (ColRef::U8(a), ColRef::U8(b)) => slices!(a, b, |s| s),
             (ColRef::F64(a), ColRef::F64(b)) => slices!(a, b, Floats),
+            (ColRef::U8(a), ColRef::I64(b)) => slices!(a, b, Ints::Bytes, Ints::Words),
+            (ColRef::I64(a), ColRef::U8(b)) => slices!(a, b, Ints::Words, Ints::Bytes),
             _ => return false,
         }
         true
@@ -478,6 +483,29 @@ fn row<'s, T>(elems: &'s [T], ends: Bounds, r: usize) -> &'s [T] {
     let (a, z) = ends.span(r);
     &elems[a..z]
 }
+
+/// A row of integers held as bytes or as `i64`, in corgi's order: a row of bytes against a row of
+/// words compares element by element, each byte read as an integer, nothing widened ahead.
+#[derive(Clone, Copy)]
+enum Ints<'s> { Bytes(&'s [u8]), Words(&'s [i64]) }
+
+impl Ord for Ints<'_> {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (*self, *o) {
+            (Ints::Bytes(a), Ints::Bytes(b)) => a.cmp(b),
+            (Ints::Words(a), Ints::Words(b)) => a.cmp(b),
+            (Ints::Bytes(a), Ints::Words(b)) => a.iter().map(|&x| i64::from(x)).cmp(b.iter().copied()),
+            (Ints::Words(a), Ints::Bytes(b)) => a.iter().copied().cmp(b.iter().map(|&x| i64::from(x))),
+        }
+    }
+}
+impl PartialOrd for Ints<'_> {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) }
+}
+impl PartialEq for Ints<'_> {
+    fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal }
+}
+impl Eq for Ints<'_> {}
 
 /// A row of floats in corgi's order: element by element by the floats' order key, a proper
 /// prefix first.
