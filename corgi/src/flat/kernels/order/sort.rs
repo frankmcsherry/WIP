@@ -379,18 +379,6 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Whether node `n` holds one value only, so its rows are all equal: a leaf with no
-    /// column, a unit, or a product of such fields.
-    fn one_value(&mut self, n: usize) -> bool {
-        match self.hdrs[n].kind {
-            // A route's rows, and its misses (the defaults), are values of its base's type.
-            NodeKind::Select { base, .. } => self.one_value(base),
-            NodeKind::Leaf { col, .. } => col == NONE,
-            NodeKind::Prod { start, n: k } => (start..start + k).all(|j| { let kid = self.kids[j]; self.one_value(kid) }),
-            _ => false,
-        }
-    }
-
     /// Sort node `n` within the runs `runs` of these positions, the entry `i` at a position
     /// reading row `row(i)` of `n`. Hands `n` only the positions of `runs`, so everything here
     /// is sized by them, not by `n`. Returns the runs left tied.

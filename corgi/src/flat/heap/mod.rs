@@ -704,6 +704,28 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Whether node `n` holds one value only, so its rows are all equal: a leaf with no
+    /// column, a unit, or a product of such fields.
+    pub(crate) fn one_value(&self, n: usize) -> bool {
+        match self.hdrs[n].kind {
+            // A route's rows, and its misses (the defaults), are values of its base's type.
+            NodeKind::Select { base, .. } => self.one_value(base),
+            NodeKind::Leaf { col, .. } => col == NONE,
+            NodeKind::Prod { start, n: k } => (start..start + k).all(|j| self.one_value(self.kids[j])),
+            _ => false,
+        }
+    }
+
+    /// Whether node `n`'s rows can hold a list, so that a row has no bound on its size.
+    pub(crate) fn holds_list(&self, n: usize) -> bool {
+        match self.hdrs[n].kind {
+            NodeKind::Leaf { .. } => false,
+            NodeKind::List { .. } => true,
+            NodeKind::Prod { start, n: k } | NodeKind::Sum { start, n: k, .. } => (0..k).any(|i| self.holds_list(self.kids[start + i])),
+            NodeKind::Select { base, .. } => self.holds_list(base),
+        }
+    }
+
     /// A sum's tag and lane offset for every row, as columns.
     pub fn tag_columns(&self, n: usize) -> (Vec<usize>, Vec<usize>) {
         let rows = self.hdrs[n].rows;

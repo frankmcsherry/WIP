@@ -82,6 +82,46 @@ impl<T> Grouped<T> {
     pub fn lane(&self, l: usize) -> &[T] { &self.items[self.starts[l]..self.starts[l + 1]] }
 }
 
+/// Pairs of list rows compared a window of element positions at a time, as `signs` and
+/// `pairs_differ` read lists whose elements are not leaves. Each round hands `compare` the element
+/// pairs at positions `p .. p + w` of every live pair (spans from `spans(k)`), with the pair each
+/// belongs to, in one call; `goes_on(k, ended)` then keeps or drops pair `k`, `ended` if its shorter
+/// row ended in the window. With `doubling`, `w` doubles each round, so calls follow the log of the
+/// longest shared prefix and reads at most twice the elements compared; an element that holds a
+/// list can be any size, so a window past the first difference could read without bound.
+pub(crate) fn by_windows<S: ?Sized>(state: &mut S, spans: impl Fn(usize) -> ((usize, usize), (usize, usize)), live: Vec<usize>, doubling: bool,
+                                    mut compare: impl FnMut(&mut S, &[usize], &[usize], &[usize]),
+                                    goes_on: impl Fn(&mut S, usize, bool) -> bool) {
+    // Each live pair as its two starts and its shorter length, read once.
+    let mut live: Vec<(usize, usize, usize, usize)> = live.into_iter().map(|k| { let ((a0, a1), (b0, b1)) = spans(k); (k, a0, b0, (a1 - a0).min(b1 - b0)) }).collect();
+    let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut p, mut w) = (0, 1);
+    while !live.is_empty() {
+        // Written in place, each pair's run of positions as one loop the compiler can widen.
+        let total = live.iter().map(|&(_, _, _, len)| len.min(p + w).saturating_sub(p)).sum();
+        owner.resize(total, 0);
+        pa.resize(total, 0);
+        pb.resize(total, 0);
+        let mut at = 0;
+        for &(k, a0, b0, len) in &live {
+            let m = len.min(p + w).saturating_sub(p);
+            for q in 0..m { owner[at + q] = k; pa[at + q] = a0 + p + q; pb[at + q] = b0 + p + q; }
+            at += m;
+        }
+        if total > 0 { compare(state, &owner, &pa, &pb); }
+        // Without a branch on the data: each pair is kept or dropped by a comparison.
+        let mut kept = 0;
+        for i in 0..live.len() {
+            let pair = live[i];
+            live[kept] = pair;
+            kept += goes_on(state, pair.0, pair.3 <= p + w) as usize;
+        }
+        live.truncate(kept);
+        p += w;
+        if doubling { w *= 2; }
+    }
+}
+
 /// `xs` split by `go`, each part in order: those for which it holds, and the others.
 pub(crate) fn parted<T: Copy>(xs: &[T], go: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
     let (mut yes, mut no) = (xs.to_vec(), xs.to_vec());

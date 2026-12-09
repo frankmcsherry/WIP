@@ -183,17 +183,15 @@ impl<'a> Heap<'a> {
             return;
         }
         // Rows of anything else: lengths, then position by position over the pairs still
-        // equal.
+        // equal, in windows of positions (`by_windows`, as `signs` reads them).
         for (k, dk) in d.iter_mut().enumerate() { *dk |= (len(a(k)) != len(b(k))) as u8; }
-        let mut live: Vec<usize> = crate::flat::kernels::where_kept(d.len(), |k| (d[k] == 0) & (len(a(k)) > 0));
-        let mut p = 0;
-        while !live.is_empty() {
-            let (pa, pb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (span(a(k)).0 + p, span(b(k)).0 + p)).unzip();
-            let mut sub = vec![0u8; live.len()];
-            self.pairs_differ(elems, Pairs::Explicit(&pa, &pb), &mut sub);
-            for (&k, s) in live.iter().zip(&sub) { d[k] |= s; }
-            p += 1;
-            live = crate::flat::kernels::kept(&live, |&k| (d[k] == 0) & (len(a(k)) > p));
-        }
+        // Elements of one value decide nothing: the lengths were all there was to compare.
+        if self.one_value(elems) { return; }
+        let live = crate::flat::kernels::where_kept(d.len(), |k| (d[k] == 0) & (len(a(k)) > 0));
+        crate::flat::kernels::by_windows(d, |k| (span(a(k)), span(b(k))), live, !self.holds_list(elems), |d, owner, pa, pb| {
+            let mut sub = vec![0u8; owner.len()];
+            self.pairs_differ(elems, Pairs::Explicit(pa, pb), &mut sub);
+            for (&k, s) in owner.iter().zip(&sub) { d[k] |= s; }
+        }, |d, k, ended| (d[k] == 0) & !ended);
     }
 }

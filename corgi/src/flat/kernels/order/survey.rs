@@ -406,6 +406,9 @@ impl Heap<'_> {
                         return self.survey_level(ea, eb, &pa, &pb, items),
                     _ => {}
                 }
+                // Elements of one value decide nothing: rows order by their lengths (a miss is empty).
+                let len = |ends: Ends, row| { let (a, z) = ends.span(row); z - a };
+                if self.one_value(ea) { return merge(|j| len(ex, pa.at(j)), |j| len(ey, pb.at(j)), items); }
                 // Lists of leaves compare a row's elements as one slice, in one merge, rather than
                 // in a round per element position.
                 if self.survey_slices((ea, ex, &pa), (eb, ey, &pb), items) { return; }
@@ -425,8 +428,7 @@ impl Heap<'_> {
                         descend(group);
                     } else {
                         // Rows that end here come first in their class, and are equal to each other.
-                        let live = |ends: Ends, row| { let (a, z) = ends.span(row); z - a > p };
-                        merge(|j| live(ex, pa.at(j)), |j| live(ey, pb.at(j)), group);
+                        merge(|j| len(ex, pa.at(j)) > p, |j| len(ey, pb.at(j)) > p, group);
                         let starts: Vec<_> = group.intersection().map(|(a, _)| a.0).collect();
                         let lanes: Vec<_> = self.spans_of(x, &pa.map(&starts)).into_iter()
                             .map(|(a, z)| if z - a > p { 0 } else { MISS }).collect();
