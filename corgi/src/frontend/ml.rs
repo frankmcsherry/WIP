@@ -12,10 +12,13 @@
 //!
 //!   expr   = 'let' pat '=' expr 'in' expr
 //!          | 'enum' IDENT '=' IDENT shape? ('|' IDENT shape?)* 'in' expr  -- a compile-time table; names ERASE here
+//!          | 'type' IDENT '=' shape 'in' expr                       -- an alias, erased
+//!          | 'struct' IDENT '=' '{' IDENT ':' shape (',' IDENT ':' shape)* '}' 'in' expr  -- a tuple with named fields, erased
 //!          | pipe
 //!   shape  = 'int' | 'float' | '()' | '(' shape (',' shape)* ')' | 'List' '(' shape ')' | ENUM
 //!          | '_'                                       -- a hole: any shape (not in a declaration)
-//!   pat    = (IDENT | '_' | '(' (pat (',' pat)*)? ')') (':' shape)?   -- irrefutable: names, wildcards, tuples
+//!   pat    = (IDENT | '_' | '(' (pat (',' pat)*)? ')' | STRUCT '{' field (',' field)* (',' '..')? '}') (':' shape)?
+//!   field  = IDENT ('=' pat)?                          -- `f` is short for `f = f`; `..` stands for the fields not named
 //!   pipe   = atom apply*                               -- juxtaposition; chain ends before `in`
 //!   apply  = 'map' '(' lambda ')'
 //!          | ('fold' | 'scan') '(' lambda ')'                 -- (seed, list); lambda is (acc, x)
@@ -26,6 +29,7 @@
 //!          | 'split' STR                                    -- delimiter as a one-byte string
 //!          | 'call' IDENT                                   -- a word the host bound in the `Scope`
 //!          | '.' NUM                                        -- projection
+//!          | '.' IDENT                                      -- a field of a value known to be a struct
 //!          | ':' shape                                      -- ascription: the value has this shape
 //!          | IDENT NUM?
 //!   tag    = NUM | VARIANT                              -- a variant name resolves to its tag
@@ -33,6 +37,7 @@
 //!   lambda = pat '->' expr                              -- a tuple pattern destructures the parameter
 //!   atom   = '(' (expr (',' expr)*)? ')' | IDENT | LIT | STR   -- 'input' is the root; '(' … ')' is a tuple
 //!          | '[' (const (',' const)*)? ']'              -- a list literal: one constant list
+//!          | STRUCT '{' IDENT ('=' expr)? (',' IDENT ('=' expr)?)* '}'  -- every field once, in any order
 //!   const  = (NUM | LIT | STR | '(' (const (',' const)*)? ')' | '[' (const (',' const)*)? ']') (':' shape)?
 //!   LIT    = '-'? DIGITS                                        -- an Int
 //!          | '-'? DIGITS ('.' DIGITS)? (('e'|'E') [+-]? DIGITS)?  -- a Float, with a fraction or exponent
@@ -67,6 +72,17 @@
 //! nothing; the one place it gives a shape instead of checking one is the empty list, which has
 //! none of its own.
 //!
+//! A struct is a tuple whose fields have names, as an enum is a sum whose lanes have names, and
+//! its names erase at parse in the same way. `Name` in a shape is the tuple of its fields' shapes,
+//! in declared order, which is also the order rows sort in. A field name means something only
+//! through a struct the text names: `.f` reads field `f` of a value known to be one, that is a
+//! name bound by an ascribed pattern (`m : Message -> m.creator`, `let m : Message = …`), an
+//! ascription stage (`x : Message .creator`), a field declared as a struct (`m.author.name`), or a
+//! name bound by a struct pattern. Field names belong to their struct, so two structs may each
+//! have an `id`. `Name { f = e, … }` builds the tuple and checks it is the struct (the check an
+//! ascription makes, which `compile` removes), and `Name { f, g = p, .. }` takes one apart. So a
+//! program with names is the graph its positional version is.
+//!
 //! A program is parsed in a `Scope` (`parse_ml_in`; `parse_ml` is the empty one): names the host
 //! binds, as it binds `input`. `x call name` grafts the graph the host bound to `name` with `x` as
 //! its input — a host kernel is a graph of one node, and a word may also be written in corgi — and
@@ -79,6 +95,7 @@
 //!       enum Opt = None () | Some int in xs inject Some  -- tag xs into Some; None is an empty unit lane
 //!       enum Option = None () | Some in (3 inject Some, "dog" inject Some)  -- Some takes its payload's shape
 //!       type Text = List(int) in let x : Text = input in x  -- an erased shape alias
+//!       struct Hand = { id: int, bid: int } in input map (h : Hand -> h.bid)  -- `.1`, by name
 
 use super::{resolve, retired, str_value, takes_num};
 use crate::graph::{Builder, Graph, Node, NodeKind};
@@ -103,6 +120,8 @@ enum Tok {
     Colon, // : — before a shape, in an ascription
     LBracket, // [ — a list literal
     RBracket, // ]
+    LBrace, // { — a struct's fields
+    RBrace, // }
     Ident(String),
     Num(u64),   // a non-negative integer: an op's parameter (`chunk 3`, `branch 2`), or an Int
     Lit(Value), // a constant no parameter can be: a negative Int (`-3`) or a Float (`0.7`)
@@ -180,6 +199,14 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
             ']' => {
                 i += 1;
                 Tok::RBracket
+            }
+            '{' => {
+                i += 1;
+                Tok::LBrace
+            }
+            '}' => {
+                i += 1;
+                Tok::RBrace
             }
             '"' => {
                 i += 1; // opening quote
@@ -280,7 +307,7 @@ enum Pat {
     Name(String),
     Wild,
     Tuple(Vec<Pat>),
-    Typed(Box<Pat>, Pattern), // `p : S`: the pattern, and what it and its ascription want together
+    Typed(Box<Pat>, Pattern, Option<String>), // `p : S`: the pattern, what it and its ascription want together, and S if a struct
 }
 
 enum Apply {
@@ -294,7 +321,7 @@ enum Apply {
     Match(Vec<(usize, Pat, E)>), // arms (tag, binding, body) -> MapSum + Unwrap
     Inject(usize, Vec<Option<Shape>>), // tag + the declared lane shapes (the filled one may be open) -> Op::Inject
     Call(Graph<NumOp>), // `call name`: the graph the scope binds to `name`, grafted onto the value
-    Check(Pattern), // `: S`: the value has this shape (`_` a hole); typing fails otherwise
+    Check(Pattern, Option<String>), // `: S`: the value has this shape (`_` a hole); typing fails otherwise. S if a struct
 }
 
 /// a constant in a list literal, before the literal's shape is known: an empty list's element
@@ -316,14 +343,16 @@ enum E {
 
 // ----- parser ------------------------------------------------------------
 
-/// The `enum` declarations: compile-time tables, so names resolve at parse and erase from the AST,
-/// and the core stays positional. Two enums may declare the same variant name; a use of a shared
-/// name says which enum it means, `Foo::Bar`, as nothing is typed while parsing.
+/// The `enum`, `type` and `struct` declarations: compile-time tables, so names resolve at parse
+/// and erase from the AST, and the core stays positional. Two enums may declare the same variant
+/// name; a use of a shared name says which enum it means, `Foo::Bar`, as nothing is typed while
+/// parsing. A field name is always read through its struct, so structs need no such rule.
 #[derive(Clone, Default)]
 struct Enums {
     decls: HashMap<String, Vec<(String, Option<Shape>)>>, // enum -> its variants and payload shapes (if declared), in tag order
     owners: HashMap<String, Vec<String>>,                 // variant -> the enums declaring it, in order
     aliases: HashMap<String, Shape>,                      // alias -> its erased shape
+    structs: HashMap<String, Vec<(String, Pattern, Option<String>)>>, // struct -> its fields, their shapes, and the struct each is, if one
 }
 
 /// A name the shape grammar reads before any declaration (`shape_pattern`), so a declared enum
@@ -337,11 +366,17 @@ fn built_in_free(name: &str) -> Result<(), String> {
 }
 
 impl Enums {
-    fn declare(&mut self, name: String, vs: Vec<(String, Option<Shape>)>) -> Result<(), String> {
-        built_in_free(&name)?;
-        if self.decls.contains_key(&name) || self.aliases.contains_key(&name) {
-            return Err(format!("duplicate enum '{name}'"));
+    /// whether `name` may be declared: it is not built in, and no enum, alias or struct has it.
+    fn fresh(&self, name: &str) -> Result<(), String> {
+        built_in_free(name)?;
+        if self.decls.contains_key(name) || self.aliases.contains_key(name) || self.structs.contains_key(name) {
+            return Err(format!("duplicate type '{name}'"));
         }
+        Ok(())
+    }
+
+    fn declare(&mut self, name: String, vs: Vec<(String, Option<Shape>)>) -> Result<(), String> {
+        self.fresh(&name)?;
         for (k, (v, _)) in vs.iter().enumerate() {
             if vs[..k].iter().any(|(w, _)| w == v) {
                 return Err(format!("enum '{name}' declares '{v}' twice"));
@@ -374,8 +409,20 @@ impl Enums {
     /// A named shape as a pattern. An enum variant without a payload shape is a hole.
     fn pattern(&self, e: &str) -> Result<Pattern, String> {
         if let Some(shape) = self.aliases.get(e) { return Ok(Pattern::from(shape)); }
+        if let Some(fs) = self.structs.get(e) { return Ok(Pattern::Tuple(fs.iter().map(|(_, p, _)| p.clone()).collect())); }
         let vs = self.decls.get(e).ok_or_else(|| format!("unknown enum '{e}'"))?;
         Ok(Pattern::Sum(vs.iter().map(|(_, s)| s.as_ref().map_or(Pattern::Any, Pattern::from)).collect()))
+    }
+
+    /// field `f` of struct `s`: its position.
+    fn field(&self, s: &str, f: &str) -> Result<usize, String> {
+        let fs = self.structs.get(s).ok_or_else(|| format!("unknown struct '{s}'"))?;
+        fs.iter().position(|(g, _, _)| g == f).ok_or_else(|| format!("struct '{s}' has no field '{f}'"))
+    }
+
+    /// the struct that field `i` of struct `s` is declared as, if `s` is a struct and the field one.
+    fn field_struct(&self, s: Option<&str>, i: usize) -> Option<String> {
+        self.structs.get(s?)?.get(i)?.2.clone()
     }
 
     /// the lane shapes of enum `e` for an `inject` into lane `tag`: that lane's as declared, if it
@@ -403,6 +450,7 @@ struct P<'a> {
     seen: std::cell::Cell<usize>, // the last token looked at, where a parse error is reported
     enums: Enums,                             // the scope's, and then the program's own
     words: &'a HashMap<String, Graph<NumOp>>, // the scope's words, which `call` reaches
+    named: Vec<(String, Option<String>)>,     // the names in scope, innermost last, and the struct each is known to be
 }
 
 impl<'a> P<'a> {
@@ -421,6 +469,7 @@ impl<'a> P<'a> {
             seen: std::cell::Cell::new(0),
             enums: scope.enums.clone(),
             words: &scope.words,
+            named: Vec::new(),
         })
     }
 
@@ -477,10 +526,13 @@ impl<'a> P<'a> {
             self.eat(&Tok::Eq)?;
             let bound = self.expr()?;
             self.kw_in()?;
+            let mark = self.named.len();
+            self.bind_names(&pat, self.struct_of(&bound));
             let body = self.expr()?;
+            self.named.truncate(mark);
             Ok(E::Let(pat, Box::new(bound), Box::new(body)))
-        } else if self.is_kw("enum") || self.is_kw("type") {
-            // An enum or alias declaration fills
+        } else if self.is_kw("enum") || self.is_kw("type") || self.is_kw("struct") {
+            // An enum, alias or struct declaration fills
             // the tables and parses on into the body, leaving no AST node behind.
             self.declaration()?;
             self.kw_in()?;
@@ -492,13 +544,11 @@ impl<'a> P<'a> {
 
     /// An alias names a fully resolved shape; like enums, it can use earlier declarations.
     fn declaration(&mut self) -> Result<(), String> {
+        if self.is_kw("struct") { return self.struct_decl(); }
         if !self.is_kw("type") { return self.enum_decl(); }
         self.bump();
         let name = self.ident()?;
-        built_in_free(&name)?;
-        if self.enums.decls.contains_key(&name) || self.enums.aliases.contains_key(&name) {
-            return Err(format!("duplicate type '{name}'"));
-        }
+        self.enums.fresh(&name)?;
         self.eat(&Tok::Eq)?;
         let shape = self.shape()?;
         self.enums.aliases.insert(name, shape);
@@ -524,6 +574,66 @@ impl<'a> P<'a> {
         self.enums.declare(name, vs)
     }
 
+    /// `struct Name = { f: shape, … }`, into the tables: at least one field, each named once. A
+    /// field's shape may have holes, as an ascription's may (an enum variant with no payload).
+    fn struct_decl(&mut self) -> Result<(), String> {
+        self.bump();
+        let name = self.ident()?;
+        self.enums.fresh(&name)?;
+        self.eat(&Tok::Eq)?;
+        self.eat(&Tok::LBrace)?;
+        let mut fs: Vec<(String, Pattern, Option<String>)> = Vec::new();
+        loop {
+            let f = self.ident()?;
+            if fs.iter().any(|(g, _, _)| *g == f) {
+                return Err(format!("struct '{name}' declares '{f}' twice"));
+            }
+            self.eat(&Tok::Colon)?;
+            let s = self.struct_ahead();
+            fs.push((f, self.shape_pattern()?, s));
+            if self.peek() != Some(&Tok::Comma) { break; }
+            self.bump();
+        }
+        self.eat(&Tok::RBrace)?;
+        self.enums.structs.insert(name, fs);
+        Ok(())
+    }
+
+    /// the struct a shape about to be read names, when the shape is one by name.
+    fn struct_ahead(&self) -> Option<String> {
+        match self.peek() {
+            Some(Tok::Ident(k)) if self.enums.structs.contains_key(k) => Some(k.clone()),
+            _ => None,
+        }
+    }
+
+    /// the struct `e` is known to be: a name bound to one, an ascription naming one (as a
+    /// construction ends in), or a field declared as one.
+    fn struct_of(&self, e: &E) -> Option<String> {
+        match e {
+            E::Var(x, _) => self.named.iter().rev().find(|(y, _)| y == x)?.1.clone(),
+            E::Pipe(_, Apply::Check(_, s)) => s.clone(),
+            E::Pipe(inner, Apply::Field(i)) => self.enums.field_struct(self.struct_of(inner).as_deref(), *i),
+            _ => None,
+        }
+    }
+
+    /// bring the names `pat` binds into scope, each with the struct it is known to be: its own
+    /// ascription's, or the field of `s` it takes apart.
+    fn bind_names(&mut self, pat: &Pat, s: Option<String>) {
+        match pat {
+            Pat::Name(x) => self.named.push((x.clone(), s)),
+            Pat::Wild => {}
+            Pat::Typed(p, _, t) => self.bind_names(p, t.clone().or(s)),
+            Pat::Tuple(ps) => {
+                for (i, p) in ps.iter().enumerate() {
+                    let t = self.enums.field_struct(s.as_deref(), i);
+                    self.bind_names(p, t);
+                }
+            }
+        }
+    }
+
     /// the source position of token `k` (or of the end of input).
     fn at(&self, k: usize) -> String {
         let offset = self.starts.get(k).copied().unwrap_or(self.source_len);
@@ -539,9 +649,10 @@ impl<'a> P<'a> {
             return Ok(p);
         }
         self.bump();
+        let named = self.struct_ahead();
         let s = self.shape_pattern()?;
         let both = p.pattern().meet(&s).ok_or_else(|| format!("the pattern {} cannot be {s}", p.pattern()))?;
-        Ok(Pat::Typed(Box::new(p), both))
+        Ok(Pat::Typed(Box::new(p), both, named))
     }
 
     /// a pattern without its ascription.
@@ -562,8 +673,45 @@ impl<'a> P<'a> {
             Ok(Pat::Tuple(pats))
         } else {
             let name = self.ident()?;
+            if self.peek() == Some(&Tok::LBrace) { return self.struct_pat(name); }
             Ok(if name == "_" { Pat::Wild } else { Pat::Name(name) })
         }
+    }
+
+    /// `Name { f, g = p, .. }`: struct `Name` taken apart by field names, a tuple pattern in
+    /// declared order, ascribed the struct. Without `..` every field is named.
+    fn struct_pat(&mut self, name: String) -> Result<Pat, String> {
+        let p = Pat::Tuple(self.by_field(&name, Self::pat, |f, _| Pat::Name(f), Some(|| Pat::Wild))?);
+        let both = p.pattern().meet(&self.enums.pattern(&name)?).ok_or_else(|| format!("the pattern {} cannot be {name}", p.pattern()))?;
+        Ok(Pat::Typed(Box::new(p), both, Some(name)))
+    }
+
+    /// the `{ f = x, g, … }` after struct `name`'s name, each field named once: `x` read by
+    /// `item`, a bare `g` (and its position) made by `bare`. Every field is named, unless `rest`
+    /// allows a closing `..`, which stands for the others. The items in declared order.
+    fn by_field<T>(&mut self, name: &str, item: fn(&mut Self) -> Result<T, String>, bare: fn(String, String) -> T, rest: Option<fn() -> T>) -> Result<Vec<T>, String> {
+        let fs: Vec<String> = self.enums.structs.get(name).ok_or_else(|| format!("unknown struct '{name}'"))?.iter().map(|(f, _, _)| f.clone()).collect();
+        self.eat(&Tok::LBrace)?;
+        let (mut items, mut others): (Vec<Option<T>>, Option<fn() -> T>) = (fs.iter().map(|_| None).collect(), None);
+        loop {
+            if rest.is_some() && self.peek() == Some(&Tok::Dot) {
+                self.bump();
+                self.eat(&Tok::Dot)?;
+                others = rest;
+                break;
+            }
+            let at = self.at(self.i);
+            let f = self.ident()?;
+            let i = fs.iter().position(|g| *g == f).ok_or_else(|| format!("struct '{name}' has no field '{f}'"))?;
+            let x = if self.peek() == Some(&Tok::Eq) { self.bump(); item(self)? } else { bare(f.clone(), at) };
+            if items[i].replace(x).is_some() {
+                return Err(format!("{name} {{ … }} names '{f}' twice"));
+            }
+            if self.peek() != Some(&Tok::Comma) { break; }
+            self.bump();
+        }
+        self.eat(&Tok::RBrace)?;
+        items.into_iter().zip(&fs).map(|(x, f)| x.or_else(|| others.map(|o| o())).ok_or_else(|| format!("{name} {{ … }} does not name '{f}'"))).collect()
     }
 
     /// the `in` that closes a `let` or `enum` header (an identifier, not a token, so `eat` can't).
@@ -658,7 +806,7 @@ impl<'a> P<'a> {
         // cannot begin a stage — in particular the `let` body's `in`, the one identifier that can
         // legally follow a complete pipe without being an op.
         while self.starts_apply() {
-            let ap = self.apply()?;
+            let ap = self.apply(&e)?;
             e = E::Pipe(Box::new(e), ap);
         }
         Ok(e)
@@ -674,16 +822,25 @@ impl<'a> P<'a> {
         }
     }
 
-    fn apply(&mut self) -> Result<Apply, String> {
-        // `.N` after any value projects field N.
+    /// the stage after `e`, which `.f` reads to find its struct.
+    fn apply(&mut self, e: &E) -> Result<Apply, String> {
+        // `.N` after any value projects field N; `.f` projects field `f` of a value known to be a struct.
         if let Some(Tok::Dot) = self.peek() {
             self.bump();
+            if let Some(Tok::Ident(_)) = self.peek() {
+                let f = self.ident()?;
+                let s = self.struct_of(e).ok_or_else(|| {
+                    format!("'.{f}' reads a field by name, so the value must be known to be a struct: ascribe it, as in x : Name -> x.{f}, or x : Name .{f}")
+                })?;
+                return Ok(Apply::Field(self.enums.field(&s, &f)?));
+            }
             return Ok(Apply::Field(self.num()? as usize));
         }
         // `: S` after any value checks its shape.
         if let Some(Tok::Colon) = self.peek() {
             self.bump();
-            return Ok(Apply::Check(self.shape_pattern()?));
+            let named = self.struct_ahead();
+            return Ok(Apply::Check(self.shape_pattern()?, named));
         }
         let name = self.ident()?;
         match name.as_str() {
@@ -794,7 +951,10 @@ impl<'a> P<'a> {
         // `let`: a tuple pattern destructures the parameter.
         let x = self.pat()?;
         self.eat(&Tok::Arrow)?;
+        let mark = self.named.len();
+        self.bind_names(&x, None);
         let body = self.expr()?;
+        self.named.truncate(mark);
         Ok((x, body))
     }
 
@@ -817,7 +977,9 @@ impl<'a> P<'a> {
             }
             Some(Tok::Ident(_)) => {
                 let at = self.at(self.i);
-                Ok(E::Var(self.ident()?, at))
+                let name = self.ident()?;
+                if self.peek() == Some(&Tok::LBrace) { return self.construct(name); }
+                Ok(E::Var(name, at))
             }
             Some(Tok::Lit(_)) => {
                 let Some(Tok::Lit(v)) = self.bump() else { unreachable!() };
@@ -843,6 +1005,13 @@ impl<'a> P<'a> {
             }
             other => Err(format!("expected an expression, found {other:?}")),
         }
+    }
+
+    /// `Name { f = e, g, … }`: the tuple of struct `Name`'s fields in declared order, each given
+    /// once (`g` short for `g = g`), checked to be the struct.
+    fn construct(&mut self, name: String) -> Result<E, String> {
+        let es = self.by_field(&name, Self::expr, E::Var, None)?;
+        Ok(E::Pipe(Box::new(E::Tuple(es)), Apply::Check(self.enums.pattern(&name)?, Some(name))))
     }
 
     /// a constant in a list literal, perhaps ascribed: a number, a string, `()`, or a tuple or
@@ -923,7 +1092,7 @@ fn bind_fields(pat: &Pat, id: usize, env: &mut Env, b: &mut Builder<NumOp>) {
             env.insert(x.clone(), id);
         }
         Pat::Wild => {}
-        Pat::Typed(p, _) => bind_fields(p, id, env, b),
+        Pat::Typed(p, _, _) => bind_fields(p, id, env, b),
         Pat::Tuple(pats) => {
             for (i, sub) in pats.iter().enumerate() {
                 let fid = b.add(Op::Field(i), vec![id]);
@@ -940,7 +1109,7 @@ impl Pat {
         match self {
             Pat::Name(_) | Pat::Wild => Pattern::Any,
             Pat::Tuple(pats) => Pattern::Tuple(pats.iter().map(Pat::pattern).collect()),
-            Pat::Typed(_, p) => p.clone(),
+            Pat::Typed(_, p, _) => p.clone(),
         }
     }
 }
@@ -1127,8 +1296,8 @@ fn lower(e: &E, env: &Env, b: &mut Builder<NumOp>) -> Result<usize, String> {
                 }
                 Apply::Inject(tag, shapes) => Ok(b.add(Op::Inject(*tag, shapes.clone()), vec![id])),
                 Apply::Call(g) => Ok(b.graft(g, id)),
-                Apply::Check(Pattern::Any) => Ok(id),
-                Apply::Check(p) => Ok(b.add(Op::Pattern(p.clone()), vec![id])),
+                Apply::Check(Pattern::Any, _) => Ok(id),
+                Apply::Check(p, _) => Ok(b.add(Op::Pattern(p.clone()), vec![id])),
             }
         }
     }
@@ -1319,8 +1488,8 @@ impl Scope {
         Ok(())
     }
 
-    /// Declare an enum (`enum Name = V0 shape? | …`) or alias (`type Name = shape`) for every
-    /// program parsed in this scope, without the `in`. Type names are unique across the scope and every
+    /// Declare an enum (`enum Name = V0 shape? | …`), alias (`type Name = shape`) or struct
+    /// (`struct Name = { f: shape, … }`) for every program parsed in this scope, without the `in`. Type names are unique across the scope and every
     /// program parsed in it, as within one program; a variant name two enums share is written
     /// `Foo::Bar` where it is used. On an error the scope is unchanged.
     pub fn declare(&mut self, src: &str) -> Result<(), String> {
@@ -1344,6 +1513,11 @@ impl Scope {
     /// tag order.
     pub fn variants(&self, name: &str) -> Option<&[(String, Option<Shape>)]> {
         self.enums.decls.get(name).map(Vec::as_slice)
+    }
+
+    /// Struct `name`'s fields and their shapes (`_` where a shape has a hole), in declared order.
+    pub fn fields(&self, name: &str) -> Option<Vec<(&str, &Pattern)>> {
+        self.enums.structs.get(name).map(|fs| fs.iter().map(|(f, p, _)| (f.as_str(), p)).collect())
     }
 }
 
