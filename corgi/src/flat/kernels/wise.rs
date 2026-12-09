@@ -550,16 +550,6 @@ impl<'a> Heap<'a> {
         })
     }
 
-    /// Whether node `n`'s rows can hold a list, so that a row has no bound on its size.
-    fn holds_list(&self, n: usize) -> bool {
-        match self.hdrs[n].kind {
-            NodeKind::Leaf { .. } => false,
-            NodeKind::List { .. } => true,
-            NodeKind::Prod { start, n: k } | NodeKind::Sum { start, n: k, .. } => (0..k).any(|i| self.holds_list(self.kids[start + i])),
-            NodeKind::Select { base, .. } => self.holds_list(base),
-        }
-    }
-
     /// The structural order of row pairs: for each `k`, the sign of comparing row `ia[k]` of node
     /// `a` with row `ib[k]` of node `b` (`-1`, `0`, `1`). Leaves compare by value (floats by their
     /// keys); products field by field; lists element by element, then by length; sums by tag,
@@ -606,56 +596,28 @@ impl<'a> Heap<'a> {
         // Lists of leaves: each pair of rows compared as two slices.
         let (ra, rb) = (self.ends(a), self.ends(b));
         if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
-        // Lists of anything else: position by position over the pairs still tied, so a
-        // pair is read only up to its first difference. Where an element has a bounded
-        // size (it holds no list), positions go in windows of doubling width (1, 2, 4,
-        // ...), which bounds the calls below by the log of the longest shared prefix and
-        // the elements read by twice those compared. An element that holds a list can be
-        // any size, so a window past the first difference could read without bound:
-        // those go one position at a time.
-        let grow = if self.holds_list(ea) || self.holds_list(eb) { 1 } else { 2 };
         let sa: Vec<(usize, usize)> = ia.iter().map(|&r| ra.span(r)).collect();
         let sb: Vec<(usize, usize)> = ib.iter().map(|&r| rb.span(r)).collect();
+        // Elements of one value decide nothing: rows order by their lengths.
+        if self.one_value(ea) { return sa.iter().zip(&sb).map(|(x, y)| (x.1 - x.0).cmp(&(y.1 - y.0)) as i8).collect(); }
+        // Lists of anything else: position by position over the pairs still tied, so a
+        // pair is read only up to its first difference, in windows of positions
+        // (`by_windows`), doubling where an element has a bounded size (it holds no list).
+        let doubling = !self.holds_list(ea) && !self.holds_list(eb);
         let mut out = vec![0i8; n];
-        let mut live: Vec<usize> = (0..n).collect();
-        let (mut owner, mut pa, mut pb) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut p, mut w) = (0, 1);
-        while !live.is_empty() {
-            // Element pairs at positions `p .. p + w`, up to the shorter row, with the pair
-            // each belongs to.
-            owner.clear();
-            pa.clear();
-            pb.clear();
-            for &k in &live {
-                let ((a0, a1), (b0, b1)) = (sa[k], sb[k]);
-                let m = (a1 - a0).min(b1 - b0).saturating_sub(p).min(w);
-                owner.extend(std::iter::repeat_n(k, m));
-                pa.extend(a0 + p..a0 + p + m);
-                pb.extend(b0 + p..b0 + p + m);
+        crate::flat::kernels::by_windows(&mut out, |k| (sa[k], sb[k]), (0..n).collect(), doubling, |out, owner, pa, pb| {
+            let s = self.signs(ea, eb, pa, pb);
+            // A pair's elements are in position order: its first nonzero sign decides it.
+            for (&k, s) in owner.iter().zip(s) {
+                out[k] = select_unpredictable(out[k] == 0, s, out[k]);
             }
-            if !owner.is_empty() {
-                let s = self.signs(ea, eb, &pa, &pb);
-                // A pair's elements are in position order: its first nonzero sign decides it.
-                for (&k, s) in owner.iter().zip(s) {
-                    out[k] = select_unpredictable(out[k] == 0, s, out[k]);
-                }
-            }
-            // A pair still tied whose shorter row ended in the window is decided by length.
-            // Without a branch on the data: each pair still tied takes its lengths' order if its
-            // shorter row ended, and stays live only if still tied with neither ended.
-            let mut kept = 0;
-            for i in 0..live.len() {
-                let k = live[i];
-                let (la, lb) = (sa[k].1 - sa[k].0, sb[k].1 - sb[k].0);
-                let ended = la.min(lb) <= p + w;
-                out[k] = select_unpredictable(out[k] == 0 && ended, la.cmp(&lb) as i8, out[k]);
-                live[kept] = k;
-                kept += (out[k] == 0 && !ended) as usize;
-            }
-            live.truncate(kept);
-            p += w;
-            w *= grow;
-        }
+        }, |out, k, ended| {
+            // A pair still tied whose shorter row ended in the window is decided by length,
+            // without a branch on the data, and stays live only if still tied with neither ended.
+            let (la, lb) = (sa[k].1 - sa[k].0, sb[k].1 - sb[k].0);
+            out[k] = select_unpredictable(out[k] == 0 && ended, la.cmp(&lb) as i8, out[k]);
+            out[k] == 0 && !ended
+        });
         out
     }
 
