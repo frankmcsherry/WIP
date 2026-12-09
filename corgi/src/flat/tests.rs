@@ -1514,6 +1514,31 @@ mod sort_random {
             }
         }
 
+        /// Sums of 1, 2, 16 and 64 lanes, most of them empty at the larger counts, routed or not:
+        /// `signs` at random pairs, misses among them, and group bounds through a route that misses,
+        /// which compares explicit pairs, against the model.
+        #[test]
+        fn sums_of_many_lanes_compare_and_differ_as_the_model() {
+            let mut r = Rng(0x5eed_1a9e_5000_0001);
+            for case in 0..4000 {
+                let lanes = [1, 2, 16, 64][case % 4];
+                let sh = Sh::Sum((0..lanes).map(|_| if r.below(4) == 0 { shape(&mut r, 2) } else { Sh::Int }).collect());
+                let n = 1 + r.below(120) as usize;
+                let mut h = Heap::new();
+                let v = value(&mut h, &mut r, &sh, n);
+                let w = value(&mut h, &mut r, &sh, n);
+                let m = 1 + r.below(200) as usize;
+                let (ia, ib) = (picks(&mut r, m, n), picks(&mut r, m, n));
+                let expect: Vec<i8> = ia.iter().zip(&ib).map(|(&i, &j)| val(&h, v.id(), i).cmp(&val(&h, w.id(), j)) as i8).collect();
+                assert_eq!(h.signs(v.id(), w.id(), &ia, &ib), expect, "case {case}, {lanes} lanes: signs");
+                // A route over `v` at the picks, misses included: group bounds reads it as explicit pairs.
+                let g = h.gather(&[&v], &vec![0; m], &ia);
+                let mut bounds: Vec<usize> = (1..m).filter(|&i| val(&h, g.id(), i - 1) != val(&h, g.id(), i)).collect();
+                bounds.push(m);
+                assert_eq!(h.group_bounds(&g), bounds, "case {case}, {lanes} lanes: group bounds through a route");
+            }
+        }
+
         /// Gather from one to three sources (routes, storages, misses) against the model, as a copy and
         /// as a route; and hash: equal rows hash equal, whatever their storage or routes.
         #[test]
