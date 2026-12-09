@@ -140,6 +140,7 @@ impl<'a> Heap<'a> {
         let prune = |ties: Ties| -> Ties { let k = limit.unwrap(); crate::flat::kernels::kept(&ties, |&(lo, _)| lo - seg[lo] < k) };
         let keep: Prune = if limit.is_some() { Some(&prune) } else { None };
         let ties = sort::prune(keep, ties);
+        sort::label_runs(&mut labels, &ties);
         let (_, sorted) = self.sort_at(n, None, &mut sort::Order { labels: &mut labels, index: &mut index }, ties, sort::Ask { keep, emit, last: true });
         let starts = (0..m).map(|q| labels[q] as usize == q).collect();
         (index, starts, sorted)
