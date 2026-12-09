@@ -692,3 +692,81 @@ fn compare_with_a_constant_errors_as_the_reference() {
         assert_eq!(corgi::shape_of(&g, shape).unwrap_err(), want, "{src}");
     }
 }
+
+/// A program that names its fields compiles to the graph its positional version does: the names
+/// erase at parse, and the check a construction makes of its struct is one `compile` removes.
+#[test]
+fn struct_names_compile_to_their_positions() {
+    let same = |named: &[&str], positional: &str, input: &Shape| {
+        let named = named.concat();
+        let compile = |src: &str| {
+            let g = parse_ml(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            corgi::compile(g, input).unwrap_or_else(|e| panic!("{src}: {e}"))
+        };
+        assert_eq!(compile(&named).graph(), compile(positional).graph(), "{named}");
+    };
+    let rows = |s: Shape| Shape::List(Box::new(s));
+    let ints = |n: usize| Shape::Prod(vec![Shape::Int; n]);
+    // AoC 2023 day 7: a row of eight fields read for two, through an ascribed parameter, and
+    // through a struct pattern, `..` standing for the fields it does not name.
+    let hand = "struct Hand = { id: int, kind: int, v1: int, v2: int, v3: int, v4: int, v5: int, bid: int } in ";
+    same(&[hand, "input map (h : Hand -> (h.id, h.bid))"], "input map ((id, _, _, _, _, _, _, bid) -> (id, bid))", &rows(ints(8)));
+    same(&[hand, "input map (Hand { bid = b, id, .. } -> (b, id))"], "input map ((id, _, _, _, _, _, _, b) -> (b, id))", &rows(ints(8)));
+    // AoC 2023 day 5: a five-field key built by name, then read by name.
+    let cand = "struct Cand = { stage: int, idx: int, dst: int, src: int, len: int } in ";
+    let pairs = rows(Shape::Prod(vec![ints(2), Shape::Prod(vec![Shape::Int, ints(2)])]));
+    same(&[cand, "input map (((stage, idx), (dst, (src, len))) -> Cand { stage, idx, dst, src, len })"],
+         "input map (((stage, idx), (dst, (src, len))) -> (stage, idx, dst, src, len))", &pairs);
+    same(&[cand, "input map (c : Cand -> ((c.src, c.idx) le, (c.idx, (c.src, c.len) add) lt) all)"],
+         "input map ((_, idx, _, src, len) -> ((src, idx) le, (idx, (src, len) add) lt) all)", &rows(ints(5)));
+    // a field declared as a struct, read through a `let` ascription and through an ascription stage
+    let msg = "struct Person = { name: List(int), age: int } in struct Msg = { id: int, author: Person, kind: int } in ";
+    let row = Shape::Prod(vec![Shape::Int, Shape::Prod(vec![Shape::List(Box::new(Shape::Int)), Shape::Int]), Shape::Int]);
+    same(&[msg, "let m : Msg = input in (m.author.age, m.id)"], "let (id, (_, age), _) = input in (age, id)", &row);
+    same(&[msg, "input : Msg .author.age"], "input.1.1", &row);
+    same(&[msg, "let m = input : Msg in m.author.name"], "input.1.0", &row);
+    // two structs may each have an `id`; each `.id` is its own struct's
+    let two = "struct A = { id: int, x: int } in struct B = { x: int, id: int } in ";
+    same(&[two, "input map ((a : A, b : B) -> (a.id, b.id))"], "input map (((i, _), (_, j)) -> (i, j))", &rows(Shape::Prod(vec![ints(2), ints(2)])));
+    // a one-field struct is a one-field tuple
+    same(&["struct One = { v: int } in input map (x -> One { v = x })"], "input map (x -> (x))", &rows(Shape::Int));
+}
+
+#[test]
+fn struct_errors_say_what_is_wrong() {
+    let decl = "struct Msg = { id: int, author: int } in ";
+    let err = |src: &str| parse_ml(&[decl, src].concat()).err().unwrap_or_else(|| panic!("{src} parsed"));
+    // `.f` needs a value known to be a struct; a name rebound without one is not
+    assert!(err("input map (m -> m.id)").contains("ascribe"));
+    assert!(err("input map (m : Msg -> let m = m.0 in m.id)").contains("ascribe"));
+    assert!(err("input map (m : Msg -> m.name)").contains("struct 'Msg' has no field 'name'"));
+    assert!(err("input map (x -> Msg { id = x })").contains("does not name 'author'"));
+    assert!(err("input map (x -> Msg { id = x, id = x, author = x })").contains("names 'id' twice"));
+    assert!(err("input map (Msg { id } -> id)").contains("does not name 'author'"));
+    assert!(err("input map (x -> Nope { id = x })").contains("unknown struct 'Nope'"));
+    assert!(err("enum Msg = A | B in input").contains("duplicate type 'Msg'"));
+    assert!(parse_ml("struct M = { id: int, id: int } in input").unwrap_err().contains("struct 'M' declares 'id' twice"));
+    // a construction is checked to be its struct when the program is typed
+    let p = Program::compile_ml(&[decl, "input map (x -> Msg { id = x, author = \"ab\" })"].concat()).unwrap();
+    assert!(p.shape(&Shape::List(Box::new(Shape::Int))).is_err());
+}
+
+#[test]
+fn a_scope_declares_structs_for_every_program() {
+    let mut scope = Scope::default();
+    scope.declare("struct Hand = { id: int, bid: int }").unwrap();
+    let own = parse_ml("struct Hand = { id: int, bid: int } in input map (h : Hand -> h.bid)").unwrap();
+    assert_eq!(parse_ml_in("input map (h : Hand -> h.bid)", &scope).unwrap(), own);
+    // DDIR writes its lambda `(_, h : Hand) -> (h.bid, h.id)` as a `let` over the input
+    let row = Shape::Prod(vec![Shape::Int, Shape::Prod(vec![Shape::Int, Shape::Int])]);
+    let ddir = corgi::compile(parse_ml_in("let (_, h : Hand) = input in (h.bid, h.id)", &scope).unwrap(), &row).unwrap();
+    let positional = corgi::compile(parse_ml("let (_, (id, bid)) = input in (bid, id)").unwrap(), &row).unwrap();
+    assert_eq!(ddir.graph(), positional.graph());
+    // the host reads the fields back, to name its columns
+    let fields: Vec<String> = scope.fields("Hand").unwrap().iter().map(|(f, p)| format!("{f}: {p}")).collect();
+    assert_eq!(fields, ["id: int", "bid: int"]);
+    // type names are unique across enums, aliases and structs, and a failed declaration changes nothing
+    assert!(scope.declare("struct Hand = { x: int }").is_err());
+    assert!(scope.declare("enum Hand = A | B").is_err());
+    assert!(scope.fields("Nope").is_none());
+}
