@@ -2237,6 +2237,9 @@ mod review_sort {
             expect.extend(seg);
             a = z;
         }
+        // Without emitting rows, which lets a product hand later fields only its tied positions.
+        let (perm, st) = h.sort_rows(v, Ends::Col(ends));
+        assert_eq!((perm, st), (expect.clone(), starts.clone()), "{ctx}: permutation and run starts, rows not emitted");
         let (perm, st, sorted) = h.sort_within(v.id(), &Ends::Col(ends), true);
         assert_eq!(perm, expect, "{ctx}: permutation");
         assert_eq!(st, starts, "{ctx}: run starts");
@@ -2261,6 +2264,41 @@ mod review_sort {
             let mut ends: Vec<i64> = (1..n).filter(|_| r.below(12) == 0).map(|i| i as i64).collect();
             ends.push(n as i64);
             check(&mut h, &v, n, &ends, &format!("case {case} {sh:?} n {n}"));
+        }
+    }
+
+    /// Products led by a hash-like field that leaves a chosen share of rows tied (none, about
+    /// four per value, long runs, all), and then fields that split no run, split a few, settle
+    /// all, or are random shapes; sometimes read through a route. Sizes reach past the radix
+    /// threshold, so a product sorts its later fields at every share of tied positions.
+    #[test]
+    fn sort_agrees_across_tied_fractions() {
+        let mut r = Rng(0x5eed_71ed_f4ac_7104);
+        for case in 0..400 {
+            let n = 1 + r.below(if case % 4 == 0 { 5000 } else { 600 }) as usize;
+            let big = n + r.below(3) as usize * n;
+            let distinct = [big, (big / 4).max(1), (big / 300).max(1), 1][r.below(4) as usize] as u64;
+            let mut h = Heap::new();
+            let lead: Vec<i64> = (0..big).map(|_| (r.below(distinct) as i64).wrapping_mul(0x9e37_79b9_7f4a_7c15u64 as i64)).collect();
+            let mut fields = vec![h.leaf(ColData::i64(lead.clone()))];
+            for _ in 0..1 + r.below(3) {
+                fields.push(match r.below(4) {
+                    0 => h.leaf(ColData::i64(lead.iter().map(|&x| x >> 20).collect())),
+                    1 => h.leaf(ColData::u8((0..big).map(|_| r.below(3) as u8).collect())),
+                    2 => h.leaf(ColData::i64((0..big).map(|_| r.next() as i64).collect())),
+                    _ => { let sh = shape(&mut r, 2); value(&mut h, &mut r, &sh, big) }
+                });
+            }
+            let mut v = h.prod(fields);
+            if big > n {
+                let picks: Vec<usize> = (0..n).map(|_| r.below(big as u64) as usize).collect();
+                let g = h.gather(&[&v], &vec![0; n], &picks);
+                h.release(v);
+                v = g;
+            }
+            let mut ends: Vec<i64> = (1..n).filter(|_| r.below(2000) == 0).map(|i| i as i64).collect();
+            ends.push(n as i64);
+            check(&mut h, &v, n, &ends, &format!("case {case} n {n} distinct {distinct}"));
         }
     }
 
