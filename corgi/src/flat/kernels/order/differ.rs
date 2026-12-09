@@ -137,9 +137,9 @@ impl<'a> Heap<'a> {
         let tag = |x: Option<usize>| x.unwrap_or(0);
         for (dk, &(x, y)) in d.iter_mut().zip(&tg) { *dk |= (tag(x) != tag(y)) as u8; }
         // The pairs not yet marked, grouped by their lane in one pass: each lane reads only its own.
-        let (unmarked, starts) = crate::flat::kernels::by_lane(d.len(), lanes, |k| tag(tg[k].0), |k| d[k] == 0);
+        let unmarked = crate::flat::kernels::by_lane(d.len(), lanes, |k| std::hint::select_unpredictable(d[k] == 0, tag(tg[k].0), lanes));
         for l in 0..lanes {
-            let live = &unmarked[starts[l]..starts[l + 1]];
+            let live = unmarked.lane(l);
             if live.is_empty() { continue; }
             let (la, lb): (Vec<usize>, Vec<usize>) = live.iter().map(|&k| (of[k].0.unwrap_or(MISS), of[k].1.unwrap_or(MISS))).unzip();
             let mut sub = vec![0u8; live.len()];

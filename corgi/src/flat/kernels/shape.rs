@@ -249,18 +249,17 @@ impl<'a> Heap<'a> {
         let NodeKind::Sum { tags: t, start, n, .. } = self.hdrs[e].kind else { panic!("unweave of a list of non-sums") };
         let lanes: Vec<usize> = self.kids[start..start + n].to_vec();
         let (tags, offs) = self.tag_columns(e);
-        let (mut at, mut lane_ends) = (vec![Vec::new(); n], vec![Vec::new(); n]);
-        let mut a = 0;
-        for z in self.ends(x.0).iter() {
-            for i in a..z { at[tags[i]].push(offs[i]); }
-            for (l, ends) in lane_ends.iter_mut().enumerate() { ends.push(at[l].len()); }
-            a = z;
-        }
+        // Each lane's elements, and under each row the count of its elements up to the row's end.
+        let by = crate::flat::kernels::by_lane(tags.len(), n, |i| tags[i]);
+        let ends: Vec<usize> = self.ends(x.0).iter().collect();
         let tag_leaf = self.leaf_on(t);
         let mut out = vec![self.list_like(x.0, tag_leaf)];
-        for ((&l, at), ends) in lanes.iter().zip(&at).zip(lane_ends) {
+        for (k, &l) in lanes.iter().enumerate() {
+            let (ps, mut c) = (by.lane(k), 0);
+            let ends: Vec<usize> = ends.iter().map(|&z| { while c < ps.len() && ps[c] < z { c += 1; } c }).collect();
+            let at: Vec<usize> = ps.iter().map(|&i| offs[i]).collect();
             let in_order = at.len() == self.hdrs[l].rows && at.iter().enumerate().all(|(i, &p)| i == p);
-            let lane = if in_order { self.handle(l) } else { self.gather_rows(&V(l), at) };
+            let lane = if in_order { self.handle(l) } else { self.gather_rows(&V(l), &at) };
             out.push(self.list_with(ends, lane));
         }
         self.release(x);
