@@ -23,6 +23,28 @@ pub enum Shape {
     Ref(Box<Shape>), // references to rows of the named shape; today only `Ref<List<T>>` (`&[T]`), made by `ref`
 }
 
+impl Shape {
+    /// The shape whose rows order and compare as this one's do, with nothing that ties on every
+    /// row: unit fields dropped, one-field products and one-lane sums unwrapped, a list of one
+    /// value read as its length and a sum of one-valued lanes as its tag (both `Int`). It depends
+    /// on the shape alone; it does not keep the hash. "One-valued" is `normal() == Unit`.
+    pub fn normal(&self) -> Shape {
+        match self {
+            Shape::Int | Shape::Float | Shape::Unit => self.clone(),
+            Shape::Prod(fs) => {
+                let mut fs: Vec<Shape> = fs.iter().map(Shape::normal).filter(|f| *f != Shape::Unit).collect();
+                match fs.len() { 0 => Shape::Unit, 1 => fs.pop().unwrap(), _ => Shape::Prod(fs) }
+            }
+            Shape::Sum(ls) if ls.len() == 1 => ls[0].normal(),
+            Shape::Sum(ls) if ls.len() > 1 && ls.iter().all(|l| l.normal() == Shape::Unit) => Shape::Int,
+            Shape::Sum(ls) => Shape::Sum(ls.iter().map(Shape::normal).collect()),
+            Shape::List(e) if e.normal() == Shape::Unit => Shape::Int,
+            Shape::List(e) => Shape::List(Box::new(e.normal())),
+            Shape::Ref(l) => l.normal(),
+        }
+    }
+}
+
 /// the one shape two merging operands must share: their common shape, or the type error.
 pub(crate) fn same(a: &Shape, b: &Shape) -> Result<Shape, String> {
     if a == b {
