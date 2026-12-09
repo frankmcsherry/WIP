@@ -88,7 +88,7 @@ impl<'a> Heap<'a> {
                 let ties = self.sort_leaf(col, at, o, &ties, last, words.as_mut());
                 (ties, words.map(|w| self.leaf_of_words(col, kind, w)))
             }
-            NodeKind::Leaf { .. } => { label_runs(o.labels, &ties); (ties, emit.then(|| self.rows_at(n, o.index))) }
+            NodeKind::Leaf { .. } => (ties, emit.then(|| self.rows_at(n, o.index))),
             NodeKind::Prod { .. } => {
                 // A product orders as the sequence of its fields with nested products spread out.
                 let mut kids = Vec::new();
@@ -144,7 +144,8 @@ impl<'a> Heap<'a> {
     #[cfg(test)]
     pub(crate) fn ranks(&mut self, n: usize) -> Vec<u64> {
         let m = self.hdrs[n].rows;
-        let (mut labels, mut index) = ((0..m as u64).collect::<Vec<_>>(), (0..m).collect::<Vec<_>>());
+        // One run, starting at 0: every label 0.
+        let (mut labels, mut index) = (vec![0; m], (0..m).collect::<Vec<_>>());
         let ties = if m > 1 { vec![(0, m)] } else { Vec::new() };
         self.sort_at(n, None, &mut Order { labels: &mut labels, index: &mut index }, ties, Ask { keep: None, emit: false, last: true });
         let (mut ranks, mut rank) = (vec![0; m], 0);
@@ -162,19 +163,15 @@ impl<'a> Heap<'a> {
         // A constant orders nothing; otherwise `a + b * r` orders as `r` does, or reversed.
         if let ColRef::Affine(f) = c {
             if f.b == 0 {
-                label_runs(o.labels, ties);
                 if let Some(out) = out { out.clear(); out.resize(o.index.len(), f.a as u64 ^ SIGN); }
                 return ties.to_vec();
             }
         }
-        // `w` the word at a row of the leaf, read at the row entry `i` names.
-        // Every position's entry names a row, so when most positions are in runs, every one is read.
-        let most = 2 * tied(ties) >= o.index.len();
-        with_words!(c, |w| match (at, most) {
-            (None, true) => by_all_words(o, ties, last, |_, i| w(i), out),
-            (None, false) => by_words(o, ties, last, |_, i| w(i), out),
-            (Some(at), true) => by_all_words(o, ties, last, |_, i| w(at[i]), out),
-            (Some(at), false) => by_words(o, ties, last, |_, i| w(at[i]), out),
+        // `w` the word at a row of the leaf, read at the row entry `i` names: every position's
+        // entry names a row, so a word may be read anywhere.
+        with_words!(c, |w| match at {
+            None => by_words(o, ties, last, true, |_, i| w(i), out),
+            Some(at) => by_words(o, ties, last, true, |_, i| w(at[i]), out),
         })
     }
 
@@ -208,8 +205,7 @@ impl<'a> Heap<'a> {
     fn sort_prod(&mut self, kids: &[usize], at: At, o: &mut Order, mut ties: Ties, ask: Ask) -> (Ties, Vec<V>) {
         let Ask { keep, emit, last } = ask;
         let mut out: Vec<V> = Vec::new();
-        // A product of no fields (unit) has all its rows equal: each run stays whole.
-        if kids.is_empty() { label_runs(o.labels, &ties); }
+        // A product of no fields (unit) has all its rows equal: each run stays whole, as labelled.
         let mut i = 0;
         while i < kids.len() && !ties.is_empty() {
             if !emit && keep.is_none() && 2 * tied(&ties) < o.index.len() {
@@ -231,7 +227,7 @@ impl<'a> Heap<'a> {
         // The tag and lane offset at each entry: at the top every row's, otherwise those of
         // the rows `at` names, read there only.
         let (tags, offs) = match at { None => self.tag_columns(n), Some(at) => self.lanes_of(n, at) };
-        let ties = prune(keep, by_words(o, &ties, false, |_, i| tags[i] as u64, None));
+        let ties = prune(keep, by_words(o, &ties, false, false, |_, i| tags[i] as u64, None));
         // Every run now holds one tag: each lane sorts the runs of its tag.
         let by = crate::flat::kernels::by_lane(ties.len(), k, |r| tags[o.index[ties[r].0]], |r| ties[r], false);
         let mut out = Vec::new();
@@ -267,7 +263,7 @@ impl<'a> Heap<'a> {
         let Ask { keep, last, .. } = ask;
         let len = |i: usize| { let (a, z) = span(i); z - a };
         // Elements of one value decide nothing: rows order by their lengths.
-        if self.one_value(elems) { return by_words(o, &ties, last, |_, i| len(i) as u64, None); }
+        if self.one_value(elems) { return by_words(o, &ties, last, false, |_, i| len(i) as u64, None); }
         match self.hdrs[elems].kind {
             // Rows of leaves, a slice per row: one radix pass per digit of the rows still tied,
             // a digit being seven bytes and a count for bytes, one element otherwise.
@@ -287,8 +283,8 @@ impl<'a> Heap<'a> {
                             if k > 0 { for x in &mut skip.get_or_insert_with(|| vec![0; o.index.len()])[lo..hi] { *x += k; } }
                         }
                         let runs = match &skip {
-                            None => by_words(o, &active, false, |_, i| { let (a, z) = span(i); window_key(&s[(a + p).min(z)..z]) }, None),
-                            Some(v) => by_words(o, &active, false, |q, i| { let (a, z) = span(i); window_key(&s[(a + p + v[q]).min(z)..z]) }, None),
+                            None => by_words(o, &active, false, false, |_, i| { let (a, z) = span(i); window_key(&s[(a + p).min(z)..z]) }, None),
+                            Some(v) => by_words(o, &active, false, false, |q, i| { let (a, z) = span(i); window_key(&s[(a + p + v[q]).min(z)..z]) }, None),
                         };
                         p += WINDOW;
                         // A run's rows agree on everything so far: they all go on, or all end here.
@@ -306,13 +302,13 @@ impl<'a> Heap<'a> {
                     let rest = |r: usize, d: usize| { let (a, z) = span(r); &v[(a + d).min(z)..z] };
                     let shared = |rows: &[usize], d: usize| shared(rows, |r| rest(r, d));
                     by_shared_positions(keep, o, ties, len, shared, |o, go, p, skip| match skip {
-                        None => by_words(o, go, false, |_, i| v[span(i).0 + p] as u64 ^ SIGN, None),
-                        Some(s) => by_words(o, go, false, |q, i| v[span(i).0 + p + s[q]] as u64 ^ SIGN, None),
+                        None => by_words(o, go, false, false, |_, i| v[span(i).0 + p] as u64 ^ SIGN, None),
+                        Some(s) => by_words(o, go, false, false, |q, i| v[span(i).0 + p + s[q]] as u64 ^ SIGN, None),
                     })
                 }
                 // Other leaves: the rows go on by the order word of their element at each position.
                 c => with_words!(c, |w| by_positions(keep, o, ties, len, |o, go, p| {
-                    by_words(o, go, false, |_, i| w(span(i).0 + p), None)
+                    by_words(o, go, false, false, |_, i| w(span(i).0 + p), None)
                 })),
             },
             // Rows of anything else: the rows go on by their elements at each position, which the
@@ -337,7 +333,8 @@ impl<'a> Heap<'a> {
         let mut sub = Vec::with_capacity(runs.len());
         let mut at = 0;
         for &(lo, hi) in runs { sub.push((at, at + hi - lo)); at += hi - lo; }
-        let mut sub_labels: Vec<u64> = (0..qs.len() as u64).collect();
+        let mut sub_labels = vec![0; qs.len()];
+        label_runs(&mut sub_labels, &sub);
         let mut sub_index: Vec<usize> = (0..qs.len()).collect();
         let ask = Ask { keep: None, emit: false, last };
         let (sub, _) = self.sort_prod(kids, Some(&rows), &mut Order { labels: &mut sub_labels, index: &mut sub_index }, sub, ask);
@@ -372,7 +369,7 @@ fn by_positions(keep: Prune, o: &mut Order, ties: Ties, len: impl Fn(usize) -> u
     let (mut active, mut done, mut p) = (ties, Vec::new(), 0);
     while !active.is_empty() {
         // Rows that end here come first in their runs, and are equal to each other.
-        let runs = by_words(o, &active, false, |_, i| (len(i) > p) as u64, None);
+        let runs = by_words(o, &active, false, false, |_, i| (len(i) > p) as u64, None);
         let (go, end): (Ties, Ties) = crate::flat::kernels::parted(&runs, |&(lo, _)| len(o.index[lo]) > p);
         done.extend(end);
         active = if go.is_empty() { go } else { prune(keep, refine(o, &go, p)) };
@@ -407,8 +404,8 @@ fn by_shared_positions(keep: Prune, o: &mut Order, ties: Ties, len: impl Fn(usiz
         }
         // Rows that end here come first in their runs, and are equal to each other.
         let runs = match &skip {
-            None => by_words(o, &active, false, |_, i| (len(i) > p) as u64, None),
-            Some(s) => by_words(o, &active, false, |q, i| (len(i) > p + s[q]) as u64, None),
+            None => by_words(o, &active, false, false, |_, i| (len(i) > p) as u64, None),
+            Some(s) => by_words(o, &active, false, false, |q, i| (len(i) > p + s[q]) as u64, None),
         };
         let (go, end): (Ties, Ties) = crate::flat::kernels::parted(&runs, |&(lo, _)| len(o.index[lo]) > p + at(&skip, lo));
         done.extend(end);
@@ -454,8 +451,9 @@ pub(super) fn prune(keep: Prune, ties: Ties) -> Ties {
     match keep { Some(f) => f(ties), None => ties }
 }
 
-/// Label each of `runs` as one run: each position's label its run's start.
-fn label_runs(labels: &mut [u64], runs: &[(usize, usize)]) {
+/// Label each of `runs` as one run: each position's label its run's start. Runs arrive at a
+/// sort labelled so, which lets a column that splits none leave them as they are.
+pub(super) fn label_runs(labels: &mut [u64], runs: &[(usize, usize)]) {
     for &(lo, hi) in runs { labels[lo..hi].fill(lo as u64); }
 }
 
@@ -465,116 +463,88 @@ fn label_runs(labels: &mut [u64], runs: &[(usize, usize)]) {
 /// the standard stable sort (measured faster than a hand-written insertion sort for short
 /// runs), more by a least significant digit radix sort over the bytes that vary.
 ///
-/// With `out`, also each position's word after the sort: the sorted column, as words.
+/// The words are read in one pass: at every position when `anywhere` says `word` may be read
+/// there and most positions are in runs, else at the positions of the runs only, in turn. One
+/// more pass finds whether the words change within any run and whether they descend, and only
+/// a run with a descent is sorted. A field that splits no run costs only its read: the runs
+/// arrive labelled (see the module), and stay as they are. Otherwise one pass, without a branch
+/// on the data, labels the runs and finds those left.
+///
+/// With `out`, also each position's word after the sort: the sorted column, as words (which
+/// reads every position, so needs `anywhere`).
 ///
 /// With `last`, nothing follows to tell tied positions apart, so the runs left are not
 /// collected (the labels still are), and the result is empty.
-fn by_words(o: &mut Order, ties: &[(usize, usize)], last: bool, word: impl Fn(usize, usize) -> u64, mut out: Option<&mut Vec<u64>>) -> Ties {
-    // Every position in a run: read them all, in one pass.
-    if every(ties, o.index.len()) { return by_all_words(o, ties, last, word, out); }
+fn by_words(o: &mut Order, ties: &[(usize, usize)], last: bool, anywhere: bool, word: impl Fn(usize, usize) -> u64, out: Option<&mut Vec<u64>>) -> Ties {
     let Order { labels, index } = o;
-    if let Some(out) = out.as_deref_mut() { out.clear(); out.extend((0..index.len()).map(|q| word(q, index[q]))); }
-    // `(word, row)` pairs: rows travel with their words, so nothing is read back through positions.
-    let (mut pairs, mut scratch): (Keyed, Keyed) = (Vec::new(), Vec::new());
-    let (mut left, mut buf) = (Vec::new(), Vec::new());
-    for &(lo, hi) in ties {
-        pairs.clear();
-        pairs.extend((lo..hi).map(|q| (word(q, index[q]), index[q])));
-        if !pairs.windows(2).all(|w| w[0].0 <= w[1].0) {
-            sort_pairs(&mut pairs, &mut scratch);
-            for (slot, &(_, r)) in index[lo..hi].iter_mut().zip(&pairs) { *slot = r; }
-        }
-        // Labels and the runs left, without a branch on the data: each position closes a
-        // candidate run, kept when the word changed there and the run holds more than one.
-        let mut start = lo;
-        labels[lo] = lo as u64;
-        if last {
-            for k in 1..hi - lo {
-                let q = lo + k;
-                start = if pairs[k].0 != pairs[k - 1].0 { q } else { start };
-                labels[q] = start as u64;
-            }
-        } else {
-            // Kept runs hold two or more positions, so at most half as many as positions.
-            if buf.len() < (hi - lo) / 2 + 1 { buf.resize((hi - lo) / 2 + 1, (0, 0)); }
-            let mut n = 0;
-            for k in 1..hi - lo {
-                let q = lo + k;
-                let differs = pairs[k].0 != pairs[k - 1].0;
-                buf[n] = (start, q);
-                n += (differs & (q - start > 1)) as usize;
-                start = if differs { q } else { start };
-                labels[q] = start as u64;
-            }
-            left.extend_from_slice(&buf[..n]);
-            if hi - start > 1 { left.push((start, hi)); }
-        }
-        if let Some(out) = out.as_deref_mut() { for (o, &(w, _)) in out[lo..hi].iter_mut().zip(&pairs) { *o = w; } }
-    }
-    left
-}
-
-/// [`by_words`] reading the word at every position, those in no run too, which `word` must
-/// allow: for when most positions are in runs. One pass reads the words, one finds whether the
-/// words change within any run and whether they descend, and only a run with a descent is
-/// sorted; one more writes the labels and the runs left, without a branch on the data, unless
-/// no run changes, when the runs stay as they are. A position in no run is a run of one.
-fn by_all_words(o: &mut Order, ties: &[(usize, usize)], last: bool, word: impl Fn(usize, usize) -> u64, out: Option<&mut Vec<u64>>) -> Ties {
-    let Order { labels, index } = o;
+    debug_assert!(ties.iter().all(|&(lo, hi)| labels[lo..hi].iter().all(|&l| l == lo as u64)), "runs arrive labelled");
+    debug_assert!(anywhere || out.is_none());
     let m = index.len();
-    let mut words: Vec<u64> = (0..m).map(|q| word(q, index[q])).collect();
-    // Where each run starts: every position but those inside a run.
-    let mut first = vec![true; m];
-    for &(lo, hi) in ties { first[lo + 1..hi].fill(false); }
+    let some = tied(ties);
+    // The positions read: every one (always with `out`), or those of the runs in turn, the
+    // `k`th at `at(k)`; and the runs among them.
+    let qs: Option<Vec<usize>> = (some < m && out.is_none() && !(anywhere && 2 * some >= m)).then(|| ties.iter().flat_map(|&(lo, hi)| lo..hi).collect());
+    let at = |k: usize| qs.as_ref().map_or(k, |qs| qs[k]);
+    let mut words: Vec<u64> = match &qs {
+        None => (0..m).map(|q| word(q, index[q])).collect(),
+        Some(qs) => qs.iter().map(|&q| word(q, index[q])).collect(),
+    };
+    let runs: Ties = match &qs {
+        None => ties.to_vec(),
+        Some(_) => { let mut a = 0; ties.iter().map(|&(lo, hi)| { a += hi - lo; (a - (hi - lo), a) }).collect() }
+    };
+    // Whether each word read is inside a run, past its start: toggled where each run's inside
+    // begins and ends, runs being disjoint, and summed in order. The rest start runs.
+    let n = words.len();
+    let mut inside = vec![0u8; n + 1];
+    for &(a, z) in &runs { inside[a + 1] ^= 1; inside[z] ^= 1; }
+    for k in 1..n { inside[k] ^= inside[k - 1]; }
+    let first = |k: usize| inside[k] == 0;
     let (mut changes, mut descends) = (false, false);
-    for q in 1..m {
-        changes |= !first[q] & (words[q] != words[q - 1]);
-        descends |= !first[q] & (words[q] < words[q - 1]);
+    for k in 1..n {
+        changes |= (inside[k] == 1) & (words[k] != words[k - 1]);
+        descends |= (inside[k] == 1) & (words[k] < words[k - 1]);
     }
     if descends {
         let (mut pairs, mut scratch): (Keyed, Keyed) = (Vec::new(), Vec::new());
-        let (mut lo, mut q) = (0, 1);
-        while q < m {
-            if first[q] { lo = q; } else if words[q] < words[q - 1] {
-                let hi = (q + 1..m).find(|&p| first[p]).unwrap_or(m);
+        let (mut lo, mut k) = (0, 1);
+        while k < n {
+            if first(k) { lo = k; } else if words[k] < words[k - 1] {
+                let hi = (k + 1..n).find(|&p| first(p)).unwrap_or(n);
+                // A run's positions are consecutive, whichever positions were read.
+                let slots = &mut index[at(lo)..at(lo) + hi - lo];
                 pairs.clear();
-                pairs.extend(words[lo..hi].iter().copied().zip(index[lo..hi].iter().copied()));
+                pairs.extend(words[lo..hi].iter().copied().zip(slots.iter().copied()));
                 sort_pairs(&mut pairs, &mut scratch);
-                for ((w, slot), &(x, r)) in words[lo..hi].iter_mut().zip(&mut index[lo..hi]).zip(&pairs) { (*w, *slot) = (x, r); }
-                q = hi;
+                for ((w, slot), &(x, r)) in words[lo..hi].iter_mut().zip(slots).zip(&pairs) { (*w, *slot) = (x, r); }
+                k = hi;
                 continue;
             }
-            q += 1;
+            k += 1;
         }
     }
     if let Some(out) = out { out.clear(); out.extend_from_slice(&words); }
-    if !changes {
-        label_runs(labels, ties);
-        return if last { Vec::new() } else { ties.to_vec() };
-    }
-    // A position starts a run where its run did or its word changes, and closes a candidate
-    // run, kept when it holds more than one position. Kept runs are at most half as many.
-    let (mut left, mut n, mut start) = (vec![(0, 0); m / 2 + 1], 0, 0);
-    for q in 0..m {
-        let differs = first[q] | (q > 0 && words[q] != words[q - 1]);
-        left[n] = (start, q);
-        n += (differs & (q - start > 1)) as usize;
-        start = if differs { q } else { start };
-        labels[q] = start as u64;
+    if !changes { return if last { Vec::new() } else { ties.to_vec() }; }
+    // A word starts a run where its run did or it changes, and closes a candidate run, kept
+    // when it holds more than one. Kept runs are at most half as many as the words.
+    let (mut left, mut kept, mut start) = (vec![(0, 0); n / 2 + 1], 0, 0);
+    for k in 0..n {
+        let differs = first(k) | (k > 0 && words[k] != words[k - 1]);
+        left[kept] = (start, k);
+        kept += (differs & (k - start > 1)) as usize;
+        start = if differs { k } else { start };
+        labels[at(k)] = at(start) as u64;
     }
     if last { return Vec::new(); }
-    left.truncate(n);
-    if m - start > 1 { left.push((start, m)); }
-    left
+    left.truncate(kept);
+    if n - start > 1 { left.push((start, n)); }
+    left.into_iter().map(|(a, z)| (at(a), at(z - 1) + 1)).collect()
 }
 
 /// How many positions the runs `ties` hold.
 fn tied(ties: &[(usize, usize)]) -> usize {
     ties.iter().map(|&(lo, hi)| hi - lo).sum()
 }
-
-/// Whether the runs `ties` hold every one of `m` positions.
-fn every(ties: &[(usize, usize)], m: usize) -> bool { tied(ties) == m }
 
 /// Sort `(word, row)` pairs by word, stably: up to a few hundred by the standard stable sort,
 /// more by [`radix`].
