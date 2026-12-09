@@ -498,7 +498,10 @@ fn by_words(o: &mut Order, ties: &[(usize, usize)], last: bool, anywhere: bool, 
     let n = words.len();
     let mut inside = vec![0u8; n + 1];
     for &(a, z) in &runs { inside[a + 1] ^= 1; inside[z] ^= 1; }
-    for k in 1..n { inside[k] ^= inside[k - 1]; }
+    // The running value is carried in a local: written as `inside[k] ^= inside[k - 1]`, fat LTO
+    // reloaded each byte it had just stored.
+    let mut x = 0u8;
+    for b in &mut inside[..n] { x ^= *b; *b = x; }
     let first = |k: usize| inside[k] == 0;
     let (mut changes, mut descends) = (false, false);
     for k in 1..n {
