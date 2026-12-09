@@ -88,13 +88,12 @@ impl<'a> Heap<'a> {
                 // Each row's lane and offset; a miss is lane 0 at a miss, which reads its default.
                 let offs = self.positions_of(positions);
                 let (lane_of, within) = self.lanes_of(base, &offs);
-                let by = crate::flat::kernels::by_lane(rows, n, |i| lane_of[i]);
+                let by = crate::flat::kernels::by_lane(rows, n, |i| lane_of[i], |i| if within[i] == MISS { -1 } else { within[i] as i64 }, true);
                 let one_lane = (0..n).find(|&l| by.lane(l).len() == rows);
                 let lanes: Vec<usize> = (start..start + n).map(|i| self.kids[i]).collect();
                 let mut out = Vec::with_capacity(n);
                 for (l, k) in lanes.into_iter().enumerate() {
-                    let p: Vec<i64> = by.lane(l).iter().map(|&i| if within[i] == MISS { -1 } else { within[i] as i64 }).collect();
-                    let pos = self.push_leaf_i64(p);
+                    let pos = self.push_leaf_i64(by.lane(l).to_vec());
                     out.push(self.route(k, pos));
                     self.release_node(pos);
                 }
@@ -103,7 +102,7 @@ impl<'a> Heap<'a> {
                     Some(l) => (self.push_affine(Affine::constant(l as i64, rows)), self.push_affine(Affine::iota(rows))),
                     None => (
                         self.push_col(Slot::Local(ColData::u8(lane_of.iter().map(|&l| l as u8).collect()))),
-                        self.push_col(Slot::Local(ColData::i64(by.rank))),
+                        self.push_col(Slot::Local(ColData::i64(by.places))),
                     ),
                 };
                 let (start, n) = self.push_kids(out);

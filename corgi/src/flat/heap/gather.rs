@@ -185,7 +185,7 @@ impl<'a> Heap<'a> {
                 let (tags, offs) = (&tags[..], &offs[..]);
                 let (lane_of, within) = if ids.len() == 1 { self.lanes_of(ids[0], offs) } else {
                     let (mut lane_of, mut within) = (vec![0; rows], vec![0; rows]);
-                    let by_source = by_lane(rows, ids.len(), |i| tags[i]);
+                    let by_source = by_lane(rows, ids.len(), |i| tags[i], |i| i, false);
                     for (s, &id) in ids.iter().enumerate() {
                         let at = by_source.lane(s);
                         let rs: Vec<usize> = at.iter().map(|&i| offs[i]).collect();
@@ -194,9 +194,8 @@ impl<'a> Heap<'a> {
                     }
                     (lane_of, within)
                 };
-                let by = by_lane(rows, n, |i| lane_of[i]);
-                let ptags: Vec<usize> = by.order.iter().map(|&i| tags[i]).collect();
-                let poffs: Vec<usize> = by.order.iter().map(|&i| within[i]).collect();
+                let by = by_lane(rows, n, |i| lane_of[i], |i| (tags[i], within[i]), true);
+                let (ptags, poffs): (Vec<usize>, Vec<usize>) = by.items.iter().copied().unzip();
                 let mut out = Vec::new();
                 let mut lids = Vec::new();
                 for l in 0..n {
@@ -212,7 +211,7 @@ impl<'a> Heap<'a> {
                     None => {
                         let mut t8 = Vec::new();
                         t8.extend(lane_of.iter().map(|&l| l as u8));
-                        (self.push_col(Slot::Local(ColData::u8(t8))), self.push_col(Slot::Local(ColData::i64(by.rank))))
+                        (self.push_col(Slot::Local(ColData::u8(t8))), self.push_col(Slot::Local(ColData::i64(by.places))))
                     }
                 };
                 let (start, n) = self.push_kids(out);
@@ -378,7 +377,7 @@ impl<'a> Heap<'a> {
         // Each source's picks demuxed, and read through its positions with their storage matched
         // once. A stored miss is -1, which reads back as `MISS`.
         let mut out = offs.to_vec();
-        let by_source = by_lane(tags.len(), ids.len(), |i| tags[i]);
+        let by_source = by_lane(tags.len(), ids.len(), |i| tags[i], |i| i, false);
         for (s, &p) in at.iter().enumerate() {
             let Some(p) = p else { continue };
             let picks = by_source.lane(s);

@@ -670,7 +670,7 @@ impl<'a> Heap<'a> {
         let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
         let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
         // The pairs still tied, grouped by their lane in one pass: each lane reads only its own.
-        let tied = crate::flat::kernels::by_lane(n, lanes, |k| std::hint::select_unpredictable(out[k] == 0, ta[k].0, lanes));
+        let tied = crate::flat::kernels::by_lane(n, lanes, |k| std::hint::select_unpredictable(out[k] == 0, ta[k].0, lanes), |k| k, false);
         for l in 0..lanes {
             let same = tied.lane(l);
             if same.is_empty() { continue; }

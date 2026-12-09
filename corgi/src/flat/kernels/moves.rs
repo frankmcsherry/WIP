@@ -338,7 +338,7 @@ impl<'a> Heap<'a> {
         let t: Vec<usize> = self.ints(&tags).iter().map(|&t| (t as u64).min(last) as usize).collect();
         self.release(tags);
         // Each lane's rows, and each row's offset in its lane.
-        let by = crate::flat::kernels::by_lane(t.len(), n, |i| t[i]);
+        let by = crate::flat::kernels::by_lane(t.len(), n, |i| t[i], |i| i, true);
         let mut lanes = Vec::with_capacity(n);
         for l in 0..n { lanes.push(self.gather_rows(&data, by.lane(l))); }
         self.release(data);
@@ -347,7 +347,7 @@ impl<'a> Heap<'a> {
         if let Some(l) = (0..n).find(|&l| by.lane(l).len() == t.len()) {
             return self.sum(TagsIn::Const { tag: l, rows: t.len() }, lanes);
         }
-        self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs: by.rank }, lanes)
+        self.sum(TagsIn::Column { tags: t.iter().map(|&x| x as u8).collect(), offs: by.places }, lanes)
     }
 
     /// A sum whose lanes all have one shape → that shape, each row read from its lane.
