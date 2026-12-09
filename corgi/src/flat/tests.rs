@@ -1749,6 +1749,41 @@ mod sort_random {
             }
         }
 
+        /// Consolidate against the model: within each segment the rows in order, each run of
+        /// equal rows one, its diffs summed and dropped at zero; and the route to the survivors
+        /// holds those rows. Values with routes and misses at every level, diffs at two storages.
+        #[test]
+        fn review_consolidate_agrees_with_model() {
+            let mut r = Rng(0xc0a5_011d_a7e5_2026);
+            for case in 0..4000 {
+                let sh = shape(&mut r, 3);
+                let n = 1 + r.below(30) as usize;
+                let mut h = Heap::new();
+                let v = value(&mut h, &mut r, &sh, n);
+                let rows: Vec<Val> = (0..n).map(|i| val(&h, v.id(), i)).collect();
+                let segs = 1 + r.below(3) as usize;
+                let ends = cuts(&mut r, n, segs);
+                let ends_i: Vec<i64> = ends.iter().map(|&z| z as i64).collect();
+                let d: Vec<i64> = (0..n).map(|_| r.below(5) as i64 - 2).collect();
+                let diffs = if case % 2 == 0 { h.leaf(ColData::i64(d.clone())) } else { h.leaf(ColData::u8(d.iter().map(|&x| (x + 2) as u8).collect())) };
+                let d: Vec<i64> = if case % 2 == 0 { d } else { d.iter().map(|&x| x + 2).collect() };
+                let (mut at, mut sums, mut a) = (Vec::new(), Vec::new(), 0);
+                for &z in &ends {
+                    let mut s: Vec<usize> = (a..z).collect();
+                    s.sort_by(|&i, &j| rows[i].cmp(&rows[j]));
+                    for run in s.chunk_by(|&i, &j| rows[i] == rows[j]) {
+                        let sum = run.iter().fold(0i64, |t, &i| t.wrapping_add(d[i]));
+                        if sum != 0 { at.push(run[0] as i64); sums.push(sum); }
+                    }
+                    a = z;
+                }
+                let (pos, got) = h.consolidate(&v, &diffs, Ends::Col(&ends_i));
+                assert_eq!((h.ints(&pos).to_vec(), h.ints(&got).to_vec()), (at.clone(), sums), "case {case} {sh:?}");
+                let out = h.route_to(&v, &pos);
+                for (q, &i) in at.iter().enumerate() { assert_eq!(val(&h, out.id(), q), rows[i as usize], "case {case} {sh:?}: row {q}"); }
+            }
+        }
+
         #[test]
         fn review_generator_makes_routes_and_storages() {
             let mut r = Rng(0xdead_beef_0123_4567);

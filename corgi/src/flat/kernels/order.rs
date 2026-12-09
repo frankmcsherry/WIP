@@ -111,6 +111,26 @@ impl<'a> Heap<'a> {
         (perm, starts)
     }
 
+    /// The rows of `v` sorted within each segment of `ends`, each run of equal rows made one, as a
+    /// host consolidates updates: for each run whose `diffs` sum (wrapping) is not zero, the
+    /// position of its first row and the sum, in sorted order, as two integer leaves. The
+    /// positions route `v`, or rows that `v` orders, to the survivors ([`Heap::route_to`]).
+    pub fn consolidate(&mut self, v: &V, diffs: &V, ends: Ends) -> (V, V) {
+        assert_eq!(self.rows(v), self.rows(diffs), "consolidate: diff length");
+        let (perm, starts) = self.sort_rows(v, ends);
+        let (mut at, mut sums) = (Vec::new(), Vec::new());
+        with_ints!(self.int_col(diffs), |d| {
+            let mut q = 0;
+            while q < perm.len() {
+                let (first, mut sum) = (perm[q], d(perm[q]));
+                q += 1;
+                while q < perm.len() && !starts[q] { sum = sum.wrapping_add(d(perm[q])); q += 1; }
+                if sum != 0 { at.push(first as i64); sums.push(sum); }
+            }
+        });
+        (self.leaf(ColData::i64(at)), self.leaf(ColData::i64(sums)))
+    }
+
     /// Node `n`'s rows sorted within the segments `ends` (over its rows), stably: the permutation,
     /// where each run of equal rows starts (every segment starts one), and with `emit` the sorted
     /// rows themselves, as the sort produced them.
