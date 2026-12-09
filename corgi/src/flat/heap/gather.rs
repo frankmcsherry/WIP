@@ -8,6 +8,7 @@
 use crate::flat::col::{by_kind, with_ints};
 use crate::flat::col::{Affine, ColData, ColRef, Kind};
 use crate::flat::heap::{Ends, Heap, NodeKind, Slot, MISS, NONE, V};
+use crate::flat::kernels::by_lane;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -184,46 +185,33 @@ impl<'a> Heap<'a> {
                 let (tags, offs) = (&tags[..], &offs[..]);
                 let (lane_of, within) = if ids.len() == 1 { self.lanes_of(ids[0], offs) } else {
                     let (mut lane_of, mut within) = (vec![0; rows], vec![0; rows]);
-                    for (s, at) in demux(tags, ids.len()).into_iter().enumerate() {
+                    let by_source = by_lane(rows, ids.len(), |i| tags[i], |i| i, false);
+                    for (s, &id) in ids.iter().enumerate() {
+                        let at = by_source.lane(s);
                         let rs: Vec<usize> = at.iter().map(|&i| offs[i]).collect();
-                        let (ls, ws) = self.lanes_of(ids[s], &rs);
+                        let (ls, ws) = self.lanes_of(id, &rs);
                         for ((&i, l), w) in at.iter().zip(ls).zip(ws) { lane_of[i] = l; within[i] = w; }
                     }
                     (lane_of, within)
                 };
-                let mut starts = vec![0; n + 1];
-                for &l in &lane_of { starts[l + 1] += 1; }
-                for l in 0..n { starts[l + 1] += starts[l]; }
-                let (mut ptags, mut poffs) = (Vec::new(), Vec::new());
-                ptags.resize(rows, 0);
-                poffs.resize(rows, 0);
-                let mut new_offs = Vec::with_capacity(rows);
-                let mut fill = Vec::new();
-                fill.extend_from_slice(&starts[..n]);
-                for i in 0..rows {
-                    let l = lane_of[i];
-                    let at = fill[l];
-                    fill[l] += 1;
-                    ptags[at] = tags[i];
-                    poffs[at] = within[i];
-                    new_offs.push((at - starts[l]) as i64);
-                }
+                let by = by_lane(rows, n, |i| lane_of[i], |i| (tags[i], within[i]), true);
+                let (ptags, poffs): (Vec<usize>, Vec<usize>) = by.items.iter().copied().unzip();
                 let mut out = Vec::new();
                 let mut lids = Vec::new();
                 for l in 0..n {
                     self.kid_of_each(ids, l, &mut lids);
-                    let (a, z) = (starts[l], starts[l + 1]);
+                    let (a, z) = (by.starts[l], by.starts[l + 1]);
                     let g = self.gather_runs(&lids, &ptags[a..z], &poffs[a..z], Lens::All(1));
                     out.push(g);
                 }
                 // Every row in one lane is a constant tag, at the row numbers.
-                let one_lane = (0..n).find(|&l| starts[l + 1] - starts[l] == rows);
+                let one_lane = (0..n).find(|&l| by.lane(l).len() == rows);
                 let (t, o) = match one_lane {
                     Some(l) => (self.push_affine(Affine::constant(l as i64, rows)), self.push_affine(Affine::iota(rows))),
                     None => {
                         let mut t8 = Vec::new();
                         t8.extend(lane_of.iter().map(|&l| l as u8));
-                        (self.push_col(Slot::Local(ColData::u8(t8))), self.push_col(Slot::Local(ColData::i64(new_offs))))
+                        (self.push_col(Slot::Local(ColData::u8(t8))), self.push_col(Slot::Local(ColData::i64(by.places))))
                     }
                 };
                 let (start, n) = self.push_kids(out);
@@ -389,10 +377,12 @@ impl<'a> Heap<'a> {
         // Each source's picks demuxed, and read through its positions with their storage matched
         // once. A stored miss is -1, which reads back as `MISS`.
         let mut out = offs.to_vec();
-        for (s, picks) in demux(tags, ids.len()).into_iter().enumerate() {
-            let Some(p) = at[s] else { continue };
+        let by_source = by_lane(tags.len(), ids.len(), |i| tags[i], |i| i, false);
+        for (s, &p) in at.iter().enumerate() {
+            let Some(p) = p else { continue };
+            let picks = by_source.lane(s);
             let len = p.len();
-            with_ints!(p, |q| for i in picks { let o = offs[i]; out[i] = if o < len { q(o) as usize } else { MISS }; });
+            with_ints!(p, |q| for &i in picks { let o = offs[i]; out[i] = if o < len { q(o) as usize } else { MISS }; });
         }
         (bases, out)
     }
@@ -461,14 +451,6 @@ fn copy_runs<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: 
             if src.len() <= 8 { for &x in src { out.push(x); } } else { out.extend_from_slice(src); }
         },
     }
-}
-
-/// The positions of `tags` that name each source, in order: one pass over the tags.
-fn demux(tags: &[usize], sources: usize) -> Vec<Vec<usize>> {
-    let mut out = vec![Vec::new(); sources];
-    if sources == 1 { out[0] = (0..tags.len()).collect(); return out; }
-    for (i, &t) in tags.iter().enumerate() { out[t].push(i); }
-    out
 }
 
 /// The runs `tags`, `starts` and `lens` describe, with each run that continues the one before it

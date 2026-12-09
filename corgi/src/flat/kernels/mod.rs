@@ -38,34 +38,48 @@ pub(crate) fn kept<T: Copy>(xs: &[T], keep: impl Fn(&T) -> bool) -> Vec<T> {
     out
 }
 
-/// The values `i` in `0 .. n` for which `keep(i)`, grouped by `lane(i)` (each below `lanes`), in
-/// order within each lane: the values, and where each lane starts, so that lane `l` is
-/// `values[starts[l] .. starts[l + 1]]`. One pass counts and one places (a counting sort), so the
-/// cost is `n + lanes` whatever the lanes hold. A value not kept goes to a lane past the last,
-/// which is dropped, rather than taking a branch.
+/// `item(i)` for each `i` in `0 .. n`, grouped by `lane(i)` and in order within each lane:
+/// corgi's one way to group by a small key (a source, a tag, a lane). Pass `|i| i` to group the
+/// positions themselves. A `lane(i)` of `lanes` drops the item, so a caller that keeps only some
+/// says so without a branch. With `places`, also each position's place within its lane.
 ///
-/// Each pass walks four quarters of `0 .. n` side by side, each with its own counts: a count
-/// waits on the last one of its lane, so one walk would place one value per wait.
-pub(crate) fn by_lane(n: usize, lanes: usize, lane: impl Fn(usize) -> usize, keep: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<usize>) {
+/// A counting sort: one pass counts and one places, so the cost is `n + lanes` whatever the lanes
+/// hold. Each pass walks four quarters of `0 .. n` side by side, each with its own counts: a count
+/// waits on the last one of its lane, so one walk would place one item per wait.
+pub(crate) fn by_lane<T: Copy + Default>(n: usize, lanes: usize, lane: impl Fn(usize) -> usize, item: impl Fn(usize) -> T, places: bool) -> Grouped<T> {
     const P: usize = 4;
-    let to = |i: usize| std::hint::select_unpredictable(keep(i), lane(i), lanes);
     let (w, q) = (lanes + 1, n / P);
     // Quarter `p` is `p * q .. (p + 1) * q`, and the last one also takes the `n % P` past them.
     let mut at = vec![0usize; P * w];
-    for j in 0..q { for p in 0..P { at[p * w + to(p * q + j)] += 1; } }
-    for i in P * q..n { at[(P - 1) * w + to(i)] += 1; }
+    for j in 0..q { for p in 0..P { at[p * w + lane(p * q + j)] += 1; } }
+    for i in P * q..n { at[(P - 1) * w + lane(i)] += 1; }
     // Each quarter's first place in each lane: lanes in order, and quarters in order within a lane.
     let mut starts = vec![0usize; w + 1];
     for l in 0..w {
         starts[l + 1] = starts[l];
         for p in 0..P { let c = at[p * w + l]; at[p * w + l] = starts[l + 1]; starts[l + 1] += c; }
     }
-    let mut out = vec![0usize; n];
-    for j in 0..q { for p in 0..P { let i = p * q + j; let s = &mut at[p * w + to(i)]; out[*s] = i; *s += 1; } }
-    for i in P * q..n { let s = &mut at[(P - 1) * w + to(i)]; out[*s] = i; *s += 1; }
-    out.truncate(starts[lanes]);
+    let (mut items, mut place) = (vec![T::default(); n], vec![0i64; if places { n } else { 0 }]);
+    let mut put = |p: usize, i: usize| {
+        let l = lane(i);
+        let s = &mut at[p * w + l];
+        if places { place[i] = (*s - starts[l]) as i64; }
+        (items[*s], *s) = (item(i), *s + 1);
+    };
+    for j in 0..q { for p in 0..P { put(p, p * q + j); } }
+    for i in P * q..n { put(P - 1, i); }
+    items.truncate(starts[lanes]);
     starts.truncate(lanes + 1);
-    (out, starts)
+    Grouped { items, starts, places: place }
+}
+
+/// Items grouped by lane, as [`by_lane`] makes them: lane `l` is `items[starts[l] .. starts[l + 1]]`;
+/// `places[i]` is position `i`'s place within its lane, if asked for.
+pub(crate) struct Grouped<T> { pub items: Vec<T>, pub starts: Vec<usize>, pub places: Vec<i64> }
+
+impl<T> Grouped<T> {
+    /// The items in lane `l`, in order.
+    pub fn lane(&self, l: usize) -> &[T] { &self.items[self.starts[l]..self.starts[l + 1]] }
 }
 
 /// `xs` split by `go`, each part in order: those for which it holds, and the others.

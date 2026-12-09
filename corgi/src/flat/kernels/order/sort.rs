@@ -289,10 +289,10 @@ impl<'a> Heap<'a> {
         let (tags, offs) = match at { None => self.tag_columns(n), Some(at) => self.lanes_of(n, at) };
         let ties = prune(keep, by_words(o, &ties, false, |_, i| tags[i] as u64, None));
         // Every run now holds one tag: each lane sorts the runs of its tag.
-        let mut lanes: Vec<Ties> = vec![Vec::new(); k];
-        for &(lo, hi) in &ties { lanes[tags[o.index[lo]]].push((lo, hi)); }
+        let by = crate::flat::kernels::by_lane(ties.len(), k, |r| tags[o.index[ties[r].0]], |r| ties[r], false);
         let mut out = Vec::new();
-        for (lane, runs) in lanes.into_iter().enumerate() {
+        for lane in 0..k {
+            let runs = by.lane(lane);
             if runs.is_empty() { continue; }
             let kid = self.kids[start + lane];
             out.extend(self.sort_runs(kid, &runs, |i| offs[i], o));
