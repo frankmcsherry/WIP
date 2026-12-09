@@ -1060,15 +1060,21 @@ mod sort_random {
                 GroupRun::Both(a, b, c, d) => Run::Both(a, b, c, d),
             }).collect();
             assert_eq!(runs, expected, "case {case} {sh:?}");
-            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][case % 4]), &format!("case {case} {sh:?}"));
+            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][case % 4]), (case / 4) % 2 == 1, &format!("case {case} {sh:?}"));
         }
     }
 
     /// Merge two sorted, consolidated sides in pieces of `size`, against a reference that
-    /// concatenates them, sorts with corgi's engine, and sums each group of equal rows.
-    fn merge_against_reference(h: &mut Heap, (a, da): (&V, &V), (b, db): (&V, &V), size: Option<std::num::NonZeroUsize>, what: &str) {
+    /// concatenates them, sorts with corgi's engine, and sums each group of equal rows. With
+    /// `withhold`, by `merge_prefix`: the pieces and then the withheld suffix's rows, read from
+    /// its side with that side's diffs, are the reference's rows, and the suffix is the whole
+    /// trailing run of one side past the other's last row (none only where both sides end in
+    /// one row, or both are empty).
+    fn merge_against_reference(h: &mut Heap, (a, da): (&V, &V), (b, db): (&V, &V), size: Option<std::num::NonZeroUsize>, withhold: bool, what: &str) {
         use crate::arrange;
         use crate::flat::bridge::to_corgi;
+        use crate::flat::kernels::order::Run;
+        use std::cmp::Ordering;
         let (ca, cb) = (to_corgi(h, a), to_corgi(h, b));
         let tags: Vec<_> = (0..ca.len()).map(|_|0).chain((0..cb.len()).map(|_|1)).collect();
         let offs: Vec<_> = (0..ca.len()).chain(0..cb.len()).collect();
@@ -1086,21 +1092,47 @@ mod sort_random {
             }
             if sum != 0 { expected.push((perm[start], sum)); }
         }
-        let chunks = h.merge(a, da, b, db, size);
+        let (chunks, suffix) = if withhold { h.merge_prefix(a, da, b, db, size) } else { (h.merge(a, da, b, db, size), None) };
+        // The suffix: its side's rows, their offset in the concatenation, and the other side's rows.
+        let tail = match suffix {
+            Some(Run::A(lo, hi)) => Some((&ca, lo, hi, 0, &cb)),
+            Some(Run::B(lo, hi)) => Some((&cb, lo, hi, ca.len(), &ca)),
+            Some(run) => panic!("{what}: a suffix of both sides, {run:?}"),
+            None => None,
+        };
+        let body = expected.len() - tail.map_or(0, |(_, lo, hi, _, _)| hi - lo);
         let mut at = 0;
         for (rows, diffs) in chunks {
             let rows = to_corgi(h, &rows);
             let n = rows.len();
-            assert_eq!(n, (expected.len() - at).min(size.map_or(usize::MAX, std::num::NonZeroUsize::get)));
+            assert_eq!(n, (body - at).min(size.map_or(usize::MAX, std::num::NonZeroUsize::get)), "{what}");
             assert_ne!(n, 0);
             for (j, d) in h.ints(&diffs).iter().enumerate() {
                 let (i, sum) = expected[at + j];
-                assert_eq!(arrange::compare_at(&rows, j, &cat, i), std::cmp::Ordering::Equal, "{what}");
+                assert_eq!(arrange::compare_at(&rows, j, &cat, i), Ordering::Equal, "{what}");
                 assert_eq!(*d, sum, "{what}");
             }
             at += n;
         }
-        assert_eq!(at, expected.len(), "{what}");
+        assert_eq!(at, body, "{what}");
+        match tail {
+            Some((x, lo, hi, base, y)) => {
+                assert!(lo < hi && hi == x.len(), "{what}: the suffix {lo}..{hi} of {} rows", x.len());
+                for r in lo..hi {
+                    let (i, sum) = expected[at + r - lo];
+                    assert_eq!(arrange::compare_at(x, r, &cat, i), Ordering::Equal, "{what}: suffix row {r}");
+                    assert_eq!(ds[base + r], sum, "{what}: suffix row {r}");
+                }
+                if y.len() == 0 { assert_eq!(lo, 0, "{what}: the other side is empty"); } else {
+                    let last = y.len() - 1;
+                    assert_eq!(arrange::compare_at(x, lo, y, last), Ordering::Greater, "{what}: the suffix starts past the other side");
+                    assert!(lo == 0 || arrange::compare_at(x, lo - 1, y, last) != Ordering::Greater, "{what}: the suffix is the whole trailing run");
+                }
+            }
+            None if withhold => assert!(ca.len() == 0 && cb.len() == 0 || ca.len() > 0 && cb.len() > 0
+                && arrange::compare_at(&ca, ca.len() - 1, &cb, cb.len() - 1) == Ordering::Equal, "{what}: no suffix, but one side ends past the other"),
+            None => {}
+        }
     }
 
     /// Lists of leaves at each storage: empty, short and long rows, many of them prefixes of one
@@ -1169,7 +1201,168 @@ mod sort_random {
                 GroupRun::Both(a, b, c, d) => Run::Both(a, b, c, d),
             }).collect();
             assert_eq!(h.survey(&x, &y), expected, "{what}");
-            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][(case / 12) % 4]), &what);
+            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][(case / 12) % 4]), (case / 2) % 2 == 1, &what);
+        }
+    }
+
+    /// Pool `shape` of `n` rows from small domains, so that rows tie on prefixes and repeat
+    /// (from DDIR's merge tests): integer pairs; strings with shared prefixes; floats with -0.0,
+    /// NaN and infinities; sums of an integer and of a product holding a list; lists of products
+    /// holding strings; and a unit beside bytes. Each with an integer last.
+    fn merge_pool(h: &mut Heap, r: &mut Rng, shape: usize, n: usize) -> V {
+        fn ints(h: &mut Heap, r: &mut Rng, n: usize, k: u64) -> V { h.leaf(ColData::i64((0..n).map(|_| r.below(k) as i64 - 1).collect())) }
+        fn list(h: &mut Heap, r: &mut Rng, n: usize, max: u64, elems: &mut dyn FnMut(&mut Heap, &mut Rng, usize) -> V) -> V {
+            let mut total = 0;
+            let ends: Vec<usize> = (0..n).map(|_| { total += r.below(max + 1) as usize; total }).collect();
+            let e = elems(h, r, total);
+            h.list_with(ends, e)
+        }
+        fn bytes(h: &mut Heap, r: &mut Rng, k: usize) -> V { h.leaf(ColData::u8((0..k).map(|_| b'a' + r.below(2) as u8).collect())) }
+        let first = match shape {
+            0 => ints(h, r, n, 4),
+            1 => list(h, r, n, 4, &mut bytes),
+            2 => {
+                let picks = [0.0, -0.0, 1.5, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+                h.leaf(ColData::f64((0..n).map(|_| picks[r.below(picks.len() as u64) as usize]).collect()))
+            }
+            3 => {
+                let tags: Vec<u8> = (0..n).map(|_| r.below(2) as u8).collect();
+                let mut count = [0i64; 2];
+                let offs: Vec<i64> = tags.iter().map(|&t| { count[t as usize] += 1; count[t as usize] - 1 }).collect();
+                let lane0 = h.leaf(ColData::i64((0..count[0]).map(|_| r.below(3) as i64).collect()));
+                let (x, l) = (ints(h, r, count[1] as usize, 2), list(h, r, count[1] as usize, 3, &mut |h, r, k| ints(h, r, k, 3)));
+                let lane1 = h.prod([x, l]);
+                h.sum(TagsIn::Column { tags, offs }, [lane0, lane1])
+            }
+            4 => list(h, r, n, 3, &mut |h, r, k| { let (x, l) = (ints(h, r, k, 2), list(h, r, k, 2, &mut bytes)); h.prod([x, l]) }),
+            _ => { let (u, b) = (h.unit(n), h.leaf(ColData::u8((0..n).map(|_| r.below(3) as u8).collect()))); h.prod([u, b]) }
+        };
+        let last = ints(h, r, n, 3);
+        h.prod([first, last])
+    }
+
+    /// The merge, whole and by `merge_prefix`, in one piece and in pieces of 3, against the
+    /// reference on DDIR's merge-test shapes, with diffs that cancel where both sides hold a row
+    /// (ported from DDIR's `corgi-merge-tests.rs`).
+    #[test]
+    fn merge_agrees_on_ddir_shapes() {
+        use std::num::NonZeroUsize;
+        let mut r = Rng(0x5eed_1234_dd1e_0001);
+        for shape in 0..6 {
+            for trial in 0..60 {
+                let mut h = Heap::new();
+                let p = 1 + r.below(40) as usize;
+                let pool = merge_pool(&mut h, &mut r, shape, p);
+                let mut side = |h: &mut Heap| {
+                    let k = r.below(50) as usize;
+                    let picks: Vec<usize> = (0..k).map(|_| r.below(p as u64) as usize).collect();
+                    let v = h.gather_rows(&pool, &picks);
+                    let (perm, starts) = h.sort_rows(&v, Ends::Col(&[k as i64]));
+                    let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
+                    let rows = h.gather_copy(&[&v], &vec![0; unique.len()], &unique);
+                    let diff = h.leaf(ColData::i64((0..unique.len()).map(|_| [-1, 1, 2][r.below(3) as usize]).collect()));
+                    (rows, diff)
+                };
+                let ((a, da), (b, db)) = (side(&mut h), side(&mut h));
+                for (size, withhold) in [(None, false), (None, true), (NonZeroUsize::new(3), false), (NonZeroUsize::new(3), true)] {
+                    merge_against_reference(&mut h, (&a, &da), (&b, &db), size, withhold, &format!("shape {shape} trial {trial} size {size:?} withhold {withhold}"));
+                }
+            }
+        }
+    }
+
+    /// The merge on longer inputs, to reach the interleave's word boundaries, batches of tied
+    /// pairs, galloping, a first field shared whole, and pieces that cut words: rows of an
+    /// integer, a string, a float, a list of floats, a list of a unit beside an integer, and a
+    /// last field held as bytes on one side and `i64`s on the other in two trials of three; a
+    /// third of the rows both sides hold cancel (ported from DDIR's `corgi-merge-tests.rs`).
+    #[test]
+    fn merge_agrees_on_long_inputs() {
+        use crate::flat::kernels::order::Run;
+        use std::num::NonZeroUsize;
+        let mut r = Rng(0x1de5_ce47_0000_0002);
+        let picks = [0.0, -0.0, 1.5, f64::NAN, f64::NEG_INFINITY];
+        for trial in 0..24 {
+            let n = 200 + r.below(2000) as usize;
+            let k = 1 + r.below(64);
+            let mut h = Heap::new();
+            let side = |h: &mut Heap, r: &mut Rng, first: Option<Vec<i64>>, wide: bool| {
+                let first = first.unwrap_or_else(|| (0..n).map(|_| r.below(k) as i64).collect());
+                let (mut ends, mut bytes) = (Vec::new(), Vec::new());
+                let (mut fends, mut floats, mut pends, mut pints) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for _ in 0..n {
+                    for _ in 0..r.below(3) { bytes.push(b'a' + r.below(2) as u8); }
+                    ends.push(bytes.len());
+                    if r.below(2) == 0 { floats.push(picks[r.below(picks.len() as u64) as usize]); }
+                    fends.push(floats.len());
+                    if r.below(2) == 0 { pints.push(r.below(2) as i64); }
+                    pends.push(pints.len());
+                }
+                let f0 = h.leaf(ColData::i64(first.clone()));
+                let e = h.leaf(ColData::u8(bytes));
+                let f1 = h.list_with(ends, e);
+                let f2 = h.leaf(ColData::f64((0..n).map(|_| picks[r.below(picks.len() as u64) as usize]).collect()));
+                let e = h.leaf(ColData::f64(floats));
+                let f3 = h.list_with(fends, e);
+                let (u, x) = (h.unit(pints.len()), h.leaf(ColData::i64(pints)));
+                let e = h.prod([u, x]);
+                let f4 = h.list_with(pends, e);
+                let last: Vec<u8> = (0..n).map(|_| r.below(200) as u8).collect();
+                let f5 = h.leaf(if wide { ColData::i64(last.iter().map(|&x| x as i64).collect()) } else { ColData::u8(last) });
+                let v = h.prod([f0, f1, f2, f3, f4, f5]);
+                let (perm, starts) = h.sort_rows(&v, Ends::Col(&[n as i64]));
+                let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
+                let rows = h.gather_copy(&[&v], &vec![0; unique.len()], &unique);
+                let diffs: Vec<i64> = (0..unique.len()).map(|_| r.below(3) as i64 + 1).collect();
+                (rows, diffs, first)
+            };
+            let (a, da, first) = side(&mut h, &mut r, None, trial % 3 != 1);
+            // Every fourth trial, `b` shares `a`'s first column (as a multiset, so whole once sorted).
+            let (b, mut db, _) = side(&mut h, &mut r, (trial % 4 == 0).then_some(first), trial % 3 != 2);
+            // `b` cancels `a`'s diff on every third row `a` also holds.
+            for run in h.survey(&a, &b) {
+                if let Run::Both(i, _, j, _) = run { if j % 3 == 0 { db[j] = -da[i]; } }
+            }
+            let (da, db) = (h.leaf(ColData::i64(da)), h.leaf(ColData::i64(db)));
+            for size in [None, NonZeroUsize::new(100), NonZeroUsize::new(64)] {
+                for withhold in [false, true] {
+                    merge_against_reference(&mut h, (&a, &da), (&b, &db), size, withhold, &format!("trial {trial} size {size:?} withhold {withhold}"));
+                }
+            }
+        }
+    }
+
+    /// The merge reads every storage corgi has for a leaf and a list's row ends, and the two sides
+    /// may store a field differently: affine against `i64`s, bytes against `i64`s, rows of two
+    /// elements (a stride) against row ends, and floats with -0.0 (ported from DDIR's
+    /// `corgi-merge-tests.rs`).
+    #[test]
+    fn merge_reads_every_storage() {
+        use crate::flat::col::{Affine, Kind};
+        use crate::flat::heap::BoundsIn;
+        let n = 300;
+        let mut h = Heap::new();
+        let a = {
+            let f0 = h.affine_leaf(Affine { a: 0, b: 2, len: n }, Kind::I64);
+            let f1 = h.leaf(ColData::u8((0..n).map(|i| (i % 3) as u8).collect()));
+            let e = h.leaf(ColData::u8((0..2 * n).map(|i| (i % 5) as u8).collect()));
+            let f2 = h.list(BoundsIn::Stride { k: 2, rows: n }, e);
+            let f3 = h.leaf(ColData::f64((0..n).map(|i| if i % 2 == 0 { -0.0 } else { 0.0 }).collect()));
+            h.prod([f0, f1, f2, f3])
+        };
+        let b = {
+            let f0 = h.leaf(ColData::i64((0..n as i64).collect()));
+            let f1 = h.leaf(ColData::i64((0..n).map(|i| (i % 3) as i64).collect()));
+            let ends: Vec<usize> = (0..n).map(|i| 2 * i + 2 - (i % 7 == 0) as usize).collect();
+            let e = h.leaf(ColData::i64((0..*ends.last().unwrap()).map(|i| (i % 5) as i64).collect()));
+            let f2 = h.list_with(ends, e);
+            let f3 = h.leaf(ColData::f64((0..n).map(|i| if i % 4 == 0 { -0.0 } else { 0.0 }).collect()));
+            h.prod([f0, f1, f2, f3])
+        };
+        let da = h.leaf(ColData::i64(vec![1; n]));
+        let db = h.leaf(ColData::i64((0..n).map(|i| if i % 5 == 0 { -1 } else { 1 }).collect()));
+        for withhold in [false, true] {
+            merge_against_reference(&mut h, (&a, &da), (&b, &db), std::num::NonZeroUsize::new(64), withhold, &format!("every storage, withhold {withhold}"));
         }
     }
 
