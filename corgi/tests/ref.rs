@@ -1,6 +1,6 @@
 //! `Ref<List<T>>`: referenced list rows. A host may hold them (`Value::Ref`), and the readers
 //! `get`/`gather`/`find`/`slices`/`len` accept a referenced list. The evaluator reads a reference as
-//! a route to the rows it names, so `ref` and `clone` change nothing, and results hold no references.
+//! a route to the rows it names, so `ref` and `clone` change nothing, and read-back can retain the input arena.
 //! These tests pin that a referenced haystack answers exactly as the list it references, and that the
 //! two spellings of a capture — by value and by reference — agree.
 
@@ -65,34 +65,6 @@ fn order_reads_through_references() {
         assert_eq!(corgi::hash(&r), corgi::hash(&v), "{op}");
         assert_eq!(run("input clone", r), v, "{op}");
     }
-}
-
-/// merging reference columns over ONE arena moves row numbers only; over distinct arenas each
-/// arena contributes the rows the result names, once (never once per reference, never its rows
-/// that nothing names), and either way the rows are the rows.
-#[test]
-fn merges_keep_references() {
-    use corgi::arrange::gather_lanes;
-    use std::sync::Arc;
-    // rows [1], [2, 3], [4]
-    let arena = Arc::new(Value::List(vec![1, 3, 4].into(), Box::new(Value::i64(vec![1, 2, 3, 4]))));
-    let a = Value::Ref(arena.clone(), Arc::new(vec![0, 1]));
-    let b = Value::Ref(arena.clone(), Arc::new(vec![2]));
-    let (tags, off) = ([1, 0, 0], [0, 1, 0]);
-    let merged = gather_lanes(&[Some(&a), Some(&b)], &tags, &off);
-    let Value::Ref(p, rows) = &merged else { panic!("a merge of references is references") };
-    assert!(Arc::ptr_eq(p, &arena), "one arena: row numbers only");
-    assert_eq!(**rows, vec![2, 1, 0]);
-
-    // rows [9, 8], [7], [6, 5]
-    let other = Arc::new(Value::List(vec![2, 3, 5].into(), Box::new(Value::i64(vec![9, 8, 7, 6, 5]))));
-    let c = Value::Ref(other, Arc::new(vec![0, 0, 1]));
-    let merged = gather_lanes(&[Some(&a), Some(&c)], &[1, 0, 1, 0, 1], &[0, 0, 1, 1, 2]);
-    let Value::Ref(p, _) = &merged else { panic!() };
-    let Value::List(_, held) = &**p else { panic!("an arena is a list") };
-    assert_eq!((p.len(), held.len()), (4, 6), "a's two rows and c's two, each once; c's unnamed [6, 5] left behind");
-    let expect = Value::List(vec![2, 3, 5, 7, 8].into(), Box::new(Value::i64(vec![9, 8, 1, 9, 8, 2, 3, 7])));
-    assert_eq!(run("input clone", merged), expect);
 }
 
 /// a fold whose seed is a reference reads it as the rows it names.
@@ -263,4 +235,69 @@ fn a_miss_survives_gathering_references_twice() {
     let empty = Value::List(vec![1].into(), Box::new(Value::List(vec![0].into(), Box::new(Value::i64(vec![])))));
     assert_eq!(by_ref, by_val);
     assert_eq!(by_ref, empty);
+}
+
+/// Reading a route back keeps its arena through both public boundaries.
+#[test]
+fn gather_and_graph_keep_shared_list_storage() {
+    use corgi::flat::{bridge::{into_corgi, view}, heap::Heap};
+    use std::sync::Arc;
+
+    let arena = Arc::new(Value::List(corgi::Bounds::Stride(1024, 1), Box::new(Value::i64((0..1024).collect()))));
+    let input = Value::Ref(arena.clone(), Arc::new(vec![0; 1024]));
+    let expanded = Value::List(corgi::Bounds::Stride(1024, 1024), Box::new(Value::i64((0..1024).cycle().take(1024 * 1024).collect())));
+    let hashes = corgi::hash(&expanded);
+    let mut h = Heap::new();
+    let x = view(&mut h, &input);
+    let picked = h.gather_rows(&x, &(0..1024).rev().collect::<Vec<_>>());
+    for result in [into_corgi(h, &input, picked), run("input", input.clone())] {
+        let Value::Ref(backing, _) = &result else { panic!("lost the shared arena") };
+        assert!(Arc::ptr_eq(backing, &arena));
+        assert_eq!(corgi::bytes::length_in_bytes(&result), 16_456);
+        assert_eq!(corgi::hash(&result), hashes);
+    }
+}
+
+#[test]
+fn clone_expands_only_its_own_output() {
+    let (input, expected) = sub_list_references();
+    assert_eq!(run("(input, input clone)", input.clone()), Value::Prod(vec![input, expected]));
+}
+
+/// A route over a product, list, and sum composes the reference's indices at the bottom.
+#[test]
+fn nested_gather_keeps_the_arena_and_the_order_of_rows() {
+    use corgi::flat::{bridge::{to_corgi, view}, heap::Heap};
+    use std::sync::Arc;
+
+    let arena = Arc::new(haystack());
+    let refs = Value::Ref(arena.clone(), Arc::new(vec![2, 0, 1]));
+    let sum = Value::sum(vec![0, 0, 0], vec![refs, Value::Unit(0)]);
+    let v = Value::Prod(vec![Value::List(vec![1, 3].into(), Box::new(sum))]);
+    let mut h = Heap::new();
+    let x = view(&mut h, &v);
+    let g = h.gather_rows(&x, &[1, 0, 1]);
+    let Value::Prod(fields) = to_corgi(&mut h, &g) else { panic!() };
+    let Value::List(ends, elems) = &fields[0] else { panic!() };
+    assert_eq!(ends.to_vec(), [2, 3, 5]);
+    let Value::Sum(_, lanes) = elems.as_ref() else { panic!() };
+    let Value::Ref(backing, rows) = &lanes[0] else { panic!() };
+    assert!(Arc::ptr_eq(backing, &arena));
+    assert_eq!(rows.as_slice(), [0, 1, 2, 0, 1]);
+}
+
+#[test]
+fn a_missed_reference_reads_back_as_an_encodable_empty_row() {
+    use corgi::flat::{bridge::{to_corgi, view}, heap::Heap};
+    let input = Value::Ref(haystack().into(), vec![2, 0].into());
+    let mut h = Heap::new();
+    let x = view(&mut h, &input);
+    let g = h.gather_rows(&x, &[1, usize::MAX, 0]);
+    let output = to_corgi(&mut h, &g);
+    assert!(matches!(output, Value::Ref(..)));
+    let mut bytes = Vec::new();
+    corgi::bytes::write_to(&output, &mut bytes).unwrap();
+    assert_eq!(corgi::bytes::read_from(&bytes).unwrap().0, output);
+    let expected = Value::List(vec![2, 2, 3].into(), Box::new(Value::i64(vec![10, 11, 30])));
+    assert_eq!(run("input clone", output), expected);
 }

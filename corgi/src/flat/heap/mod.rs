@@ -201,6 +201,8 @@ pub struct Heap<'a> {
     /// Whether a gather from one source makes a route rather than a copy (on unless turned off,
     /// for comparing the two).
     pub(crate) routes: bool,
+    /// Routes borrowed from a Value::Ref, including routes composed from them.
+    pub(crate) ref_routes: std::collections::HashMap<usize, &'a Arc<crate::Value>>,
     pub(crate) hdrs: Vec<Header>,
     /// Children of products and sums: indices into `hdrs`.
     pub(crate) kids: Vec<usize>,
@@ -577,7 +579,7 @@ impl<'a> Heap<'a> {
                 self.release_col(offs);
                 for i in start..start + n { self.release_node(self.kids[i]) }
             }
-            NodeKind::Select { base, positions } => { self.release_node(base); self.release_node(positions); }
+            NodeKind::Select { base, positions } => { self.ref_routes.remove(&n); self.release_node(base); self.release_node(positions); }
         }
     }
 
@@ -739,6 +741,7 @@ impl<'a> Heap<'a> {
 
     /// Release everything. Handles from before are invalid after. The arrays keep their capacity.
     pub fn reset(&mut self) {
+        self.ref_routes.clear();
         self.cols.clear();
         self.crefs.clear();
         self.hdrs.clear();

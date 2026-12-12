@@ -50,7 +50,7 @@ mod sort;
 mod survey;
 pub use survey::{Item, Items};
 
-use differ::Pairs;
+pub(super) use differ::Pairs;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -104,8 +104,7 @@ impl<'a> Heap<'a> {
     }
 
     /// The rows of `v` in structural order within each segment of `ends` (stable): the
-    /// permutation, and where each run of equal rows starts. A host's arrangement sort (corgi's
-    /// `sort_blocks`).
+    /// permutation, and where each run of equal rows starts. Used for a host's segmented arrangement sort.
     pub fn sort_rows(&mut self, v: &V, ends: Ends) -> (Vec<usize>, Vec<bool>) {
         let (perm, starts, _) = self.sort_within(v.0, &ends, false);
         (perm, starts)
@@ -147,7 +146,7 @@ impl<'a> Heap<'a> {
     }
 
     /// The ends of the runs of equal neighbouring rows in `v`: the last is `v`'s row count. A
-    /// host's run boundaries (corgi's `group_bounds`), on rows sorted, or grouped (as by hash),
+    /// host's run boundaries, on rows sorted, or grouped (as by hash),
     /// so that equal rows are next to each other.
     ///
     /// It needs equality only, not order: see [`Heap::pairs_differ`].
@@ -165,7 +164,7 @@ impl<'a> Heap<'a> {
         ends
     }
 
-    /// How two sorted values interleave, as maximal runs (corgi's `survey_groups`): rows of one
+    /// How two sorted values interleave, as maximal runs: rows of one
     /// side all below the other side's next row, or a class of rows equal on both sides.
     ///
     /// A column at a time, in place, with galloping merges: the work follows the runs reported,

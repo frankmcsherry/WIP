@@ -233,14 +233,14 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
 /// headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
 /// the one copy: corgi holds a float as its order key, the arena as the float.
 pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
-    use crate::arrange::{borrowed_leaf, sum_columns, Leaf};
+    use crate::Leaf;
     use crate::flat::col::Lane;
     let words = |xs: &'a [usize]| -> &'a [i64] { bytemuck::cast_slice(xs) };
     match v {
-        Value::Prim(_) => match borrowed_leaf(v) {
+        Value::Prim(_) => match v.borrowed_leaf() {
             Some(Leaf::I64(xs)) => h.leaf(Lane::I64(xs)),
             Some(Leaf::U8(xs)) => h.leaf(Lane::U8(xs)),
-            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| crate::arrange::f64_of_key(w)).collect())),
+            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| crate::f64_of_key(w)).collect())),
             None => to_flat(h, v),
         },
         Value::Unit(n) => h.unit(*n),
@@ -254,7 +254,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
         }
         Value::Sum(tags, lanes) => {
             let ls: Vec<V> = lanes.iter().map(|l| view(h, l)).collect();
-            match sum_columns(tags) {
+            match tags.sum_columns() {
                 Some((t, o)) => h.sum_borrowed(Lane::U8(t), Lane::I64(words(o)), ls),
                 None => {
                     let n = v.len();
@@ -270,6 +270,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
             let a = view(h, arena);
             let at = h.leaf(Lane::I64(words(rows.as_slice())));
             let out = h.route_to(&a, &at);
+            if h.peek(&out).is_some() { h.ref_routes.insert(out.id(), arena); }
             h.release(a);
             h.release(at);
             out
@@ -278,10 +279,10 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
 }
 
 /// The flat value `v` as a corgi value, for a host that still holds `crate::Value` while it
-/// moves off it (DDIR): every route is resolved, affine columns are written out, and a sum's
+/// moves off it (DDIR): routes over input references keep their arenas, other routes are resolved, affine columns are written out, and a sum's
 /// lanes are put in row order, as corgi's offsets assume. Temporary: it goes with `Value`.
 pub fn to_corgi(h: &mut Heap, v: &V) -> Value {
-    h.flat_all(v);
+    prepare(h, v.id());
     Readout { input: None, take: false, moved: Vec::new() }.value(h, v.id())
 }
 
@@ -293,21 +294,28 @@ pub fn to_corgi(h: &mut Heap, v: &V) -> Value {
 /// It consumes the arena, so a host reads out all of an operation's results in one call, as
 /// one value. Temporary, as `to_corgi` is: it goes with `Value`.
 pub fn into_corgi(mut h: Heap, input: &Value, v: V) -> Value {
-    h.flat_all(&v);
     // A sum whose lanes are out of row order is read out by gathering its lanes, which reads
     // their columns after others may have moved out: then every column is copied.
-    let take = sums_in_order(&h, v.id());
+    let take = prepare(&mut h, v.id());
     Readout { input: Some(input), take, moved: Vec::new() }.value(&mut h, v.id())
 }
 
-/// Whether every sum in `n` holds its lanes' rows in row order.
-fn sums_in_order(h: &Heap, n: usize) -> bool {
+/// Resolve routes except those read back as references. Return whether every sum can be
+/// read in place, before any leaf buffer moves out of the arena.
+fn prepare(h: &mut Heap, n: usize) -> bool {
+    if h.ref_routes.contains_key(&n) { return true; }
+    h.flat_node(n);
     match h.hdrs[n].kind {
+        NodeKind::Prod { start, n: k } | NodeKind::Sum { start, n: k, .. } => {
+            let mut ordered = !matches!(h.hdrs[n].kind, NodeKind::Sum { in_order: false, .. });
+            for i in start..start + k {
+                ordered &= prepare(h, h.kids[i]);
+            }
+            ordered
+        }
+        NodeKind::List { elems, .. } => prepare(h, elems),
         NodeKind::Leaf { .. } => true,
-        NodeKind::Prod { start, n: k } => h.kids[start..start + k].iter().all(|&c| sums_in_order(h, c)),
-        NodeKind::Sum { start, n: k, in_order, .. } => in_order && h.kids[start..start + k].iter().all(|&c| sums_in_order(h, c)),
-        NodeKind::List { elems, .. } => sums_in_order(h, elems),
-        NodeKind::Select { .. } => false,
+        NodeKind::Select { .. } => unreachable!("route resolved above"),
     }
 }
 
@@ -330,7 +338,7 @@ impl Readout<'_> {
                 Kind::F64 => Value::f64(Vec::new()),
                 Kind::I64 => Value::i64(Vec::new()),
             },
-            NodeKind::Leaf { col, kind } => self.leaf(h, col, kind),
+            NodeKind::Leaf { col, kind } => self.leaf(h, n, col, kind),
             NodeKind::Prod { n: 0, .. } => Value::Unit(rows),
             NodeKind::Prod { start, n: k } => {
                 let kids: Vec<usize> = h.kids[start..start + k].to_vec();
@@ -377,7 +385,8 @@ impl Readout<'_> {
                 let lanes = lanes.into_iter().enumerate().map(|(l, lane)| {
                     let at = by.lane(l);
                     let src = h.handle(lane);
-                    let g = h.gather_copy(&[&src], &vec![0; at.len()], at);
+                    let g = h.gather_rows(&src, at);
+                    prepare(h, g.id());
                     h.release(src);
                     let out = self.value(h, g.id());
                     h.release(g);
@@ -385,12 +394,22 @@ impl Readout<'_> {
                 }).collect();
                 Value::sum(tags, lanes)
             }
-            NodeKind::Select { .. } => unreachable!("resolved by flat_all"),
+            NodeKind::Select { positions, .. } => {
+                let arena = h.ref_routes[&n];
+                let mut rows = h.positions_of(positions);
+                let len = arena.len();
+                let arena = if rows.iter().any(|&r| r >= len) {
+                    let (arena, empty) = crate::value::with_empty_row(arena);
+                    for r in &mut rows { if *r >= len { *r = empty; } }
+                    arena
+                } else { arena.clone() };
+                Value::Ref(arena, rows.into())
+            }
         }
     }
 
     /// A leaf's column: the input's own buffer, a buffer the arena wrote moved out, or a copy.
-    fn leaf(&mut self, h: &mut Heap, col: usize, kind: Kind) -> Value {
+    fn leaf(&mut self, h: &mut Heap, n: usize, col: usize, kind: Kind) -> Value {
         if let Some((_, v)) = self.moved.iter().find(|(c, _)| *c == col) { return v.clone(); }
         if let (Some(input), crate::flat::heap::Slot::Borrowed(lane)) = (self.input, &h.cols[col]) {
             let (at, len) = match lane {
@@ -400,7 +419,9 @@ impl Readout<'_> {
             };
             if let Some(v) = input_leaf(input, at, len) { return v; }
         }
-        if self.take {
+        // Metadata may still read this column. A preserved route can also hold the leaf
+        // header itself as its positions, without adding a column reference.
+        if self.take && h.crefs[col] == 1 && (h.ref_routes.is_empty() || h.hdrs[n].refs == 1) {
             if let crate::flat::heap::Slot::Local(_) = h.cols[col] {
                 let crate::flat::heap::Slot::Local(d) = std::mem::replace(&mut h.cols[col], crate::flat::heap::Slot::Dead) else { unreachable!() };
                 let v = match d.store {
@@ -430,9 +451,9 @@ fn affine_value(f: crate::flat::col::Affine, kind: Kind) -> Value {
 /// The leaf of `v` whose buffer starts at address `at` and holds `len` elements, if any: a column
 /// the arena borrowed and handed back unchanged.
 fn input_leaf(v: &Value, at: usize, len: usize) -> Option<Value> {
-    use crate::arrange::{borrowed_leaf, Leaf};
+    use crate::Leaf;
     match v {
-        Value::Prim(_) => match borrowed_leaf(v)? {
+        Value::Prim(_) => match v.borrowed_leaf()? {
             Leaf::I64(xs) => (xs.as_ptr() as usize == at && xs.len() == len).then(|| v.clone()),
             Leaf::U8(xs) => (xs.as_ptr() as usize == at && xs.len() == len).then(|| v.clone()),
             Leaf::F64Keys(_) => None,

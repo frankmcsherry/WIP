@@ -524,16 +524,16 @@ impl<'a> Heap<'a> {
     /// storage matched once (an affine column read as `a + b * i`, a `u8` column widened per
     /// element), one element compare per pair, no widening copy. A row past a leaf's column (a
     /// miss) reads as the default, zero.
-    fn leaf_signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
-        fn go<K: Ord>(x: impl Fn(usize) -> K, y: impl Fn(usize) -> K, ia: &[usize], ib: &[usize]) -> Vec<i8> {
-            ia.iter().zip(ib).map(|(&i, &j)| x(i).cmp(&y(j)) as i8).collect()
+    fn leaf_signs<const EQ: bool>(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        fn go<const EQ: bool, K: Ord>(x: impl Fn(usize) -> K, y: impl Fn(usize) -> K, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+            ia.iter().zip(ib).map(|(&i, &j)| compare::<EQ, _>(&x(i), &y(j))).collect()
         }
         let (ca, cb) = (self.leaf_ref(a).expect("compare: shape mismatch"), self.leaf_ref(b).expect("compare: shape mismatch"));
         // The guard against a miss is the bounds check a read would make anyway.
         if let (ColRef::F64(x), ColRef::F64(y)) = (ca, cb) {
-            return go(|i| key(x.get(i).copied().unwrap_or_default()), |j| key(y.get(j).copied().unwrap_or_default()), ia, ib);
+            return go::<EQ, _>(|i| key(x.get(i).copied().unwrap_or_default()), |j| key(y.get(j).copied().unwrap_or_default()), ia, ib);
         }
-        with_ints_or_zero!(ca, |x| with_ints_or_zero!(cb, |y| go(x, y, ia, ib)))
+        with_ints_or_zero!(ca, |x| with_ints_or_zero!(cb, |y| go::<EQ, _>(x, y, ia, ib)))
     }
 
     /// The order of row pairs of lists whose elements are leaves `a` and `b`, rows given by row
@@ -541,12 +541,12 @@ impl<'a> Heap<'a> {
     /// elements are not leaves. The storages and the row ends are matched once, and each pair is
     /// one slice comparison (floats by their keys; integers at different storages, or affine,
     /// element by element through their readers). A missed row is empty.
-    fn row_signs(&self, a: usize, b: usize, ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
+    fn row_signs<const EQ: bool>(&self, a: usize, b: usize, ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
         Some(match (self.leaf_ref(a)?, self.leaf_ref(b)?) {
-            (ColRef::U8(x), ColRef::U8(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| x[a0..a1].cmp(&y[b0..b1])),
-            (ColRef::I64(x), ColRef::I64(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| x[a0..a1].cmp(&y[b0..b1])),
-            (ColRef::F64(x), ColRef::F64(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| x[a0..a1].iter().map(|&v| key(v)).cmp(y[b0..b1].iter().map(|&v| key(v)))),
-            (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| (a0..a1).map(&x).cmp((b0..b1).map(&y))))),
+            (ColRef::U8(x), ColRef::U8(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| compare::<EQ, _>(&x[a0..a1], &y[b0..b1])),
+            (ColRef::I64(x), ColRef::I64(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| compare::<EQ, _>(&x[a0..a1], &y[b0..b1])),
+            (ColRef::F64(x), ColRef::F64(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>(x[a0..a1].iter().copied().map(key), y[b0..b1].iter().copied().map(key))),
+            (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>((a0..a1).map(&x), (b0..b1).map(&y))))),
         })
     }
 
@@ -561,15 +561,31 @@ impl<'a> Heap<'a> {
     /// route or past a node's rows) reads as the default of the node's type: zero, the empty
     /// list, a sum's first lane at its default.
     pub fn signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        self.compare_pairs::<false>(a, b, ia, ib)
+    }
+
+    /// Indexed structural equality of two values of the same shape. Each result is zero
+    /// for equal rows and one otherwise. A missing row reads as its shape's default.
+    pub fn equal_idx(&self, a: &V, b: &V, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        assert_eq!(ia.len(), ib.len(), "equal_idx: pair count");
+        self.compare_pairs::<true>(a.id(), b.id(), ia, ib)
+    }
+
+    fn compare_pairs<const EQ: bool>(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+        if EQ && a == b {
+            let mut differ = vec![0; ia.len()];
+            self.pairs_differ(a, super::order::Pairs::Explicit(ia, ib), &mut differ);
+            return differ.into_iter().map(|d| d as i8).collect();
+        }
         if matches!(self.hdrs[a].kind, NodeKind::Select { .. }) || matches!(self.hdrs[b].kind, NodeKind::Select { .. }) {
             // The pairs mapped through the routes' positions, a miss to `MISS`; then the bases.
             let (a, pa) = self.through(a, &Path::top());
             let (b, pb) = self.through(b, &Path::top());
-            return self.signs(a, b, &pa.map(ia), &pb.map(ib));
+            return self.compare_pairs::<EQ>(a, b, &pa.map(ia), &pb.map(ib));
         }
         let n = ia.len();
         match self.hdrs[a].kind {
-            NodeKind::Leaf { .. } => self.leaf_signs(a, b, ia, ib),
+            NodeKind::Leaf { .. } => self.leaf_signs::<EQ>(a, b, ia, ib),
             NodeKind::Prod { start: sa, n: k } => {
                 let NodeKind::Prod { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
                 let mut out = vec![0i8; n];
@@ -578,35 +594,39 @@ impl<'a> Heap<'a> {
                     let tied: Vec<usize> = crate::flat::kernels::where_kept(n, |i| out[i] == 0);
                     if tied.is_empty() { break; }
                     let (ta, tb): (Vec<usize>, Vec<usize>) = tied.iter().map(|&i| (ia[i], ib[i])).unzip();
-                    let s = self.signs(self.kids[sa + f], self.kids[sb + f], &ta, &tb);
+                    let s = self.compare_pairs::<EQ>(self.kids[sa + f], self.kids[sb + f], &ta, &tb);
                     for (&i, s) in tied.iter().zip(s) { out[i] = s; }
                 }
                 out
             }
-            NodeKind::List { elems, .. } => self.list_signs(a, b, elems, ia, ib),
-            NodeKind::Sum { .. } => self.sum_signs(a, b, ia, ib),
+            NodeKind::List { elems, .. } => self.list_signs::<EQ>(a, b, elems, ia, ib),
+            NodeKind::Sum { .. } => self.sum_signs::<EQ>(a, b, ia, ib),
             NodeKind::Select { .. } => unreachable!("read through above"),
         }
     }
 
     /// [`Heap::signs`] for lists `a` and `b`, the elements of `a` being node `ea`.
-    fn list_signs(&self, a: usize, b: usize, ea: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+    fn list_signs<const EQ: bool>(&self, a: usize, b: usize, ea: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
         let n = ia.len();
         let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
         // Lists of leaves: each pair of rows compared as two slices.
         let (ra, rb) = (self.ends(a), self.ends(b));
-        if let Some(out) = self.row_signs(ea, eb, ra, rb, ia, ib) { return out; }
+        if let Some(out) = self.row_signs::<EQ>(ea, eb, ra, rb, ia, ib) { return out; }
         let sa: Vec<(usize, usize)> = ia.iter().map(|&r| ra.span(r)).collect();
         let sb: Vec<(usize, usize)> = ib.iter().map(|&r| rb.span(r)).collect();
         // Elements of one value decide nothing: rows order by their lengths.
-        if self.one_value(ea) { return sa.iter().zip(&sb).map(|(x, y)| (x.1 - x.0).cmp(&(y.1 - y.0)) as i8).collect(); }
+        if self.one_value(ea) { return sa.iter().zip(&sb).map(|(x, y)| compare::<EQ, _>(&(x.1 - x.0), &(y.1 - y.0))).collect(); }
         // Lists of anything else: position by position over the pairs still tied, so a
         // pair is read only up to its first difference, in windows of positions
         // (`by_windows`), doubling where an element has a bounded size (it holds no list).
         let doubling = !self.holds_list(ea) && !self.holds_list(eb);
         let mut out = vec![0i8; n];
-        crate::flat::kernels::by_windows(&mut out, |k| (sa[k], sb[k]), (0..n).collect(), doubling, |out, owner, pa, pb| {
-            let s = self.signs(ea, eb, pa, pb);
+        let live = if EQ {
+            for k in 0..n { out[k] = ((sa[k].1 - sa[k].0) != (sb[k].1 - sb[k].0)) as i8; }
+            crate::flat::kernels::where_kept(n, |k| out[k] == 0)
+        } else { (0..n).collect() };
+        crate::flat::kernels::by_windows(&mut out, |k| (sa[k], sb[k]), live, doubling, |out, owner, pa, pb| {
+            let s = self.compare_pairs::<EQ>(ea, eb, pa, pb);
             // A pair's elements are in position order: its first nonzero sign decides it.
             for (&k, s) in owner.iter().zip(s) {
                 out[k] = select_unpredictable(out[k] == 0, s, out[k]);
@@ -615,14 +635,14 @@ impl<'a> Heap<'a> {
             // A pair still tied whose shorter row ended in the window is decided by length,
             // without a branch on the data, and stays live only if still tied with neither ended.
             let (la, lb) = (sa[k].1 - sa[k].0, sb[k].1 - sb[k].0);
-            out[k] = select_unpredictable(out[k] == 0 && ended, la.cmp(&lb) as i8, out[k]);
+            out[k] = select_unpredictable(out[k] == 0 && ended, compare::<EQ, _>(&la, &lb), out[k]);
             out[k] == 0 && !ended
         });
         out
     }
 
     /// [`Heap::signs`] for sums `a` and `b`.
-    fn sum_signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+    fn sum_signs<const EQ: bool>(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
         let n = ia.len();
         let NodeKind::Sum { start: sa, n: lanes, .. } = self.hdrs[a].kind else { unreachable!() };
         let NodeKind::Sum { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
@@ -630,14 +650,14 @@ impl<'a> Heap<'a> {
         let (lb, ob) = self.lanes_of(b, ib);
         let ta: Vec<(usize, usize)> = la.into_iter().zip(oa).collect();
         let tb: Vec<(usize, usize)> = lb.into_iter().zip(ob).collect();
-        let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| x.0.cmp(&y.0) as i8).collect();
+        let mut out: Vec<i8> = ta.iter().zip(&tb).map(|(x, y)| compare::<EQ, _>(&x.0, &y.0)).collect();
         // The pairs still tied, grouped by their lane in one pass: each lane reads only its own.
         let tied = crate::flat::kernels::by_lane(n, lanes, |k| std::hint::select_unpredictable(out[k] == 0, ta[k].0, lanes), |k| k, false);
         for l in 0..lanes {
             let same = tied.lane(l);
             if same.is_empty() { continue; }
             let (pa, pb): (Vec<usize>, Vec<usize>) = same.iter().map(|&k| (ta[k].1, tb[k].1)).unzip();
-            let s = self.signs(self.kids[sa + l], self.kids[sb + l], &pa, &pb);
+            let s = self.compare_pairs::<EQ>(self.kids[sa + l], self.kids[sb + l], &pa, &pb);
             for (&k, s) in same.iter().zip(s) { out[k] = s; }
         }
         out
@@ -646,9 +666,9 @@ impl<'a> Heap<'a> {
 
 /// Pairs of rows compared by `f` on their element ranges, rows given by row ends `ra` and `rb`
 /// (a row past the ends, a miss, is empty): one loop for each pairing of row-end storages.
-fn by_ends(ra: Ends, rb: Ends, ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> std::cmp::Ordering) -> Vec<i8> {
-    fn go(sa: impl Fn(usize) -> (usize, usize), sb: impl Fn(usize) -> (usize, usize), ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> std::cmp::Ordering) -> Vec<i8> {
-        ia.iter().zip(ib).map(|(&i, &j)| f(sa(i), sb(j)) as i8).collect()
+fn by_ends(ra: Ends, rb: Ends, ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> i8) -> Vec<i8> {
+    fn go(sa: impl Fn(usize) -> (usize, usize), sb: impl Fn(usize) -> (usize, usize), ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> i8) -> Vec<i8> {
+        ia.iter().zip(ib).map(|(&i, &j)| f(sa(i), sb(j))).collect()
     }
     fn col(e: &[i64]) -> impl Fn(usize) -> (usize, usize) + '_ { move |r| if r < e.len() { (if r == 0 { 0 } else { e[r - 1] as usize }, e[r] as usize) } else { (0, 0) } }
     fn aff(f: Affine) -> impl Fn(usize) -> (usize, usize) { move |r| if r < f.len { (if r == 0 { 0 } else { f.at(r - 1) as usize }, f.at(r) as usize) } else { (0, 0) } }
@@ -658,6 +678,15 @@ fn by_ends(ra: Ends, rb: Ends, ia: &[usize], ib: &[usize], f: impl Fn((usize, us
         (Ends::Affine(p), Ends::Col(q)) => go(aff(p), col(q), ia, ib, f),
         (Ends::Affine(p), Ends::Affine(q)) => go(aff(p), aff(q), ia, ib, f),
     }
+}
+
+/// Equality and ordering share the descent through fields, lanes and routes.
+fn compare<const EQ: bool, T: Ord + ?Sized>(x: &T, y: &T) -> i8 {
+    if EQ { (x != y) as i8 } else { x.cmp(y) as i8 }
+}
+
+fn compare_iter<const EQ: bool, T: Ord>(x: impl ExactSizeIterator<Item = T>, y: impl ExactSizeIterator<Item = T>) -> i8 {
+    if EQ { (x.len() != y.len() || !x.eq(y)) as i8 } else { x.cmp(y) as i8 }
 }
 
 /// Division of an `i64` by a constant `d` with no divide: the multiplier `m` and shift `s` that make

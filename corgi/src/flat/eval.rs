@@ -233,6 +233,14 @@ impl Eval {
             Op::Id | Op::Check(_) => x,
             // `ref` is a semantic no-op: a route over the whole value would only be resolved later.
             Op::Ref => x,
+            Op::Clone if h.holds_ref_route(x.id()) => {
+                // Clone expands even references inside a product, list or sum. Copying leaves
+                // routes held by another output intact.
+                let rows: Vec<_> = (0..h.rows(&x)).collect();
+                let out = h.gather_copy(&[&x], &vec![0; rows.len()], &rows);
+                h.release(x);
+                out
+            }
             Op::Clone => { h.flat(&x); x }
             Op::Field(i) => h.field(x, *i),
             Op::Lit(c) => {

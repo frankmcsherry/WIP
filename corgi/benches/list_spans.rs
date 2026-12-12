@@ -8,7 +8,31 @@
 //! The cases are `survey`, `sort`, `bare`, `pairs`, `hash`, `compare`, `positions`, `select` and
 //! `lanes`. `LANES_RUN=1` makes `lanes` take single rows from alternating sources.
 
-use corgi::arrange::{compare_idx, gather, gather_lanes, sort_perm, survey_groups};
+mod kernels;
+use kernels::{gather_lanes, sort_perm};
+use corgi::flat::{bridge::view, heap::Heap, kernels::order::Run};
+
+fn compare_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+    let mut h = Heap::new();
+    let (a, b) = (view(&mut h, a), view(&mut h, b));
+    h.signs(a.id(), b.id(), ia, ib)
+}
+
+fn survey_groups(a: &Value, b: &Value) -> Vec<Run> {
+    let mut h = Heap::new();
+    let (a, b) = (view(&mut h, a), view(&mut h, b));
+    h.survey(&a, &b)
+}
+
+fn group_bounds(v: &Value) -> Vec<usize> {
+    let mut h = Heap::new();
+    let x = view(&mut h, v);
+    h.group_bounds(&x)
+}
+
+fn gather(v: &Value, rows: &[usize]) -> Value {
+    gather_lanes(&[v], &vec![0; rows.len()], rows)
+}
 use corgi::{Bounds, Value};
 use std::hint::black_box;
 use std::time::Instant;
@@ -120,7 +144,7 @@ fn main() {
         for (name, v) in [("fixed 24", &a), ("ragged bounds, rows of 24", &loose)] {
             let t = best(reps, n, || { black_box(compare_idx(black_box(v), black_box(v), &ia, &ib)); });
             println!("{:<52} {t:8.2} ns/row", format!("compare pairs, {name}"));
-            let t = best(reps, n, || { black_box(corgi::arrange::group_bounds(black_box(v))); });
+            let t = best(reps, n, || { black_box(group_bounds(black_box(v))); });
             println!("{:<52} {t:8.2} ns/row", format!("group bounds, {name}"));
         }
     }
@@ -190,7 +214,7 @@ fn main() {
             for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
                 let srcs: Vec<Value> = at.iter().map(|&rows| lists(&mut rng, rows, 1024, k, 0, false, leaf, |_, rng| rng.below(1024))).collect();
                 assert!(matches!(&srcs[0], Value::List(Bounds::Stride(..), _)));
-                let refs: Vec<Option<&Value>> = srcs.iter().map(Some).collect();
+                let refs: Vec<&Value> = srcs.iter().collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });
                 println!("{:<52} {t:8.2} ns/row", format!("lanes  {lname}, fixed {k}"));
                 // the same rows under ragged bounds: one more row of another length in each source.
@@ -200,7 +224,7 @@ fn main() {
                     ends.push(rows * k);
                     Value::List(Bounds::Offsets(ends.into()), v.clone())
                 }).collect();
-                let refs: Vec<Option<&Value>> = ragged.iter().map(Some).collect();
+                let refs: Vec<&Value> = ragged.iter().collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });
                 println!("{:<52} {t:8.2} ns/row", format!("lanes  {lname}, ragged bounds, rows of {k}"));
             }

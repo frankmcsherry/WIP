@@ -1,4 +1,4 @@
-//! How two sorted values interleave, a column at a time (corgi's `survey_groups`), and where rows
+//! How two sorted values interleave, a column at a time ([`Heap::survey`]), and where rows
 //! of one value fall in ranges of another sorted one (`find`): the same walk, from one class of
 //! all rows, or from a class for each pair of needle and haystack lists.
 //!
