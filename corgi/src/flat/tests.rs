@@ -1948,6 +1948,82 @@ mod sort_random {
             }
         }
 
+        /// The declared shape `sh` as corgi's `Shape`.
+        fn declared(sh: &Sh) -> crate::Shape {
+            use crate::Shape as S;
+            match sh {
+                Sh::Float => S::Float,
+                Sh::Prod(fs) if fs.is_empty() => S::Unit,
+                Sh::Prod(fs) => S::Prod(fs.iter().map(declared).collect()),
+                Sh::Sum(ls) => S::Sum(ls.iter().map(declared).collect()),
+                Sh::List(e) => S::List(Box::new(declared(e))),
+                _ => S::Int,
+            }
+        }
+
+        /// A row of shape `s` as its normal form holds it (`Shape::normal`), in the model.
+        fn normal_row(v: Val, s: &crate::Shape) -> Val {
+            use crate::Shape as S;
+            match (s, v) {
+                (S::Prod(fs), Val::T(xs)) => {
+                    let mut kept: Vec<Val> = fs.iter().zip(xs).filter(|(f, _)| f.normal() != S::Unit).map(|(f, x)| normal_row(x, f)).collect();
+                    if kept.len() == 1 { kept.pop().unwrap() } else { Val::T(kept) }
+                }
+                (S::Sum(ls), Val::S(_, x)) if ls.len() == 1 => normal_row(*x, &ls[0]),
+                (S::Sum(ls), Val::S(t, _)) if ls.iter().all(|l| l.normal() == S::Unit) => Val::I(t as i64),
+                (S::Sum(ls), Val::S(t, x)) => Val::S(t, Box::new(normal_row(*x, &ls[t]))),
+                (S::List(e), Val::L(xs)) if e.normal() == S::Unit => Val::I(xs.len() as i64),
+                (S::List(e), Val::L(xs)) => Val::L(xs.into_iter().map(|x| normal_row(x, e)).collect()),
+                (_, v) => v,
+            }
+        }
+
+        /// The normal form keeps order and equality: any two rows compare as their normal forms do,
+        /// on random shapes with units, one-field products, sums and lists, routes and misses.
+        #[test]
+        fn review_normal_shape_keeps_order() {
+            let mut r = Rng(0x0f0f_5aa5_2026_1208);
+            let mut changed = 0;
+            for case in 0..6000 {
+                // Half the shapes from the usual generator, half heavy in units.
+                fn unity(r: &mut Rng, depth: u32) -> Sh {
+                    if depth == 0 || r.below(3) == 0 { return if r.below(2) == 0 { Sh::Prod(Vec::new()) } else { Sh::Int }; }
+                    match r.below(3) {
+                        0 => Sh::Prod((0..1 + r.below(3)).map(|_| unity(r, depth - 1)).collect()),
+                        1 => Sh::Sum((0..2 + r.below(2)).map(|_| unity(r, depth - 1)).collect()),
+                        _ => Sh::List(Box::new(unity(r, depth - 1))),
+                    }
+                }
+                let sh = if case % 2 == 0 { shape(&mut r, 4) } else { unity(&mut r, 4) };
+                let s = declared(&sh);
+                changed += (s.normal() != s) as usize;
+                assert_eq!(s.normal().normal(), s.normal(), "case {case} {s}: normal twice");
+                let n = 1 + r.below(12) as usize;
+                let mut h = Heap::new();
+                let v = value(&mut h, &mut r, &sh, n);
+                let rows: Vec<Val> = (0..n).map(|i| val(&h, v.id(), i)).collect();
+                let norm: Vec<Val> = rows.iter().map(|x| normal_row(x.clone(), &s)).collect();
+                for i in 0..n { for j in 0..n {
+                    assert_eq!(rows[i].cmp(&rows[j]), norm[i].cmp(&norm[j]), "case {case} {s} as {}: rows {:?} and {:?}", s.normal(), rows[i], rows[j]);
+                } }
+            }
+            assert!(changed > 2000, "{changed} of 6000 shapes have a different normal form");
+        }
+
+        #[test]
+        fn normal_shapes() {
+            use crate::Shape::{Int, List, Prod, Sum, Unit};
+            let l = |s| List(Box::new(s));
+            for (s, n) in [
+                (l(Prod(vec![Unit, Unit, Unit])), Int),
+                (Prod(vec![Unit, Int]), Int),
+                (Sum(vec![Unit, Unit]), Int),
+                (Sum(vec![Unit, Prod(vec![Int, Unit])]), Sum(vec![Unit, Int])),
+                (l(l(Unit)), l(Int)),
+                (Prod(vec![Int, l(Sum(vec![Unit]))]), Prod(vec![Int, Int])),
+            ] { assert_eq!(s.normal(), n, "{s}"); }
+        }
+
         #[test]
         fn review_generator_makes_routes_and_storages() {
             let mut r = Rng(0xdead_beef_0123_4567);
