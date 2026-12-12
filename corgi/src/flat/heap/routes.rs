@@ -14,18 +14,6 @@ impl<'a> Heap<'a> {
         match self.hdrs[v.0].kind { NodeKind::Select { base, positions } => Some((base, positions)), _ => None }
     }
 
-    /// Whether a deep clone of this value has any borrowed references to expand.
-    pub(crate) fn holds_ref_route(&self, n: usize) -> bool {
-        if self.ref_routes.is_empty() { return false; }
-        match self.hdrs[n].kind {
-            NodeKind::Select { base, .. } => self.ref_routes.contains_key(&n) || self.holds_ref_route(base),
-            NodeKind::List { elems, .. } => self.holds_ref_route(elems),
-            NodeKind::Prod { start, n } | NodeKind::Sum { start, n, .. } =>
-                self.kids[start..start + n].iter().any(|&kid| self.holds_ref_route(kid)),
-            NodeKind::Leaf { .. } => false,
-        }
-    }
-
     /// Make `v` a plain node, resolving a route into the rows it names, one level deep (see
     /// `one_level`): leaves are copied, and what is below a non-leaf stays routed. The result
     /// replaces the route's header in place, so every holder of `v` sees it and later reads
@@ -49,7 +37,6 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn flat_node(&mut self, n: usize) {
         let NodeKind::Select { base, positions } = self.hdrs[n].kind else { return };
-        self.ref_routes.remove(&n);
         let m = match self.one_level(base, positions) {
             Some(m) => m,
             None if matches!(self.hdrs[base].kind, NodeKind::Leaf { .. }) => self.route_leaf(base, positions),
@@ -141,9 +128,7 @@ impl<'a> Heap<'a> {
                 let at: Vec<i64> = with_ints!(inner_at, |q| outer.iter().map(|&p| if p < len { q(p) } else { -1 }).collect());
                 let composed = self.push_leaf_i64(at);
                 self.hdrs[b].refs += 1;
-                let out = self.push(rows, NodeKind::Select { base: b, positions: composed });
-                if let Some(&arena) = self.ref_routes.get(&base) { self.ref_routes.insert(out, arena); }
-                out
+                self.push(rows, NodeKind::Select { base: b, positions: composed })
             }
             _ => {
                 self.hdrs[base].refs += 1;
