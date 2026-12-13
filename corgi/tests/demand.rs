@@ -493,3 +493,26 @@ fn gather_references_misses_and_unequal_position_requests() {
     ]);
     check(&shared, input, &Demand::All);
 }
+
+/// A literal held as a physical reference narrows by the list it names.
+#[test]
+fn referenced_literals_narrow_as_lists() {
+    use std::sync::Arc;
+    let arena = Arc::new(Value::List(vec![2, 3].into(), Box::new(Value::i64(vec![4, 5, 6]))));
+    let reference = Value::Ref(arena, Arc::new(vec![1]));
+    for nested in [false, true] {
+        let mut b = Builder::<NumOp>::default();
+        let x = b.input();
+        let lit = if nested {
+            let pair = b.add(Op::Lit(Value::Prod(vec![Value::i64(vec![9]), reference.clone()])), vec![x]);
+            b.add(Op::Field(1), vec![pair])
+        } else {
+            b.add(Op::Lit(reference.clone()), vec![x])
+        };
+        let len = b.add(Op::Len, vec![lit]);
+        let graph = b.finish(len);
+        let (_, need) = check(&graph, Value::Unit(2), &Demand::All);
+        assert_eq!(need, Demand::None, "nested {nested}");
+        assert_eq!(eval_graph(&graph, Value::Unit(2)), Value::i64(vec![1, 1]));
+    }
+}

@@ -85,6 +85,11 @@ impl Demand {
                 let lanes = needs.iter().zip(lanes).map(|(need, value)| need.project(value)).collect::<Result<_, _>>()?;
                 Ok(Value::Sum(tags, lanes))
             }
+            // A physical reference read through its logical list: narrow the arena's rows.
+            (Demand::List(_), Value::Ref(list, rows)) => {
+                let list = self.project(std::sync::Arc::unwrap_or_clone(list))?;
+                Ok(Value::Ref(std::sync::Arc::new(list), rows))
+            }
             (Demand::Ref(need), Value::Ref(list, rows)) => {
                 let list = need.project(std::sync::Arc::unwrap_or_clone(list))?;
                 if !matches!(list, Value::List(..)) { return Err("reference request must retain list bounds".into()); }
