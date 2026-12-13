@@ -139,10 +139,6 @@ fn a_route_of_a_route_composes_and_resolving_rewrites_in_place() {
     h.flat(&gg);
     assert!(h.peek(&keep).is_none(), "every holder sees the resolved node");
     assert_eq!(h.show_row(&keep, 1), before);
-    let term = h.extract(gg);
-    let mut j = Heap::new();
-    let v = j.import(&term);
-    assert_eq!(j.show_row(&v, 1), before);
 }
 
 #[test]
@@ -202,17 +198,14 @@ fn resolving_a_route_copies_leaf_fields_at_positions_of_any_storage() {
 }
 
 #[test]
-fn floats_gather_and_travel() {
+fn floats_gather_from_a_borrowed_lane() {
     let mut words = vec![0i64; 3];
     bytemuck::cast_slice_mut::<i64, f64>(&mut words).copy_from_slice(&[1.5, -0.0, f64::NAN]);
     let mut lanes = parcel(&words, &[(Kind::F64, 0..3, 3)]).into_iter();
     let mut h = Heap::new();
     let f = h.leaf(lanes.next().unwrap());
     let g = h.gather(&[&f], &[0; 4], &[2, 0, 1, 7]);
-    let term = h.extract(g);
-    let mut j = Heap::new();
-    let v = j.import(&term);
-    assert_eq!(j.plain(&v), crate::flat::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
+    assert_eq!(h.plain(&g), crate::flat::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
 }
 
 /// The column holding a list's row ends.
@@ -243,19 +236,6 @@ fn transpose_shares_row_ends_and_a_prefix_of_one_leaves_the_other() {
     assert_ne!(ends_col(&h, &a), ends_col(&h, &b));
     assert_eq!(h.show_row(&a, 0), "[1, 2, 3]");
     assert_eq!(h.show_row(&b, 1), "[40]", "the other list keeps both rows");
-}
-
-#[test]
-fn a_shared_column_leaves_once_and_comes_back_shared() {
-    let mut h = Heap::new();
-    let l = pairs(&mut h);
-    let t = h.transpose(l);
-    let term = h.extract(t);
-    assert_eq!(term.cols.len(), 3, "two leaves and one row-ends column");
-    let v = h.import_owned(term);
-    let (a, b) = h.unpair(v);
-    assert_eq!(ends_col(&h, &a), ends_col(&h, &b));
-    assert_eq!(h.show_row(&b, 0), "[10, 20, 30]");
 }
 
 #[test]
@@ -343,41 +323,18 @@ fn field_of_unique_product_stays_writable() {
 }
 
 #[test]
-fn extract_then_import_round_trips_and_keeps_uniqueness() {
+fn an_arc_column_is_writable_only_when_held_alone() {
     let mut h = Heap::new();
-    let s = sample(&mut h, 3);
-    let rows: Vec<String> = (0..5).map(|i| h.show_row(&s, i)).collect();
-    let term = h.extract(s);
+    let col = Arc::new(ColData::i64(vec![1, 2]));
+    let shared = h.leaf(col.clone());
+    let (_, wrote) = add_scalar(&mut h, shared, 1);
+    assert!(!wrote);
     h.reset();
-    for c in &term.cols { assert_eq!(Arc::strong_count(c), 1, "after the arena lets go, the term holds its columns alone"); }
-
-    // By reference: the term keeps its columns, so they are shared.
-    let v = h.import(&term);
-    for (i, r) in rows.iter().enumerate() { assert_eq!(&h.show_row(&v, i), r); }
-    let f = h.field(v, 0);
-    let (_, wrote) = add_scalar(&mut h, f, 1);
-    assert!(!wrote, "an imported-by-reference column is shared with the term");
-    h.reset();
-
-    // By value: the columns move in, and stay writable.
-    let v = h.import_owned(term);
-    let f = h.field(v, 0);
-    let (f, wrote) = add_scalar(&mut h, f, 1);
-    assert!(wrote, "an imported-by-value column the term held alone is writable");
-    assert_eq!(&*h.ints(&f), &[4, 5, 6, 7, 8]);
-}
-
-#[test]
-fn extract_copies_a_shared_header_once() {
-    let mut h = Heap::new();
-    let a = ints(&mut h, &[1, 2]);
-    let a2 = h.share(&a);
-    let p = h.prod([a, a2]);
-    let term = h.extract(p);
-    assert_eq!(term.hdrs.len(), 2, "one leaf and one product");
-    assert_eq!(term.cols.len(), 1);
-    let v = h.import(&term);
-    assert_eq!(h.show_row(&v, 1), "(2, 2)");
+    let unique = h.leaf(col);
+    assert_eq!(&*h.ints(&unique), &[1, 2]);
+    let (result, wrote) = add_scalar(&mut h, unique, 1);
+    assert!(wrote);
+    assert_eq!(&*h.ints(&result), &[2, 3]);
 }
 
 #[test]
@@ -401,31 +358,19 @@ fn lanes_hydrate_a_value_without_copying() {
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words[6..8]);
     bytes[..11].copy_from_slice(b"helloworld!");
     let ptr = words.as_ptr();
-    let term = {
-        let mut lanes = parcel(&words, &[(Kind::I64, 0..3, 3), (Kind::I64, 3..6, 3), (Kind::U8, 6..8, 11)]).into_iter();
-        let (ints_l, ends_l, bytes_l) = (lanes.next().unwrap(), lanes.next().unwrap(), lanes.next().unwrap());
-
-        let mut h = Heap::new();
-        let n = h.leaf(ints_l);
-        let b = h.leaf(bytes_l);
-        let t = h.list(BoundsIn::Ends(ends_l.into()), b);
-        let v = h.prod([n, t]);
-        let x = h.share(&v);
-        let f = h.field(x, 0);
-        assert_eq!(h.ints(&f).as_ptr(), ptr, "the leaf reads the input buffer itself");
-        h.release(f);
-        assert_eq!(h.show_row(&v, 0), "(10, [b104, b101, b108, b108, b111])");
-        assert_eq!(h.show_row(&v, 1), "(20, [])");
-        assert_eq!(h.show_row(&v, 2), "(30, [b119, b111, b114, b108, b100, b33])");
-
-        // Extract copies the borrowed lanes it reaches, so the term outlives the buffer's borrow.
-        let keep = h.share(&v);
-        let term = h.extract(keep);
-        h.release(v);
-        term
-    };
+    let mut lanes = parcel(&words, &[(Kind::I64, 0..3, 3), (Kind::I64, 3..6, 3), (Kind::U8, 6..8, 11)]).into_iter();
+    let (ints_l, ends_l, bytes_l) = (lanes.next().unwrap(), lanes.next().unwrap(), lanes.next().unwrap());
     let mut h = Heap::new();
-    let v = h.import(&term);
+    let n = h.leaf(ints_l);
+    let b = h.leaf(bytes_l);
+    let t = h.list(BoundsIn::Ends(ends_l.into()), b);
+    let v = h.prod([n, t]);
+    let x = h.share(&v);
+    let f = h.field(x, 0);
+    assert_eq!(h.ints(&f).as_ptr(), ptr, "the leaf reads the input buffer itself");
+    h.release(f);
+    assert_eq!(h.show_row(&v, 0), "(10, [b104, b101, b108, b108, b111])");
+    assert_eq!(h.show_row(&v, 1), "(20, [])");
     assert_eq!(h.show_row(&v, 2), "(30, [b119, b111, b114, b108, b100, b33])");
 }
 
@@ -1076,12 +1021,40 @@ mod sort_random {
         out
     }
 
-    /// Survey on duplicate-bearing inputs, then merge their distinct rows.
-    /// The merge oracle concatenates, sorts, groups and sums independently of either survey.
-    #[test]
-    fn items_and_merge_against_reference() {
+    /// Compare the survey with a scan of plain Rust rows. Gathering both sides in run
+    /// order should give the sorted concatenation, including duplicates.
+    fn check_survey_gather(h: &mut Heap, a: &V, b: &V, what: &str) {
         use crate::flat::kernels::order::Run;
-        use std::num::NonZeroUsize;
+        let (mut expected, right) = (model(h, a), model(h, b));
+        let runs = h.survey(a, b);
+        assert_eq!(runs, naive_groups(&expected, &right), "{what}");
+        let common = runs.iter().filter_map(|r| match *r {
+            Run::Both(i, j, k, l) => Some(((i, j), (k, l))),
+            _ => None,
+        });
+        assert!(h.survey_items(a, b).intersection().eq(common), "{what}");
+        expected.extend(right);
+        expected.sort();
+
+        let mut tags = Vec::new();
+        let mut rows = Vec::new();
+        let mut take = |side, lo, hi| {
+            tags.extend(std::iter::repeat_n(side, hi - lo));
+            rows.extend(lo..hi);
+        };
+        for run in runs {
+            match run {
+                Run::A(i, j) => take(0, i, j),
+                Run::B(i, j) => take(1, i, j),
+                Run::Both(i, j, k, l) => { take(0, i, j); take(1, k, l); }
+            }
+        }
+        let got = h.gather(&[a, b], &tags, &rows);
+        assert_eq!(model(h, &got), expected, "{what}");
+    }
+
+    #[test]
+    fn survey_and_gather_with_duplicates() {
         let mut rng = Rng(0xabcd_67ab_cdef_0123);
         for case in 0..400 {
             let sh = shape(&mut rng, 4);
@@ -1089,94 +1062,11 @@ mod sort_random {
             let mut side = |h: &mut Heap| {
                 let n = rng.below(75) as usize;
                 let v = value(h, &mut rng, &sh, n);
-                let (perm, starts) = h.sort_rows(&v, Ends::Col(&[n as i64]));
-                let sorted = h.gather_rows(&v, &perm);
-                let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
-                let rows = h.gather_rows(&v, &unique);
-                let ds = (0..unique.len()).map(|_| [-1, 1, i64::MIN, 3][rng.below(4) as usize]).collect();
-                let diff = h.leaf(ColData::i64(ds));
-                (sorted, rows, diff)
+                let (perm, _) = h.sort_rows(&v, Ends::Col(&[n as i64]));
+                h.gather_rows(&v, &perm)
             };
-            let ((x, a, da), (y, b, db)) = (side(&mut h), side(&mut h));
-            let items = h.survey_items(&x, &y);
-            let runs = h.survey(&x, &y);
-            let hits = runs.iter().filter_map(|r| match *r {
-                Run::Both(a, b, c, d) => Some(((a, b), (c, d))), _ => None,
-            });
-            assert!(items.intersection().eq(hits));
-            assert_eq!(items.iter().count(), runs.len());
-            let (cx, cy) = (model(&mut h, &x), model(&mut h, &y));
-            let expected = naive_groups(&cx, &cy);
-            assert_eq!(runs, expected, "case {case} {sh:?}");
-            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][case % 4]), (case / 4) % 2 == 1, &format!("case {case} {sh:?}"));
-        }
-    }
-
-    /// Merge two sorted, consolidated sides in pieces of `size`, against a reference that
-    /// concatenates them, sorts by derived Ord, and sums each group of equal rows. With
-    /// `withhold`, by `merge_prefix`: the pieces and then the withheld suffix's rows, read from
-    /// its side with that side's diffs, are the reference's rows, and the suffix is the whole
-    /// trailing run of one side past the other's last row (none only where both sides end in
-    /// one row, or both are empty).
-    fn merge_against_reference(h: &mut Heap, (a, da): (&V, &V), (b, db): (&V, &V), size: Option<std::num::NonZeroUsize>, withhold: bool, what: &str) {
-        use crate::flat::kernels::order::Run;
-        use std::cmp::Ordering;
-        let (ca, cb) = (model(h, a), model(h, b));
-        let cat = [ca.as_slice(), cb.as_slice()].concat();
-        let ds: Vec<_> = h.ints(da).iter().chain(h.ints(db).iter()).copied().collect();
-        let mut perm: Vec<_> = (0..cat.len()).collect();
-        perm.sort_by_key(|&i| &cat[i]);
-        let mut expected = Vec::new();
-        let mut i = 0;
-        while i < perm.len() {
-            let start = i;
-            let mut sum = 0i64;
-            while i < perm.len() && cat[perm[i]] == cat[perm[start]] {
-                sum = sum.wrapping_add(ds[perm[i]]);
-                i += 1;
-            }
-            if sum != 0 { expected.push((perm[start], sum)); }
-        }
-        let (chunks, suffix) = if withhold { h.merge_prefix(a, da, b, db, size) } else { (h.merge(a, da, b, db, size), None) };
-        // The suffix: its side's rows, their offset in the concatenation, and the other side's rows.
-        let tail = match suffix {
-            Some(Run::A(lo, hi)) => Some((&ca, lo, hi, 0, &cb)),
-            Some(Run::B(lo, hi)) => Some((&cb, lo, hi, ca.len(), &ca)),
-            Some(run) => panic!("{what}: a suffix of both sides, {run:?}"),
-            None => None,
-        };
-        let body = expected.len() - tail.map_or(0, |(_, lo, hi, _, _)| hi - lo);
-        let mut at = 0;
-        for (rows, diffs) in chunks {
-            let rows = model(h, &rows);
-            let n = rows.len();
-            assert_eq!(n, (body - at).min(size.map_or(usize::MAX, std::num::NonZeroUsize::get)), "{what}");
-            assert_ne!(n, 0);
-            for (j, d) in h.ints(&diffs).iter().enumerate() {
-                let (i, sum) = expected[at + j];
-                assert_eq!(compare_at(&rows, j, &cat, i), Ordering::Equal, "{what}");
-                assert_eq!(*d, sum, "{what}");
-            }
-            at += n;
-        }
-        assert_eq!(at, body, "{what}");
-        match tail {
-            Some((x, lo, hi, base, y)) => {
-                assert!(lo < hi && hi == x.len(), "{what}: the suffix {lo}..{hi} of {} rows", x.len());
-                for r in lo..hi {
-                    let (i, sum) = expected[at + r - lo];
-                    assert_eq!(compare_at(x, r, &cat, i), Ordering::Equal, "{what}: suffix row {r}");
-                    assert_eq!(ds[base + r], sum, "{what}: suffix row {r}");
-                }
-                if y.len() == 0 { assert_eq!(lo, 0, "{what}: the other side is empty"); } else {
-                    let last = y.len() - 1;
-                    assert_eq!(compare_at(x, lo, y, last), Ordering::Greater, "{what}: the suffix starts past the other side");
-                    assert!(lo == 0 || compare_at(x, lo - 1, y, last) != Ordering::Greater, "{what}: the suffix is the whole trailing run");
-                }
-            }
-            None if withhold => assert!(ca.len() == 0 && cb.len() == 0 || ca.len() > 0 && cb.len() > 0
-                && compare_at(&ca, ca.len() - 1, &cb, cb.len() - 1) == Ordering::Equal, "{what}: no suffix, but one side ends past the other"),
-            None => {}
+            let (x, y) = (side(&mut h), side(&mut h));
+            check_survey_gather(&mut h, &x, &y, &format!("case {case} {sh:?}"));
         }
     }
 
@@ -1207,12 +1097,11 @@ mod sort_random {
         h.list_with(ends, leaf)
     }
 
-    /// The survey and the merge of rows holding lists of leaves, which compare a row's elements
+    /// Survey and gather rows holding lists of leaves, which compare a row's elements
     /// as one slice: alone, beside an integer on either side, and two lists; read through routes
     /// and flat; and with bytes on one side against the same values as `i64` on the other.
     #[test]
-    fn merge_lists_of_leaves_against_reference() {
-        use std::num::NonZeroUsize;
+    fn survey_and_gather_lists_of_leaves() {
         let mut r = Rng(0x5eed_1157_0f1e_af00);
         for case in 0..400 {
             let e = [Sh::Int, Sh::Byte, Sh::Float][case % 3].clone();
@@ -1229,25 +1118,18 @@ mod sort_random {
             // Mixed, the second side's pool is the first's with its bytes held as `i64`.
             let seed = r.0;
             let pools = [pool(&mut h, &mut r, false), pool(&mut h, &mut Rng(seed), mixed)];
-            // Each side some rows of its pool, so the sides share rows; sorted, then its distinct rows.
+            // Sample the pools with replacement so the inputs can contain ties.
             let mut side = |h: &mut Heap, pool: &V| {
                 let k = if n == 0 { 0 } else { r.below(n as u64 + 1) as usize };
                 let picks: Vec<usize> = (0..k).map(|_| r.below(n as u64) as usize).collect();
                 let v = h.gather_rows(pool, &picks);
-                let (perm, starts) = h.sort_rows(&v, Ends::Col(&[k as i64]));
+                let (perm, _) = h.sort_rows(&v, Ends::Col(&[k as i64]));
                 let sorted = h.gather_rows(&v, &perm);
-                let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
-                let rows = h.gather_rows(&v, &unique);
-                if case % 2 == 0 { h.flat_all(&sorted); h.flat_all(&rows); }
-                let diff = h.leaf(ColData::i64((0..unique.len()).map(|_| [-1, 1, i64::MIN, 3][r.below(4) as usize]).collect()));
-                (sorted, rows, diff)
+                if case % 2 == 0 { h.flat_all(&sorted); }
+                sorted
             };
-            let ((x, a, da), (y, b, db)) = (side(&mut h, &pools[0]), side(&mut h, &pools[1]));
-            let what = format!("case {case} {e:?} mixed {mixed}");
-            let (cx, cy) = (model(&mut h, &x), model(&mut h, &y));
-            let expected = naive_groups(&cx, &cy);
-            assert_eq!(h.survey(&x, &y), expected, "{what}");
-            merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][(case / 12) % 4]), (case / 2) % 2 == 1, &what);
+            let (x, y) = (side(&mut h, &pools[0]), side(&mut h, &pools[1]));
+            check_survey_gather(&mut h, &x, &y, &format!("case {case} {e:?} mixed {mixed}"));
         }
     }
 
@@ -1255,7 +1137,7 @@ mod sort_random {
     /// (from DDIR's merge tests): integer pairs; strings with shared prefixes; floats with -0.0,
     /// NaN and infinities; sums of an integer and of a product holding a list; lists of products
     /// holding strings; and a unit beside bytes. Each with an integer last.
-    fn merge_pool(h: &mut Heap, r: &mut Rng, shape: usize, n: usize) -> V {
+    fn survey_pool(h: &mut Heap, r: &mut Rng, shape: usize, n: usize) -> V {
         fn ints(h: &mut Heap, r: &mut Rng, n: usize, k: u64) -> V { h.leaf(ColData::i64((0..n).map(|_| r.below(k) as i64 - 1).collect())) }
         fn list(h: &mut Heap, r: &mut Rng, n: usize, max: u64, elems: &mut dyn FnMut(&mut Heap, &mut Rng, usize) -> V) -> V {
             let mut total = 0;
@@ -1287,45 +1169,32 @@ mod sort_random {
         h.prod([first, last])
     }
 
-    /// The merge, whole and by `merge_prefix`, in one piece and in pieces of 3, against the
-    /// reference on DDIR's merge-test shapes, with diffs that cancel where both sides hold a row
-    /// (ported from DDIR's `corgi-merge-tests.rs`).
     #[test]
-    fn merge_agrees_on_ddir_shapes() {
-        use std::num::NonZeroUsize;
+    fn survey_and_gather_on_ddir_shapes() {
         let mut r = Rng(0x5eed_1234_dd1e_0001);
         for shape in 0..6 {
             for trial in 0..60 {
                 let mut h = Heap::new();
                 let p = 1 + r.below(40) as usize;
-                let pool = merge_pool(&mut h, &mut r, shape, p);
+                let pool = survey_pool(&mut h, &mut r, shape, p);
                 let mut side = |h: &mut Heap| {
                     let k = r.below(50) as usize;
                     let picks: Vec<usize> = (0..k).map(|_| r.below(p as u64) as usize).collect();
                     let v = h.gather_rows(&pool, &picks);
                     let (perm, starts) = h.sort_rows(&v, Ends::Col(&[k as i64]));
                     let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
-                    let rows = h.gather_copy(&[&v], &vec![0; unique.len()], &unique);
-                    let diff = h.leaf(ColData::i64((0..unique.len()).map(|_| [-1, 1, 2][r.below(3) as usize]).collect()));
-                    (rows, diff)
+                    h.gather_copy(&[&v], &vec![0; unique.len()], &unique)
                 };
-                let ((a, da), (b, db)) = (side(&mut h), side(&mut h));
-                for (size, withhold) in [(None, false), (None, true), (NonZeroUsize::new(3), false), (NonZeroUsize::new(3), true)] {
-                    merge_against_reference(&mut h, (&a, &da), (&b, &db), size, withhold, &format!("shape {shape} trial {trial} size {size:?} withhold {withhold}"));
-                }
+                let (a, b) = (side(&mut h), side(&mut h));
+                check_survey_gather(&mut h, &a, &b, &format!("shape {shape} trial {trial}"));
             }
         }
     }
 
-    /// The merge on longer inputs, to reach the interleave's word boundaries, batches of tied
-    /// pairs, galloping, a first field shared whole, and pieces that cut words: rows of an
-    /// integer, a string, a float, a list of floats, a list of a unit beside an integer, and a
-    /// last field held as bytes on one side and `i64`s on the other in two trials of three; a
-    /// third of the rows both sides hold cancel (ported from DDIR's `corgi-merge-tests.rs`).
+    /// Longer inputs exercise galloping, batches of ties and a shared first field.
+    /// The last field mixes bytes and wide integers in two trials out of three.
     #[test]
-    fn merge_agrees_on_long_inputs() {
-        use crate::flat::kernels::order::Run;
-        use std::num::NonZeroUsize;
+    fn survey_and_gather_on_long_inputs() {
         let mut r = Rng(0x1de5_ce47_0000_0002);
         let picks = [0.0, -0.0, 1.5, f64::NAN, f64::NEG_INFINITY];
         for trial in 0..24 {
@@ -1359,31 +1228,21 @@ mod sort_random {
                 let (perm, starts) = h.sort_rows(&v, Ends::Col(&[n as i64]));
                 let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
                 let rows = h.gather_copy(&[&v], &vec![0; unique.len()], &unique);
-                let diffs: Vec<i64> = (0..unique.len()).map(|_| r.below(3) as i64 + 1).collect();
-                (rows, diffs, first)
+                (rows, first)
             };
-            let (a, da, first) = side(&mut h, &mut r, None, trial % 3 != 1);
-            // Every fourth trial, `b` shares `a`'s first column (as a multiset, so whole once sorted).
-            let (b, mut db, _) = side(&mut h, &mut r, (trial % 4 == 0).then_some(first), trial % 3 != 2);
-            // `b` cancels `a`'s diff on every third row `a` also holds.
-            for run in h.survey(&a, &b) {
-                if let Run::Both(i, _, j, _) = run { if j % 3 == 0 { db[j] = -da[i]; } }
-            }
-            let (da, db) = (h.leaf(ColData::i64(da)), h.leaf(ColData::i64(db)));
-            for size in [None, NonZeroUsize::new(100), NonZeroUsize::new(64)] {
-                for withhold in [false, true] {
-                    merge_against_reference(&mut h, (&a, &da), (&b, &db), size, withhold, &format!("trial {trial} size {size:?} withhold {withhold}"));
-                }
-            }
+            let (a, first) = side(&mut h, &mut r, None, trial % 3 != 1);
+            // Every fourth trial the two sides share their first column as a multiset.
+            let (b, _) = side(&mut h, &mut r, (trial % 4 == 0).then_some(first), trial % 3 != 2);
+            check_survey_gather(&mut h, &a, &b, &format!("trial {trial}"));
         }
     }
 
-    /// The merge reads every storage corgi has for a leaf and a list's row ends, and the two sides
+    /// Survey and gather read every storage for leaves and row ends, and the two sides
     /// may store a field differently: affine against `i64`s, bytes against `i64`s, rows of two
     /// elements (a stride) against row ends, and floats with -0.0 (ported from DDIR's
     /// `corgi-merge-tests.rs`).
     #[test]
-    fn merge_reads_every_storage() {
+    fn survey_and_gather_across_storages() {
         use crate::flat::col::{Affine, Kind};
         use crate::flat::heap::BoundsIn;
         let n = 300;
@@ -1405,11 +1264,7 @@ mod sort_random {
             let f3 = h.leaf(ColData::f64((0..n).map(|i| if i % 4 == 0 { -0.0 } else { 0.0 }).collect()));
             h.prod([f0, f1, f2, f3])
         };
-        let da = h.leaf(ColData::i64(vec![1; n]));
-        let db = h.leaf(ColData::i64((0..n).map(|i| if i % 5 == 0 { -1 } else { 1 }).collect()));
-        for withhold in [false, true] {
-            merge_against_reference(&mut h, (&a, &da), (&b, &db), std::num::NonZeroUsize::new(64), withhold, &format!("every storage, withhold {withhold}"));
-        }
+        check_survey_gather(&mut h, &a, &b, "every storage");
     }
 
     /// The sort against `signs`, the flat engine's structural comparison: each segment in order,
@@ -1481,7 +1336,14 @@ mod sort_random {
         let sorted = sorted.unwrap();
         let gathered = h.gather_copy(&[v], &vec![0; n], &perm);
         assert_eq!(h.plain(&sorted), h.plain(&gathered), "case {case} {sh:?}: emitted rows");
-        let ranks = h.ranks(v.id());
+        // Read dense ranks from the public sort's run starts over a single segment.
+        let (order, starts) = h.sort_rows(v, Ends::Col(&[n as i64]));
+        let mut ranks = vec![0; n];
+        let mut rank = 0;
+        for (i, start) in order.into_iter().zip(starts) {
+            rank += usize::from(start);
+            ranks[i] = rank;
+        }
         let all: Vec<usize> = (0..n).collect();
         for (i, j) in all.iter().flat_map(|&i| all.iter().map(move |&j| (i, j))) {
             let s = h.signs(v.id(), v.id(), &[i], &[j])[0];
@@ -2786,62 +2648,6 @@ mod typing {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-fn merge_checks_strict_order_on_both_sides() {
-    for flip in [false, true] {
-        let mut h = Heap::new();
-        let (a, b, d) = (ints(&mut h, &[3, 1]), ints(&mut h, &[1, 3]), ints(&mut h, &[1, 1]));
-        let (a, b) = if flip { (b, a) } else { (a, b) };
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.merge(&a, &d, &b, &d, None))).is_err());
-    }
-}
-
-#[test]
-fn merge_checks_consolidation() {
-    let cases = [
-        (vec![1, 1], vec![1, 1], 1), (vec![2], vec![0], 9),
-        #[cfg(debug_assertions)] (vec![1, 1], vec![1, 1], 9),
-    ];
-    for (keys, diffs, other) in cases {
-        for flip in [false, true] {
-            let mut h = Heap::new();
-            let (a, da) = (ints(&mut h, &keys), ints(&mut h, &diffs));
-            let (b, db) = (ints(&mut h, &[other]), ints(&mut h, &[1]));
-            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if flip { h.merge(&b, &db, &a, &da, None) } else { h.merge(&a, &da, &b, &db, None) }
-            })).is_err());
-        }
-    }
-}
-
-#[test]
-fn merge_prefix_returns_the_final_input_range() {
-    use crate::flat::kernels::order::Run;
-    for flip in [false, true] {
-        let mut h = Heap::new();
-        let keys = (0..150).collect::<Vec<_>>();
-        let (a, da) = (ints(&mut h, &keys), ints(&mut h, &vec![1; keys.len()]));
-        let (b, db) = (ints(&mut h, &[0, 2, 5]), ints(&mut h, &[-1, 2, -1]));
-        let (body, tail) = if flip {
-            h.merge_prefix(&b, &db, &a, &da, std::num::NonZeroUsize::new(2))
-        } else {
-            h.merge_prefix(&a, &da, &b, &db, std::num::NonZeroUsize::new(2))
-        };
-        assert_eq!(tail, Some(if flip { Run::B(6, 150) } else { Run::A(6, 150) }));
-        let chunks = body.into_iter().map(|(r, d)| (h.ints(&r).to_vec(), h.ints(&d).to_vec())).collect::<Vec<_>>();
-        assert_eq!(chunks, [(vec![1, 2], vec![1, 3]), (vec![3, 4], vec![1, 1])]);
-        let emp = ints(&mut h, &[]);
-        let (body, tail) = h.merge_prefix(&a, &da, &emp, &emp, None);
-        assert!(body.is_empty());
-        assert_eq!(tail, Some(Run::A(0, 150)));
-        let (_, tail) = h.merge_prefix(&b, &db, &b, &db, None);
-        assert_eq!(tail, None);
-        let (body, tail) = h.merge_prefix(&emp, &emp, &emp, &emp, None);
-        assert!(body.is_empty() && tail.is_none());
-    }
-}
-
-#[test]
 fn survey_counts_virtual_columns_wider_than_u32() {
     if usize::BITS <= 32 { return; }
     use crate::flat::kernels::order::Run;
@@ -2849,68 +2655,6 @@ fn survey_counts_virtual_columns_wider_than_u32() {
     let mut h = Heap::new();
     let (a, b) = (h.unit(n + 3), h.unit(n));
     assert_eq!(h.survey(&a, &b), [Run::Both(0, n + 3, 0, n)]);
-}
-
-#[test]
-fn interleave_words_cut_at_survivors() {
-    use crate::flat::heap::Interleave;
-    use std::num::NonZeroUsize;
-    let mut plan = Interleave::default();
-    let (mut left, mut right, mut expected) = (Vec::new(), Vec::new(), Vec::new());
-    for (take, n) in [(Interleave::CANCEL, 64), (Interleave::LEFT, 65), (Interleave::BOTH, 2), (Interleave::RIGHT, 193),
-                     (Interleave::CANCEL, 2), (Interleave::RIGHT, 1), (Interleave::LEFT, 1), (Interleave::CANCEL, 65)] {
-        plan.push(take, n);
-        for _ in 0..n {
-            let (a, b) = (left.len() as i64, -(right.len() as i64) - 1);
-            if take != Interleave::LEFT { right.push(b); }
-            if take != Interleave::RIGHT { left.push(a); }
-            if take != Interleave::CANCEL { expected.push(if take == Interleave::RIGHT { b } else { a }); }
-        }
-    }
-    let mut h = Heap::new();
-    let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
-    for size in [1, 2, 63, 64, 65, 128, expected.len() + 1] {
-        let (pieces, consumed) = plan.pieces(NonZeroUsize::new(size));
-        assert_eq!(consumed, [left.len(), right.len()]);
-        let out: Vec<_> = pieces.iter().map(|piece| h.interleave_piece([a.id(), b.id()], piece)).collect();
-        assert_eq!(out.len(), expected.len().div_ceil(size));
-        for (piece, reference) in out.into_iter().zip(expected.chunks(size)) {
-            assert_eq!(&*h.ints(&piece), reference);
-            h.release(piece);
-        }
-    }
-}
-
-#[test]
-fn mixed_words_with_cancellations_use_both_source_ranks() {
-    use crate::flat::heap::Interleave;
-    let mut codes = Vec::new();
-    let (mut left, mut right, mut expected) = (Vec::new(), Vec::new(), Vec::new());
-    let mut state = 12345u32;
-    for _ in 0..2048 {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        let take = [Interleave::LEFT, Interleave::RIGHT, Interleave::BOTH, Interleave::CANCEL][(state >> 30) as usize];
-        codes.push(take);
-        let (a, b) = (left.len() as i64, -1 - right.len() as i64);
-        if take != Interleave::LEFT { right.push(b); }
-        if take != Interleave::RIGHT { left.push(a); }
-        if take != Interleave::CANCEL { expected.push(if take == Interleave::RIGHT { b } else { a }); }
-    }
-    let mut plan = Interleave::default();
-    plan.append_codes(&[]);
-    for chunk in codes.chunks(61) { plan.append_codes(chunk); }
-    let mut h = Heap::new();
-    let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
-    for size in [63, 64, 257, expected.len()] {
-        let (pieces, consumed) = plan.pieces(std::num::NonZeroUsize::new(size));
-        assert_eq!(consumed, [left.len(), right.len()]);
-        let out: Vec<_> = pieces.iter().map(|piece| h.interleave_piece([a.id(), b.id()], piece)).collect();
-        assert_eq!(out.len(), expected.len().div_ceil(size));
-        for (chunk, want) in out.into_iter().zip(expected.chunks(size)) {
-            assert_eq!(&*h.ints(&chunk), want);
-            h.release(chunk);
-        }
-    }
 }
 
 #[test]

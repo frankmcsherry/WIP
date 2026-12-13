@@ -18,25 +18,21 @@
 use super::{zero_word, Run};
 use crate::flat::col::{key, ColRef};
 use crate::flat::heap::path::Path;
-use crate::flat::heap::{Bounds, Ends, Heap, Interleave, NodeKind, V, MISS, NONE};
+use crate::flat::heap::{Bounds, Ends, Heap, NodeKind, V, MISS, NONE};
 use std::cmp::Ordering;
 
 pub(super) type Rows = (usize, usize);
 // Inline items carry the two membership bits and six bits of length minus one.
 // With all six length bits set, the count column holds one exclusive length or both tied lengths.
 // A reset has neither membership bit and stores the two absolute input cursors.
-const LEFT: u8 = Interleave::LEFT;
-const RIGHT: u8 = Interleave::RIGHT;
-const TIED: u8 = Interleave::BOTH;
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
+const TIED: u8 = LEFT | RIGHT;
 const START: u8 = 0;
 const SINGLE: u8 = TIED;
 const WIDE: u8 = 252;
 const RESET: u8 = WIDE | START;
 const COMMON: u8 = WIDE | TIED;
-
-/// The counts of a single survey item. A tied item identifies one common value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Item { Left(usize), Right(usize), Tied(usize, usize) }
 
 /// Columnar survey. Short exclusive runs and equal-length ties occupy one byte. Other items carry counts.
 /// Counts are normally u32; virtual columns can have more than u32::MAX rows.
@@ -174,71 +170,7 @@ impl Items {
             (kind, (lo, a), (ro, b))
         })
     }
-    /// Remove the final exclusive run from a single survey, leaving its input rows untouched.
-    pub(super) fn pop_suffix(&mut self, na: usize, nb: usize) -> Option<Run> {
-        let &tag = self.kinds.last()?;
-        let side = tag & 3;
-        if side != LEFT && side != RIGHT { return None; }
-        let n = if tag < WIDE { usize::from(tag >> 2) + 1 } else {
-            let last = self.counts.len() - 1;
-            let n = self.count(last);
-            if self.counts.pop() == Some(u32::MAX) { self.wide.remove(&last); }
-            n
-        };
-        self.kinds.pop();
-        Some(if side == LEFT { Run::A(na - n, na) } else { Run::B(nb - n, nb) })
-    }
-    /// Convert the single, consolidated survey to the writer's two membership bits per row.
-    pub(super) fn interleave(&self) -> Interleave {
-        assert!(!self.repeated_match, "merge: unconsolidated tied rows");
-        let mut plan = Interleave::with_capacity(self.kinds.len());
-        let Some((&first, tags)) = self.kinds.split_first() else { return plan };
-        debug_assert_eq!(first, RESET);
-        let mut i = 2; // counts of the initial cursor reset
-        let mut scratch = [0u8; 64 * 32 + 8];
-        let mut short_runs = |plan: &mut Interleave, tags: &[u8], max| {
-            if max < 4 {
-                plan.append_codes(tags);
-            } else if max < 128 {
-                let mut end = 0;
-                for &tag in tags {
-                    let n = usize::from(tag >> 2) + 1;
-                    scratch[end..end + 8].fill(tag & 3);
-                    if n > 8 { scratch[end + 8..end + n].fill(tag & 3); }
-                    end += n;
-                }
-                for word in scratch[..end].chunks(64) { plan.append_codes(word); }
-            } else {
-                for &tag in tags {
-                    plan.push(tag & 3, usize::from(tag >> 2) + 1);
-                }
-            }
-        };
-        for block in tags.chunks(64) {
-            let max = *block.iter().max().unwrap();
-            if max < WIDE { short_runs(&mut plan, block, max); continue; }
-            for run in block.chunk_by(|a, b| (*a < WIDE) == (*b < WIDE)) {
-                if run[0] < WIDE { short_runs(&mut plan, run, *run.iter().max().unwrap()); }
-                else {
-                    for &tag in run {
-                        debug_assert!(matches!(tag & 3, LEFT | RIGHT));
-                        plan.push(tag & 3, self.count(i));
-                        i += 1;
-                    }
-                }
-            }
-        }
-        plan
-    }
-
     pub(super) fn has_matches(&self) -> bool { self.ties > 0 }
-    /// Counts in input order, without expanding the survey into absolute ranges.
-    pub fn iter(&self) -> impl Iterator<Item = Item> + '_ {
-        self.events().filter_map(|(k, a, b)| match k {
-            LEFT => Some(Item::Left(a.1 - a.0)), RIGHT => Some(Item::Right(b.1 - b.0)),
-            TIED => Some(Item::Tied(a.1 - a.0, b.1 - b.0)), _ => None,
-        })
-    }
     /// Maximal exclusive runs and one range pair per common value, in sorted order.
     pub fn runs(&self) -> impl Iterator<Item = Run> + '_ {
         self.events().filter_map(|(k, a, b)| match k {

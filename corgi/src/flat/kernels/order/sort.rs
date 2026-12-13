@@ -140,22 +140,6 @@ impl<'a> Heap<'a> {
         self.prod(parts)
     }
 
-    /// Each row of `n`'s dense rank among its rows, sorted as one run.
-    #[cfg(test)]
-    pub(crate) fn ranks(&mut self, n: usize) -> Vec<u64> {
-        let m = self.hdrs[n].rows;
-        // One run, starting at 0: every label 0.
-        let (mut labels, mut index) = (vec![0; m], (0..m).collect::<Vec<_>>());
-        let ties = if m > 1 { vec![(0, m)] } else { Vec::new() };
-        self.sort_at(n, None, &mut Order { labels: &mut labels, index: &mut index }, ties, Ask { keep: None, emit: false, last: true });
-        let (mut ranks, mut rank) = (vec![0; m], 0);
-        for q in 0..m {
-            if q > 0 && labels[q] as usize == q { rank += 1; }
-            ranks[index[q]] = rank;
-        }
-        ranks
-    }
-
     /// A leaf: by its order words, read at its storage (the storage matched once) at the rows
     /// the entries name. With `out`, also each position's word after the sort.
     fn sort_leaf(&self, col: usize, at: At, o: &mut Order, ties: &[(usize, usize)], last: bool, out: Option<&mut Vec<u64>>) -> Ties {
