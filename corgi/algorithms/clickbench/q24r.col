@@ -5,5 +5,5 @@
 # columns: EventTime SearchPhrase
 # output: [s]
 let (time, phrase) = input in
-let sorted = (time, phrase map (s -> s ref)) zip map ((t, s) -> ((s len, 0) gt, (t, s))) filter sort_limit 10 in
+let sorted = (time, phrase) zip map ((t, s) -> ((s len, 0) gt, (t, s))) filter sort_limit 10 in
 sorted map ((_, s) -> s clone)

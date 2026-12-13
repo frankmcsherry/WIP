@@ -219,7 +219,7 @@ impl<'a> Heap<'a> {
     pub fn gather_range(&mut self, x: V) -> V {
         let (range, list) = self.unpair(x);
         let (lo, hi) = self.unpair(range);
-        // Rows read through a route over the list, so a list captured by `ref` is not copied.
+        // Rows read through a route over the list, so a captured list is not copied.
         let (e, rows) = self.row_spans(list.0);
         // Each row's range, relative to its row and empty when `hi <= lo`, and each row's end in
         // the result.

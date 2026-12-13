@@ -73,7 +73,6 @@ pub(crate) fn resolve(name: &str, arg: Option<u64>) -> Result<NumOp, String> {
         // a KERNEL op (the optimizer's `Weave(Unweave x)=x` round-trip; tested at Builder level), never
         // a verb. (A `try_weave` would only carry an unactionable "inconsistent columns" error.)
         "cap_list" => Op::CapList.into(), // capture: pair a context with every list element
-        "ref" => Op::Ref.into(),          // T -> T: flat already routes rows
         "clone" => Op::Clone.into(),      // T -> T: materialize routed rows
         "cap_sum" => Op::CapSum.into(),   // capture: distribute a context into every sum lane
         "branch" => Op::Branch(n()? as usize).into(), // the demux; a tag of n-1 or more goes to the last lane

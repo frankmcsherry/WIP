@@ -14,7 +14,6 @@ pub enum Demand {
     Prod(Vec<Demand>),
     List(Box<Demand>),
     Sum(Vec<Demand>),
-    Ref(Box<Demand>),
 }
 
 impl Demand {
@@ -52,11 +51,6 @@ impl Demand {
                 Ok(if kept.is_empty() { Shape::Unit } else { Shape::Prod(kept) })
             }
             (Shape::List(element), Demand::List(need)) => Ok(Shape::List(Box::new(need.projected_shape(element)?))),
-            (Shape::Ref(list), Demand::Ref(need)) => {
-                let list = need.projected_shape(list)?;
-                if !matches!(list, Shape::List(_)) { return Err("reference request must retain list bounds".into()); }
-                Ok(Shape::Ref(Box::new(list)))
-            }
             (Shape::Sum(lanes), Demand::Sum(needs)) if lanes.len() == needs.len() => {
                 Ok(Shape::Sum(lanes.iter().zip(needs).map(|(shape, need)| need.projected_shape(shape)).collect::<Result<_, _>>()?))
             }
@@ -65,8 +59,8 @@ impl Demand {
     }
 
     /// Compact a value at this request, using its original field positions.
-    /// Unread product fields are dropped; list bounds, sum tags and reference
-    /// rows are retained. Leaves keep their buffers. A shape mismatch is an error.
+    /// Unread product fields are dropped; list bounds and sum tags
+    /// are retained. Leaves keep their buffers. A shape mismatch is an error.
     pub fn project(&self, value: crate::Value) -> Result<crate::Value, String> {
         use crate::Value;
         match (self, value) {
@@ -85,16 +79,6 @@ impl Demand {
                 let lanes = needs.iter().zip(lanes).map(|(need, value)| need.project(value)).collect::<Result<_, _>>()?;
                 Ok(Value::Sum(tags, lanes))
             }
-            // A physical reference read through its logical list: narrow the arena's rows.
-            (Demand::List(_), Value::Ref(list, rows)) => {
-                let list = self.project(std::sync::Arc::unwrap_or_clone(list))?;
-                Ok(Value::Ref(std::sync::Arc::new(list), rows))
-            }
-            (Demand::Ref(need), Value::Ref(list, rows)) => {
-                let list = need.project(std::sync::Arc::unwrap_or_clone(list))?;
-                if !matches!(list, Value::List(..)) { return Err("reference request must retain list bounds".into()); }
-                Ok(Value::Ref(std::sync::Arc::new(list), rows))
-            }
             (need, value) => Err(format!("demand {need:?} does not match shape {}", crate::shape_of_value(&value))),
         }
     }
@@ -109,13 +93,12 @@ impl Demand {
             (Demand::Prod(ds), Shape::Prod(fs)) => Demand::Prod(ds.into_iter().zip(fs).map(|(d, s)| d.canonical(s)).collect()),
             (Demand::Sum(ds), Shape::Sum(fs)) => Demand::Sum(ds.into_iter().zip(fs).map(|(d, s)| d.canonical(s)).collect()),
             (Demand::List(d), Shape::List(s)) => Demand::List(Box::new(d.canonical(s))),
-            (Demand::Ref(d), Shape::Ref(s)) => Demand::Ref(Box::new(d.canonical(s))),
             (demand, _) => demand,
         };
         match &demand {
             Demand::Prod(ds) if !ds.is_empty() && ds.iter().all(|d| *d == Demand::All) => Demand::All,
             Demand::Sum(ds) if ds.iter().all(|d| *d == Demand::All) => Demand::All,
-            Demand::List(d) | Demand::Ref(d) if **d == Demand::All => Demand::All,
+            Demand::List(d) if **d == Demand::All => Demand::All,
             _ => demand,
         }
     }
@@ -131,7 +114,7 @@ impl Demand {
             (Demand::Prod(left), Demand::Prod(right)) | (Demand::Sum(left), Demand::Sum(right)) => {
                 left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.compatible(r))
             }
-            (Demand::List(left), Demand::List(right)) | (Demand::Ref(left), Demand::Ref(right)) => left.compatible(right),
+            (Demand::List(left), Demand::List(right)) => left.compatible(right),
             _ => false,
         }
     }
@@ -148,7 +131,6 @@ impl Demand {
                 }
             }
             (Demand::List(left), Demand::List(right)) => left.merge_unchecked(*right),
-            (Demand::Ref(left), Demand::Ref(right)) => left.merge_unchecked(*right),
             (Demand::Sum(left), Demand::Sum(right)) => {
                 assert_eq!(left.len(), right.len());
                 for (l, r) in left.iter_mut().zip(right) {
@@ -256,7 +238,7 @@ impl DemandAnalysis {
 /// Unread computations contribute no demand. Remaining patterns keep their full input;
 /// call `compile` first to remove them and expose narrower requests.
 ///
-/// Rules pass a request through tuples, `field`, `unit`, literals, `enlist`, `ref`, `len`,
+/// Rules pass a request through tuples, `field`, `unit`, literals, `enlist`, `len`,
 /// list and sum maps, `gather`, `filter`, `cap_list`, `select` and `flatten`. Every other
 /// operator requests all of its input. That is exact for operators that read everything
 /// they are given (arithmetic, comparisons, text, host calls, `hash`, `range`, `iota`,
@@ -299,8 +281,7 @@ fn analyze(
         for &edge in &node.inputs { live[edge] = true; }
         match &node.kind {
             NodeKind::Input => {
-                // Flat sees logical rows. Only the public input can own a physical arena.
-                if incoming { demands[id] = keep_references(input, demand).canonical(input); }
+                if incoming { demands[id] = demand.canonical(input); }
             }
             NodeKind::Tuple => {
                 for (&edge, field) in node.inputs.iter().zip(demand.fields(node.inputs.len())) {
@@ -318,9 +299,6 @@ fn analyze(
             NodeKind::Op(NumOp::Core(Op::Unit | Op::Lit(_))) => {}
             NodeKind::Op(NumOp::Core(Op::Enlist)) => {
                 demands[node.inputs[0]].merge_unchecked(demand.list_element());
-            }
-            NodeKind::Op(NumOp::Core(Op::Ref)) => {
-                demands[node.inputs[0]].merge_unchecked(demand);
             }
             NodeKind::Op(NumOp::Core(Op::Len)) => {
                 let need = Demand::List(Box::new(Demand::None));
@@ -357,16 +335,4 @@ fn analyze(
     let input = graph.nodes.iter().position(|node| matches!(node.kind, NodeKind::Input))
         .map(|id| demands[id].clone()).unwrap_or(Demand::None);
     Ok(DemandAnalysis { input, output, demands, shapes, live, bodies })
-}
-
-/// Incoming references have no field-access operation on their arenas.
-fn keep_references(shape: &Shape, need: Demand) -> Demand {
-    match (shape, need) {
-        (_, Demand::None) => Demand::None,
-        (Shape::Ref(_), _) => Demand::All,
-        (Shape::Prod(fs), Demand::Prod(ds)) => Demand::Prod(fs.iter().zip(ds).map(|(s,d)| keep_references(s,d)).collect()),
-        (Shape::List(s), Demand::List(d)) => Demand::List(Box::new(keep_references(s,*d))),
-        (Shape::Sum(fs), Demand::Sum(ds)) => Demand::Sum(fs.iter().zip(ds).map(|(s,d)| keep_references(s,d)).collect()),
-        (_, need) => need,
-    }
 }

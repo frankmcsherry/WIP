@@ -1165,7 +1165,7 @@ fn column(cs: &[&Const], shape: &Shape) -> Value {
             }
             Value::List(ends.into(), Box::new(column(&items, elem)))
         }
-        Shape::Sum(_) | Shape::Ref(_) => unreachable!("no constant is a sum or a reference"),
+        Shape::Sum(_) => unreachable!("no constant is a sum"),
     }
 }
 
@@ -1393,14 +1393,14 @@ const SORT: &str = "
 
 /// `xs dedup`: the sorted elements that start a run.
 const DEDUP: &str = "
-    let t = (input map (x -> x ref), input map (x -> x unit)) zip sort_by transpose in
+    let t = (input, input map (x -> x unit)) zip sort_by transpose in
     (t.2 adjacent, t.0) zip filter map (x -> x clone)
 ";
 
 /// `kvs group`: the keys that start a run, and the values cut where a run starts.
 const GROUP: &str = "
     let kv = input transpose in
-    let t = (kv.0 map (x -> x ref), kv.1) zip sort_by transpose in
+    let t = (kv.0, kv.1) zip sort_by transpose in
     let starts = t.2 adjacent in
     ((starts, t.0) zip filter map (x -> x clone), (starts, t.1) zip cut) zip
 ";
@@ -1413,7 +1413,7 @@ const GROUP: &str = "
 /// themselves.
 const HASH_GROUP: &str = "
     let (k, v) = input transpose in
-    let refs = k map (x -> x ref) in
+    let refs = k in
     let (_, kvs, runs) = (k map (x -> x hash), (refs, v) zip) zip sort_by transpose in
     let starts = runs adjacent in
     let changes = kvs map ((r, _) -> r) adjacent in

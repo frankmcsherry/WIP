@@ -30,13 +30,6 @@ fn analysis_unions_readers_and_skips_row_count_computations() {
         assert!(request.project(value.clone()).is_err());
         assert!(request.projected_shape(&shape_of_value(&value)).is_err());
     }
-    let reference = Value::Ref(std::sync::Arc::new(Value::List(vec![1,3].into(), Box::new(value))), std::sync::Arc::new(vec![1,0,1]));
-    let request = Demand::Ref(Box::new(Demand::List(Box::new(Demand::Prod(vec![Demand::None,Demand::All])))));
-    let projected = request.project(reference.clone()).unwrap();
-    assert_eq!(shape_of_value(&projected), request.projected_shape(&shape_of_value(&reference)).unwrap());
-    let Value::Ref(_, rows) = projected else { unreachable!() };
-    assert_eq!(*rows, vec![1,0,1]);
-    assert!(Demand::Ref(Box::new(Demand::None)).project(reference).is_err());
     let identity_shape = Shape::Prod(vec![Shape::Unit, Shape::List(Box::new(Shape::Int))]);
     let identity_request = Demand::Prod(vec![Demand::All, Demand::List(Box::new(Demand::All))]);
     let (identity, projected) = Demand::union_for_shape(&identity_shape, &identity_request, &Demand::None).unwrap();
@@ -96,11 +89,6 @@ fn random_value(rng: &mut DemandRng, shape: &Shape, rows: usize) -> Value {
                 .collect();
             Value::sum(tags, values)
         }
-        Shape::Ref(list) => {
-            let arena = random_value(rng, list, 3);
-            let indices = (0..rows).map(|_| rng.below(3)).collect();
-            Value::Ref(std::sync::Arc::new(arena), std::sync::Arc::new(indices))
-        }
         _ => unreachable!("the test generator does not produce this shape"),
     }
 }
@@ -155,8 +143,7 @@ fn random_graph(
         }
         11 => {
             let (payload, payload_shape) = random_graph(builder, input, shape, rng, depth - 1);
-            let (mut list, element) = as_list(builder, payload, payload_shape);
-            if rng.below(2) == 0 { list = builder.add(Op::Ref, vec![list]); }
+            let (list, element) = as_list(builder, payload, payload_shape);
             let positions = random_shape(rng, 2);
             let indices = random_value(rng, &positions, 1);
             let indices = builder.add(Op::Lit(indices), vec![input]);
@@ -184,7 +171,7 @@ fn random_graph(
         14 => {
             let (payload, payload_shape) = random_graph(builder, input, shape, rng, depth - 1);
             let (list, element) = as_list(builder, payload, payload_shape);
-            (builder.add(Op::Ref, vec![list]), Shape::List(Box::new(element)))
+            (list, Shape::List(Box::new(element)))
         }
         15 => {
             let literal_shape = random_shape(rng, 2);
@@ -242,10 +229,6 @@ fn random_request(rng: &mut DemandRng, shape: &Shape) -> Demand {
     match shape {
         Shape::Prod(fields) => Demand::Prod(fields.iter().map(|s| random_request(rng,s)).collect()),
         Shape::List(s) => Demand::List(Box::new(random_request(rng,s))),
-        Shape::Ref(list) => {
-            let Shape::List(element) = &**list else { unreachable!() };
-            Demand::Ref(Box::new(Demand::List(Box::new(random_request(rng, element)))))
-        }
         Shape::Sum(lanes) => Demand::Sum(lanes.iter().map(|s| random_request(rng,s)).collect()),
         _ => Demand::All,
     }
@@ -269,10 +252,10 @@ fn check(graph: &Graph<NumOp>, input: Value, request: &Demand) -> (Graph<NumOp>,
     (rewritten, need)
 }
 
-fn random_coverage(graph: &Graph<NumOp>, present: &mut [bool; 8]) {
+fn random_coverage(graph: &Graph<NumOp>, present: &mut [bool; 7]) {
     for node in graph.nodes() {
         match node {
-            NodeRef::Tuple([]) => present[7] = true,
+            NodeRef::Tuple([]) => present[6] = true,
             NodeRef::Op(op, _) => {
                 match op {
                     NumOp::Core(Op::Gather) => present[0] = true,
@@ -280,8 +263,7 @@ fn random_coverage(graph: &Graph<NumOp>, present: &mut [bool; 8]) {
                     NumOp::Core(Op::CapList) => present[2] = true,
                     NumOp::Core(Op::Select) => present[3] = true,
                     NumOp::Core(Op::Flatten) => present[4] = true,
-                    NumOp::Core(Op::Ref) => present[5] = true,
-                    NumOp::Core(Op::Lit(_)) => present[6] = true,
+                    NumOp::Core(Op::Lit(_)) => present[5] = true,
                     _ => {}
                 }
                 for body in op.children() { random_coverage(body, present); }
@@ -294,7 +276,7 @@ fn random_coverage(graph: &Graph<NumOp>, present: &mut [bool; 8]) {
 #[test]
 fn random_demand_rewrites_preserve_values() {
     let cases = std::env::var("CORGI_DEMAND_CASES").map(|s| s.parse::<u64>().unwrap()).unwrap_or(200);
-    let mut counts = [0; 8];
+    let mut counts = [0; 7];
     for seed in 1..=cases {
         let mut rng = DemandRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let shape = random_shape(&mut rng, 2);
@@ -304,7 +286,7 @@ fn random_demand_rewrites_preserve_values() {
         let root = builder.input();
         let (output, output_shape) = random_graph(&mut builder, root, &shape, &mut rng, 4);
         let graph = builder.finish(output);
-        let mut present = [false; 8];
+        let mut present = [false; 7];
         random_coverage(&graph, &mut present);
         for (count, present) in counts.iter_mut().zip(present) { *count += usize::from(present); }
         let request = random_request(&mut rng, &output_shape);
@@ -313,7 +295,7 @@ fn random_demand_rewrites_preserve_values() {
         check(&graph, input, &request);
     }
     println!("{cases} seeds; {} comparisons; graphs containing each op:", cases * 3);
-    for (name, count) in ["Gather", "Filter", "CapList", "Select", "Flatten", "Ref", "Lit", "empty Tuple"].into_iter().zip(counts) {
+    for (name, count) in ["Gather", "Filter", "CapList", "Select", "Flatten", "Lit", "empty Tuple"].into_iter().zip(counts) {
         println!("{name}: {count}");
     }
 }
@@ -335,7 +317,7 @@ fn shared_maps_rebase_fields_and_unlisted_sum_lanes() {
 }
 
 #[test]
-fn literal_anchors_and_reference_boundaries() {
+fn literal_anchors_and_length_requests() {
     let mut body = Builder::default(); let x = body.input();
     let hash = body.add(Op::Hash,vec![x]);
     let lit = body.add(Op::Lit(Value::Prod(vec![Value::f64(vec![f64::from_bits(0x7ff8000000001234)]),Value::i64(vec![9])])),vec![hash]);
@@ -353,40 +335,11 @@ fn literal_anchors_and_reference_boundaries() {
         let input = Value::sum(tags,vec![Value::i64(first),Value::i64(second)]);
         check(&graph,input,&Demand::Sum(vec![Demand::Prod(vec![Demand::All,Demand::None]),Demand::All]));
     }
-    for src in ["input ref len", "input len"] {
-        let g = parse_ml(src).unwrap();
-        let list = Value::List(vec![1,3].into(),Box::new(Value::Prod(vec![Value::i64(vec![1,2,3]),Value::i64(vec![4,5,6])])));
-        let v = if src == "input len" { Value::Ref(std::sync::Arc::new(list),std::sync::Arc::new(vec![1,0,1])) } else {list};
-        let (_,d) = check(&g,v,&Demand::All);
-        assert_eq!(d, if src=="input len" {Demand::All}else{Demand::List(Box::new(Demand::None))});
-    }
-    // The input keeps its arena. The output materializes the requested list rows.
-    let list = Value::List(vec![1,3].into(), Box::new(Value::Prod(vec![
-        Value::i64(vec![1,2,3]), Value::i64(vec![4,5,6]),
-    ])));
-    let reference = Value::Ref(std::sync::Arc::new(list), std::sync::Arc::new(vec![1,0,1]));
-    let request = Demand::List(Box::new(Demand::Prod(vec![Demand::All,Demand::None])));
-    let rows = Value::List(vec![2,3,5].into(), Box::new(Value::Prod(vec![Value::i64(vec![2,3,1,2,3])])));
-    for nested in [false, true] {
-        let (src, input, request, expected, need) = if nested {
-            ("(input.1, input.0)", Value::Prod(vec![Value::i64(vec![7,8,9]), reference.clone()]),
-                Demand::Prod(vec![request.clone(), Demand::None]), Value::Prod(vec![rows.clone()]),
-                Demand::Prod(vec![Demand::None, Demand::All]))
-        } else {
-            ("input", reference.clone(), request.clone(),
-                Value::List(vec![2,3,5].into(), Box::new(Value::Prod(vec![
-                    Value::i64(vec![2,3,1,2,3]), Value::i64(vec![5,6,4,5,6]),
-                ]))), Demand::All)
-        };
-        let shape = shape_of_value(&input);
-        let graph = compile(parse_ml(src).unwrap(), &shape).unwrap();
-        let Narrowed { graph: out, input: actual, output } = narrow(graph, &request).unwrap();
-        assert_eq!(output, if nested { request } else { Demand::All });
-        assert_eq!(actual, need);
-        assert_eq!(shape_of(&out, &actual.projected_shape(&shape).unwrap()).unwrap(), shape_of_value(&expected));
-        assert_eq!(eval_graph(&out, actual.project(input).unwrap()), expected);
-    }
-    let graph = parse_ml("input map (x -> x ref) map (x -> x len)").unwrap();
+    let g = parse_ml("input len").unwrap();
+    let list = Value::List(vec![1,3].into(),Box::new(Value::Prod(vec![Value::i64(vec![1,2,3]),Value::i64(vec![4,5,6])])));
+    let (_,d) = check(&g,list,&Demand::All);
+    assert_eq!(d, Demand::List(Box::new(Demand::None)));
+    let graph = parse_ml("input map (x -> x) map (x -> x len)").unwrap();
     let input = Value::List(vec![0,2].into(),Box::new(Value::List(vec![1,2].into(),Box::new(Value::i64(vec![3,4])))));
     let (_,need) = check(&graph,input,&Demand::All);
     assert_eq!(need,Demand::List(Box::new(Demand::List(Box::new(Demand::None)))));
@@ -452,13 +405,12 @@ fn movement_preserves_witnesses_and_projects_shared_payloads() {
 }
 
 #[test]
-fn gather_references_misses_and_unequal_position_requests() {
+fn gather_misses_and_unequal_position_requests() {
     let arena = Value::List(vec![2, 2, 5].into(), Box::new(Value::Prod(vec![
         Value::i64(vec![1, 2, 3, 4, 5]),
         Value::i64(vec![11, 12, 13, 14, 15]),
         Value::i64(vec![21, 22, 23, 24, 25]),
     ])));
-    let references = Value::Ref(std::sync::Arc::new(arena.clone()), std::sync::Arc::new(vec![2, 0, 2]));
     let positions = Value::Prod(vec![
         Value::i64(vec![1, -1, 9]),
         Value::List(vec![0, 2, 3].into(), Box::new(Value::i64(vec![0, 8, 2]))),
@@ -468,14 +420,7 @@ fn gather_references_misses_and_unequal_position_requests() {
     let unequal_requests = Demand::Prod(vec![first_field, Demand::List(Box::new(last_field))]);
     let positions_only = Demand::Prod(vec![Demand::None, Demand::List(Box::new(Demand::None))]);
 
-    let gather_incoming = parse_ml("input gather").unwrap();
-    let incoming = Value::Prod(vec![positions.clone(), references]);
-    let (_, incoming_request) = check(&gather_incoming, incoming.clone(), &unequal_requests);
-    assert_eq!(incoming_request, Demand::All);
-    check(&gather_incoming, Value::empty(&shape_of_value(&incoming)), &unequal_requests);
-    check(&gather_incoming, incoming, &positions_only);
-
-    let gather_created = parse_ml("(input.0, input.1 ref) gather").unwrap();
+    let gather_created = parse_ml("(input.0, input.1) gather").unwrap();
     let created = Value::Prod(vec![positions, arena]);
     let (_, created_request) = check(&gather_created, created.clone(), &unequal_requests);
     let retained_payload = Demand::Prod(vec![Demand::All, Demand::None, Demand::All]);
@@ -484,7 +429,7 @@ fn gather_references_misses_and_unequal_position_requests() {
     check(&gather_created, created, &positions_only);
 
     // One reader returns the full list, the other needs just one field after gathering.
-    let shared = parse_ml("let r = input.1 ref in (r, (input.0, r) gather map (x -> x.2))").unwrap();
+    let shared = parse_ml("let r = input.1 in (r, (input.0, r) gather map (x -> x.2))").unwrap();
     let input = Value::Prod(vec![
         Value::List(vec![1, 1, 2].into(), Box::new(Value::i64(vec![0, 1]))),
         Value::List(vec![1, 1, 2].into(), Box::new(Value::Prod(vec![
@@ -492,27 +437,4 @@ fn gather_references_misses_and_unequal_position_requests() {
         ]))),
     ]);
     check(&shared, input, &Demand::All);
-}
-
-/// A literal held as a physical reference narrows by the list it names.
-#[test]
-fn referenced_literals_narrow_as_lists() {
-    use std::sync::Arc;
-    let arena = Arc::new(Value::List(vec![2, 3].into(), Box::new(Value::i64(vec![4, 5, 6]))));
-    let reference = Value::Ref(arena, Arc::new(vec![1]));
-    for nested in [false, true] {
-        let mut b = Builder::<NumOp>::default();
-        let x = b.input();
-        let lit = if nested {
-            let pair = b.add(Op::Lit(Value::Prod(vec![Value::i64(vec![9]), reference.clone()])), vec![x]);
-            b.add(Op::Field(1), vec![pair])
-        } else {
-            b.add(Op::Lit(reference.clone()), vec![x])
-        };
-        let len = b.add(Op::Len, vec![lit]);
-        let graph = b.finish(len);
-        let (_, need) = check(&graph, Value::Unit(2), &Demand::All);
-        assert_eq!(need, Demand::None, "nested {nested}");
-        assert_eq!(eval_graph(&graph, Value::Unit(2)), Value::i64(vec![1, 1]));
-    }
 }
