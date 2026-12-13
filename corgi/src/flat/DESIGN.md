@@ -186,7 +186,9 @@ A level called once per position under a list of non-leaves therefore costs in i
 The work set is the open classes: pairs of row ranges, one per side, equal on everything so far.
 A class's rows are always a contiguous range of top-level rows on each side, because both inputs are sorted.
 Each level merges each open class by a key it reads at the class's rows, galloping, so a class costs in the runs it splits into.
-An unchanged class stays tied. Refinement replaces a split class with exclusive runs and one tied item per common value, in order. The final items also serve intersection and merge.
+An unchanged class stays tied.
+Refinement replaces a split class with exclusive runs and one tied item per common value, in order.
+The final items yield equal ranges and the ordered runs that DDIR uses for merging.
 
 The question each case must answer is how it reads its node at a class's rows without listing them.
 The answer the design asks for is a path: a level reads its node at top-level row `j` through the row maps from the top down to it (a sum lane maps a row to its offset, a list position maps a row to `start(row) + p`), evaluated only where the merge probes.

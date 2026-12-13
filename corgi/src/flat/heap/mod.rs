@@ -8,10 +8,8 @@
 //!   A column whose values follow from their position (a constant, the row numbers, the ends of
 //!   rows of one length) is [`Affine`] and holds no buffer.
 //!
-//! A value is a handle `V`, the index of its root header. Only columns that arrive as `Arc`s, or
-//! leave through [`Heap::extract`], are behind an `Arc`; columns borrowed from an input buffer
-//! ([`Lane`]) live as long as the arena's lifetime `'a` allows, and `extract` copies the ones it
-//! reaches into owned storage.
+//! A value is a handle `V`, the index of its root header.
+//! Columns can arrive as `Arc`s or borrow an input buffer ([`Lane`]) for the arena's lifetime `'a`.
 //!
 //! Sharing inside the arena is counted per header (`refs`): handles and parent slots both count.
 //! `share` is an increment, `release` a decrement that releases children when a count reaches zero,
@@ -24,8 +22,6 @@
 //! `Arc::get_mut` on leaves, moved to the header counts.
 
 mod gather;
-mod interleave;
-pub(crate) use interleave::Interleave;
 pub use gather::Lens;
 mod routes;
 pub(crate) mod path;
@@ -48,7 +44,7 @@ pub const MISS: usize = usize::MAX;
 #[derive(Clone, Copy, Debug)]
 pub struct Header {
     pub rows: usize,
-    /// Handles and parent slots that point at this node. In a [`Term`](crate::flat::term::Term), parent slots only.
+    /// Handles and parent slots that point at this node.
     pub refs: usize,
     pub kind: NodeKind,
 }
@@ -81,9 +77,9 @@ pub enum NodeKind {
 
 /// A column slot.
 pub(crate) enum Slot<'a> {
-    /// Made in this arena: no `Arc` until it leaves.
+    /// Owned by this arena.
     Local(ColData),
-    /// Arrived from outside, or left through `extract`.
+    /// Shared with the caller through an `Arc`.
     Shared(Col),
     /// A range of an input buffer, read-only, for as long as the arena holds it.
     Borrowed(Lane<'a>),

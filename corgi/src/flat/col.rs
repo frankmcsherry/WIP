@@ -1,9 +1,8 @@
 //! Columns: the only data that is reference counted.
 //!
-//! A column the arena owns, or one that leaves it, is a `Vec` (behind an `Arc` once shared). A
-//! column read from an input is a [`Lane`]: a read-only range of the input's buffer, borrowed for
-//! the life of the arena. Nothing writes a lane: an op that would write in place writes a new
-//! column instead. Lanes never reach storage: `extract` copies the ones its output reaches.
+//! A column may be owned by the arena, shared through an Arc or borrowed from an input
+//! buffer as a read-only [`Lane`]. An op that would write to a lane in place writes
+//! a new column instead.
 //!
 //! An integer column is stored as `i64`, as `u8`, or affine. The ways to read one, by how much of
 //! it a kernel reads:

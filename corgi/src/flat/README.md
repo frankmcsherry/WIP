@@ -21,18 +21,19 @@ A node owns nothing; every field is an index.
 `mod.rs` has the module map.
 
 - `col`, `heap`: columns and the arena, with routes and gather.
-- `term`: values outside the arena (extract and import).
 - `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison and `rows`'s monoids.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
 - `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module that depends on the rest of corgi, with `mod.rs`'s `run` and `shape`, which `corgi::eval_graph` and `corgi::shape_of` call.
+  The bridge translates immediate arithmetic, bitwise operations and min/max to `BinK` and immediate comparisons to `CmpK`.
+  The ordinary `bin` kernel also recognizes constant integer columns and calls `bin_k`.
 - Evaluation and output typing cache a graph's translation.
 Per-node typing translates with a temporary map from each graph node to its final flat step.
 
 ## Checking and measuring
 
 The unit tests are corgi's (`cargo test` in `corgi/`).
-The randomized ordering and merge tests use plain Rust rows with derived ordering.
+The randomized ordering, survey and gather tests use plain Rust rows with derived ordering.
 
 ## Historical measurements
 
@@ -66,5 +67,4 @@ Known open items:
 - Index columns are `usize`; `u32` would halve their bytes.
 - The sort's run bookkeeping costs about 6% in SortBy on short rows of integer pairs, against 10% faster text.
 - Some kernels that rarely run still widen integers to i64 first (`ints()`).
-- `BinK`/`CmpK` (ops with a constant) are redundant now that `bin` reads a constant operand.
 - Affine row ends with `a != b` are handled in three places but never built.
