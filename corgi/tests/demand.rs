@@ -1,8 +1,4 @@
 use corgi::*;
-// The demand pass types programs with corgi's reference typer, whose shapes still hold references,
-// so the values and shapes it is checked against come from the reference evaluator.
-use corgi::reference::{eval_graph, shape_of};
-
 #[test]
 fn analysis_unions_readers_and_skips_row_count_computations() {
     use corgi::{analyze_demand, Demand};
@@ -188,7 +184,7 @@ fn random_graph(
         14 => {
             let (payload, payload_shape) = random_graph(builder, input, shape, rng, depth - 1);
             let (list, element) = as_list(builder, payload, payload_shape);
-            (builder.add(Op::Ref, vec![list]), Shape::Ref(Box::new(Shape::List(Box::new(element)))))
+            (builder.add(Op::Ref, vec![list]), Shape::List(Box::new(element)))
         }
         15 => {
             let literal_shape = random_shape(rng, 2);
@@ -364,24 +360,28 @@ fn literal_anchors_and_reference_boundaries() {
         let (_,d) = check(&g,v,&Demand::All);
         assert_eq!(d, if src=="input len" {Demand::All}else{Demand::List(Box::new(Demand::None))});
     }
-    // A final reference keeps its arena, including when nested in a requested field.
+    // The input keeps its arena. The output materializes the requested list rows.
     let list = Value::List(vec![1,3].into(), Box::new(Value::Prod(vec![
         Value::i64(vec![1,2,3]), Value::i64(vec![4,5,6]),
     ])));
     let reference = Value::Ref(std::sync::Arc::new(list), std::sync::Arc::new(vec![1,0,1]));
-    let request = Demand::Ref(Box::new(Demand::List(Box::new(Demand::Prod(vec![Demand::All,Demand::None])))));
+    let request = Demand::List(Box::new(Demand::Prod(vec![Demand::All,Demand::None])));
+    let rows = Value::List(vec![2,3,5].into(), Box::new(Value::Prod(vec![Value::i64(vec![2,3,1,2,3])])));
     for nested in [false, true] {
         let (src, input, request, expected, need) = if nested {
             ("(input.1, input.0)", Value::Prod(vec![Value::i64(vec![7,8,9]), reference.clone()]),
-                Demand::Prod(vec![request.clone(), Demand::None]), Value::Prod(vec![reference.clone()]),
+                Demand::Prod(vec![request.clone(), Demand::None]), Value::Prod(vec![rows.clone()]),
                 Demand::Prod(vec![Demand::None, Demand::All]))
         } else {
-            ("input", reference.clone(), request.clone(), reference.clone(), Demand::All)
+            ("input", reference.clone(), request.clone(),
+                Value::List(vec![2,3,5].into(), Box::new(Value::Prod(vec![
+                    Value::i64(vec![2,3,1,2,3]), Value::i64(vec![5,6,4,5,6]),
+                ]))), Demand::All)
         };
         let shape = shape_of_value(&input);
         let graph = compile(parse_ml(src).unwrap(), &shape).unwrap();
         let Narrowed { graph: out, input: actual, output } = narrow(graph, &request).unwrap();
-        assert_eq!(output, if nested { Demand::Prod(vec![Demand::All, Demand::None]) } else { Demand::All });
+        assert_eq!(output, if nested { request } else { Demand::All });
         assert_eq!(actual, need);
         assert_eq!(shape_of(&out, &actual.projected_shape(&shape).unwrap()).unwrap(), shape_of_value(&expected));
         assert_eq!(eval_graph(&out, actual.project(input).unwrap()), expected);
@@ -483,8 +483,7 @@ fn gather_references_misses_and_unequal_position_requests() {
     check(&gather_created, Value::empty(&shape_of_value(&created)), &unequal_requests);
     check(&gather_created, created, &positions_only);
 
-    // The returned reference keeps its arena. The other reader drops excess
-    // fields after gathering from it, without copying the arena.
+    // One reader returns the full list, the other needs just one field after gathering.
     let shared = parse_ml("let r = input.1 ref in (r, (input.0, r) gather map (x -> x.2))").unwrap();
     let input = Value::Prod(vec![
         Value::List(vec![1, 1, 2].into(), Box::new(Value::i64(vec![0, 1]))),

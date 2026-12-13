@@ -16,7 +16,8 @@ use super::cmp::CmpOp;
 use super::core::Op;
 use super::text::TextOp;
 use crate::graph::{Graph, OpLike};
-use crate::value::{f64_key, f64_of_key, f64_result_key, Prim, Scalar, Value};
+use crate::value::{f64_key, f64_of_key, f64_result_key, Prim, Value};
+use crate::value::Scalar;
 use std::sync::Arc;
 
 /// the named monoid reductions — `List<Int> -> Int` or `List<Float> -> Float` per row, each a

@@ -1,4 +1,4 @@
-//! The content hash, identical to corgi's.
+//! Hash rows by their logical contents across storage widths.
 
 use crate::flat::col::{key, ColRef};
 use crate::flat::heap::{Heap, NodeKind, NONE};
@@ -91,7 +91,7 @@ impl<'a> Heap<'a> {
     }
 }
 
-// corgi's hash constants (`src/hash.rs`): they pin the content ids.
+// Distinct seeds separate structures with the same payload.
 const PROD: u64 = 0x243f_6a88_85a3_08d3;
 const SUM: u64 = 0x1319_8a2e_0370_7344;
 const LIST: u64 = 0xa409_3822_299f_31d0;
@@ -106,3 +106,26 @@ fn mix64(mut z: u64) -> u64 {
 }
 
 fn combine(acc: u64, x: u64) -> u64 { (acc ^ mix64(x)).wrapping_mul(K) }
+
+/// Regression examples for this implementation. Refresh them if the hash changes.
+#[test]
+fn row_hash_examples() {
+    use crate::{Bounds, Value};
+    fn hashes(v: Value) -> Vec<i64> {
+        let mut h = Heap::new();
+        let x = crate::flat::bridge::view(&mut h, &v);
+        let out = h.hash_rows(x);
+        h.ints(&out).into_owned()
+    }
+    let list = |xs: Value| Value::List(Bounds::Stride(xs.len(), 1), Box::new(xs));
+    assert_eq!(hashes(Value::i64(vec![0, 1, 2])), [0, 6238072747940578789, -2606959012126976886]);
+    assert_eq!(hashes(list(Value::i64(vec![-1, 256]))), [-5193106994115025428]);
+    for (bytes, expected) in [
+        (vec![], 3531106307585754724),
+        (b"a".to_vec(), -7312222324543573766),
+        (b"abcdefgh".to_vec(), -6315088062626254325),
+        ((0..=255).collect(), 4077148437932887628),
+    ] {
+        assert_eq!(hashes(list(Value::u8(bytes))), [expected]);
+    }
+}

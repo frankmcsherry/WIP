@@ -249,7 +249,6 @@ fn storage_is_invisible() {
     let vals = [3, 1, 2, 1, 0, 255];
     let (bytes, wide) = (held(&vals, true), held(&vals, false));
     assert_eq!(bytes, wide);
-    assert_eq!(corgi::hash(&bytes), corgi::hash(&wide));
     assert_eq!(run("input hash", bytes.clone()), run("input hash", wide.clone()));
     let pair = Value::Prod(vec![bytes.clone(), wide.clone()]);
     assert_eq!(run("input eq", pair.clone()), int(&[1; 6]));

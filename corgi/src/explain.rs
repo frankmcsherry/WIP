@@ -1,5 +1,5 @@
 //! A graph as text, for reading what a program lowers to: one node per line, each body indented
-//! under the op that carries it. And, with the `profile` feature, time per op kind over a run.
+//! under the op that carries it.
 
 use crate::graph::{Graph, NodeKind};
 use crate::ops::{NumOp, Op};

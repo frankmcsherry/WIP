@@ -115,9 +115,7 @@ fn best(mut f: impl FnMut()) -> Duration {
 
 #[cfg(feature = "profile")]
 fn report_profile(name: &str, p: &Program, input: &Value) {
-    corgi::explain::profile::reset();
-    black_box(p.run(input.clone()));
-    let report = corgi::explain::profile::report();
+    let report = p.profile(&input);
     let total: Duration = report.iter().map(|r| r.2).sum();
     println!("== {name}: time per op, {:.2} ms in all", total.as_secs_f64() * 1e3);
     for (op, n, t) in report.iter().take(14) {

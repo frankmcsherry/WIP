@@ -62,7 +62,7 @@ fn order_reads_through_references() {
     for op in ["sort", "dedup", "map (s -> (s, s)) group", "map (s -> (s, s) lt)"] {
         let r = run(&format!("input {op}"), by_ref.clone());
         let v = run(&format!("input {op}"), by_val.clone());
-        assert_eq!(corgi::hash(&r), corgi::hash(&v), "{op}");
+        assert_eq!(run("input hash", r.clone()), run("input hash", v.clone()), "{op}");
         assert_eq!(run("input clone", r), v, "{op}");
     }
 }

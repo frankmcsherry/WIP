@@ -1,7 +1,4 @@
-//! The bridge from corgi to the flat evaluator, for the `conform` and `corpus` binaries and the
-//! shadow ([`crate::shadow`]):
-//! a corgi graph translated op by op into a flat program, corgi values built into an arena, and
-//! corgi values as plain vectors for comparison, and flat values back as corgi values.
+//! Translate graphs and move values between the public representation and flat arenas.
 
 use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
 use crate::flat::col::{ColData, ColRef, Kind, Store};
@@ -16,6 +13,11 @@ use crate::flat::kernels::wise::{Bin, Num, Pred as P, Shift};
 
 /// A corgi graph as a flat program.
 pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
+    translate_nodes(g).map(|(program, _)| program)
+}
+
+/// Also return the step that produces each source node, in increasing order.
+pub(crate) fn translate_nodes(g: &Graph<NumOp>) -> Result<(Program, Vec<usize>), String> {
     let mut b = Builder::default();
     // Each corgi node's flat node: one corgi op may take several flat ones.
     let mut at: Vec<usize> = Vec::with_capacity(g.node_count());
@@ -36,7 +38,7 @@ pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
         };
         at.push(n);
     }
-    Ok(b.finish(at[g.output()]))
+    Ok((b.finish(at[g.output()]), at))
 }
 
 pub fn num(s: &Scalar) -> Num {
@@ -101,7 +103,11 @@ pub fn const_of(v: &Value, r: usize) -> Const {
             let (a, z) = b.span(r);
             Const::List(stored_shape(xs), (a..z).map(|i| const_of(xs, i)).collect())
         }
-        Value::Sum(..) => panic!("sum constants"),
+        Value::Sum(tags, lanes) => {
+            let tag = tags.tag_at(r);
+            let payload = const_of(&lanes[tag], tags.offset_at(r));
+            Const::Sum(lanes.iter().map(stored_shape).collect(), tag, Box::new(payload))
+        }
         Value::Ref(arena, rows) => const_of(arena, rows[r]),
     }
 }
@@ -208,6 +214,7 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
         },
         Value::Prim(_) => h.leaf(ColData::f64(v.as_f64("to_flat").unwrap())),
         Value::Unit(n) => h.unit(*n),
+        Value::Prod(fs) if fs.is_empty() => h.unit(0),
         Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| to_flat(h, f)).collect(); h.prod(fs) }
         Value::List(b, xs) => {
             let e = to_flat(h, xs);
@@ -244,6 +251,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
             None => to_flat(h, v),
         },
         Value::Unit(n) => h.unit(*n),
+        Value::Prod(fs) if fs.is_empty() => h.unit(0),
         Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| view(h, f)).collect(); h.prod(fs) }
         Value::List(b, xs) => {
             let e = view(h, xs);

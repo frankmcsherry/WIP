@@ -10,7 +10,7 @@ bytemuck = "1.25"
 serde = { version = "1", features = ["derive"], optional = true }
 
 [features]
-# time per op kind over a run (`corgi::explain::profile`); off, it costs nothing.
+# time per op kind over a run (`corgi::Program::profile`); off, it costs nothing.
 profile = []
 
 [[bench]]

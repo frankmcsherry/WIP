@@ -1,10 +1,7 @@
 //! The comparison/order op bucket. The leaf compare `Rel` (two columns → mask; `RelImm` when one side
 //! is a constant) — plus the list ops `SortBy` (the sort's own output; `sort`, `dedup` and `group`
-//! are words over it), `SortLimit`, `Adjacent` and `Find` (a search per needle on leaves, `search`;
-//! a batched binary search via `compare_idx` otherwise). All are
-//! kind-blind: they read the stored bytes, correct for unsigned and order-preserving signed alike. A
-//! flat enum (no sub-graphs); `NumOp` embeds it as the `Cmp` bucket alongside `Core`/`Arith`.
-//! The structural-order engine these ops reduce to is the private [`order`] submodule.
+//! are words over it), SortLimit, Adjacent and Find. Flat implements structural ordering
+//! in its order kernels, comparing integer leaves by value across storage widths.
 
 pub(crate) mod order;
 pub(crate) mod search;
@@ -14,7 +11,8 @@ use crate::engine::gather;
 use order::{compare_adjacent, compare_cols, compare_idx, equal_cols, segment_labels};
 use sort::{sort_blocks, sort_values, sort_values_only, window_key, WINDOW};
 use crate::shape::{same, shape_of_value};
-use crate::value::{Bounds, Prim, Scalar, Value};
+use crate::value::{Bounds, Value};
+use crate::value::{Prim, Scalar};
 use search::find_leaf;
 use std::hint::select_unpredictable;
 

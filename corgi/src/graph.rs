@@ -1,16 +1,13 @@
 //! The core IR, generic over an op vocabulary `O: OpLike`. The graph owns the two
 //! *structural* node kinds — `Input` (the parameter) and `Tuple` (the sole fan-in) —
-//! and every other node delegates to `O`. A higher layer is simply a richer `O`
-//! (e.g. `enum NumOp { Core(CoreOp), Arith(..) }` that embeds this one); the graph,
-//! `eval_graph`, and `shape_of` are unchanged across layers.
+//! and every other node delegates to the vocabulary.
 
 use crate::ops::NumOp;
-use crate::shape::{shape_of_value, Shape};
+use crate::shape::shape_of_value;
+use crate::shape::Shape;
 use crate::value::Value;
 
-/// an op vocabulary: a value-level `eval` — whose `Err` is the SHAPE error, so that `eval` run on a
-/// zero-row column is the typer — and any body sub-graphs it carries (so structural passes like
-/// `check` can recurse).
+/// An op vocabulary exposes its body graphs to structural passes.
 pub trait OpLike: Sized {
     fn eval(&self, input: Value) -> Result<Value, String>;
     fn children(&self) -> Vec<&Graph<Self>> {
@@ -177,22 +174,22 @@ pub fn reference_shape_of<O: OpLike>(g: &Graph<O>, input: &Shape) -> Result<Shap
     try_eval_graph(g, Value::empty(input)).map(|v| shape_of_value(&v))
 }
 
-/// Check every node, including dead code and closed bodies, and retain its shape.
-pub(crate) fn node_shapes<O: OpLike>(graph: &Graph<O>, input: &Shape) -> Result<Vec<Shape>, String> {
-    // Keep each intermediate shape: a Field needs the arity of its own input, not the root's.
-    let mut values: Vec<Value> = Vec::with_capacity(graph.nodes.len());
-    for node in &graph.nodes {
-        let value = match &node.kind {
-            NodeKind::Input => Value::empty(input),
-            NodeKind::Tuple if node.inputs.is_empty() => Value::Unit(0),
-            NodeKind::Tuple => {
-                Value::Prod(node.inputs.iter().map(|&i| values[i].clone()).collect())
-            }
-            NodeKind::Op(op) => op.eval(values[node.inputs[0]].clone())?,
-        };
-        values.push(value);
-    }
-    Ok(values.iter().map(shape_of_value).collect())
+/// Return the logical shape of each node in graph order, including dead nodes.
+/// References read as the rows they name. Closed bodies are checked in their own
+/// frames and their nodes do not appear in the enclosing graph's result.
+pub fn node_shapes(graph: &Graph<NumOp>, input: &Shape) -> Result<Vec<Shape>, String> {
+    use crate::flat::{bridge, eval::Eval, heap::Heap};
+    let (program, at) = bridge::translate_nodes(graph)?;
+    let mut shapes = Vec::with_capacity(at.len());
+    let mut heap = Heap::new();
+    let arg = heap.empty(&bridge::flat_shape(input));
+    Eval::default().run_steps(&mut heap, &program, arg, |step, h, value| {
+        if at.get(shapes.len()) == Some(&step) {
+            shapes.push(bridge::corgi_shape(&h.shape(value)));
+        }
+    }).map_err(|e| e.0)?;
+    debug_assert_eq!(shapes.len(), graph.node_count());
+    Ok(shapes)
 }
 
 pub struct Builder<O> {

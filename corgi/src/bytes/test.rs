@@ -56,6 +56,13 @@ fn round_trip_is_shape_preserving() {
     }
 }
 
+fn row_hashes(v: &Value) -> Vec<i64> {
+    let mut h = crate::flat::heap::Heap::new();
+    let x = crate::flat::bridge::view(&mut h, v);
+    let hashes = h.hash_rows(x);
+    h.ints(&hashes).to_vec()
+}
+
 /// Rows survive individually, not just in bulk: the decoded column hashes row-for-row like
 /// the original, which is the property the distribution boundary actually depends on.
 #[test]
@@ -64,7 +71,7 @@ fn round_trip_preserves_row_hashes() {
         let mut buf = Vec::new();
         write_to(&v, &mut buf).unwrap();
         let (back, _) = read_from(&buf).unwrap();
-        assert_eq!(crate::hash::hash(&back), crate::hash::hash(&v));
+        assert_eq!(row_hashes(&back), row_hashes(&v));
     }
 }
 
@@ -95,7 +102,10 @@ struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        crate::hash::mix64(self.0)
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
     }
     /// A value in `[0, n)`.
     fn below(&mut self, n: usize) -> usize {
@@ -188,7 +198,7 @@ fn random_shapes_preserve_row_hashes() {
         let mut buf = Vec::new();
         write_to(&v, &mut buf).unwrap();
         let (back, _) = read_from(&buf).unwrap();
-        assert_eq!(crate::hash::hash(&back), crate::hash::hash(&v), "{v:?}");
+        assert_eq!(row_hashes(&back), row_hashes(&v), "{v:?}");
     }
 }
 
@@ -218,7 +228,7 @@ fn exercise(v: &Value) {
     // the guard a consumer is told to apply. Using it here is the test asserting that the
     // advice works: `Value::len` alone would not see a `Unit` nested in a `Sum` lane.
     if declared_rows(v) <= 10_000 {
-        let _ = crate::hash::hash(v);
+        let _ = row_hashes(v);
     }
 }
 

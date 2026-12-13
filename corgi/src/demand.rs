@@ -187,25 +187,6 @@ impl Demand {
     }
 }
 
-/// Undo the shape change made by `Ref`: top-level lists become references, while products and sums pass through.
-pub(crate) fn before_ref(shape: &Shape, demand: Demand) -> Demand {
-    match (shape, demand) {
-        (_, Demand::All) => Demand::All,
-        (_, Demand::None) => Demand::None,
-        (Shape::List(_), Demand::Ref(list)) => *list,
-        (Shape::Ref(_), demand @ Demand::Ref(_)) => demand,
-        (Shape::Prod(fields), Demand::Prod(needs)) => {
-            assert_eq!(fields.len(), needs.len());
-            Demand::Prod(fields.iter().zip(needs).map(|(shape, need)| before_ref(shape, need)).collect())
-        }
-        (Shape::Sum(lanes), Demand::Sum(needs)) => {
-            assert_eq!(lanes.len(), needs.len());
-            Demand::Sum(lanes.iter().zip(needs).map(|(shape, need)| before_ref(shape, need)).collect())
-        }
-        _ => unreachable!("demand does not match Ref output shape"),
-    }
-}
-
 fn gathered_element_demand(positions: &Shape, demand: Demand) -> Demand {
     match positions {
         Shape::Int => demand,
@@ -233,8 +214,7 @@ pub(crate) fn movement_demand(op: &Op<NumOp>, input: &Shape, demand: Demand) -> 
             let Shape::Prod(pair) = input else { unreachable!() };
             let element = gathered_element_demand(&pair[0], demand);
             let list = Demand::List(Box::new(element));
-            let haystack = if matches!(pair[1], Shape::Ref(_)) { Demand::Ref(Box::new(list)) } else { list };
-            Demand::Prod(vec![Demand::All, haystack])
+            Demand::Prod(vec![Demand::All, list])
         }
         Op::Filter => Demand::List(Box::new(Demand::Prod(vec![Demand::All, demand.list_element()]))),
         Op::CapList => {
@@ -242,12 +222,7 @@ pub(crate) fn movement_demand(op: &Op<NumOp>, input: &Shape, demand: Demand) -> 
             let element = pair.pop().unwrap();
             Demand::Prod(vec![pair.pop().unwrap(), Demand::List(Box::new(element))])
         }
-        Op::Select => {
-            let Shape::Prod(fields) = input else { unreachable!() };
-            // Both alternatives must keep the same reference arena type.
-            let demand = keep_references(&fields[1], demand);
-            Demand::Prod(vec![Demand::All, demand.clone(), demand])
-        }
+        Op::Select => Demand::Prod(vec![Demand::All, demand.clone(), demand]),
         Op::Flatten => Demand::List(Box::new(demand)),
         _ => return None,
     })
@@ -319,9 +294,8 @@ fn analyze(
         for &edge in &node.inputs { live[edge] = true; }
         match &node.kind {
             NodeKind::Input => {
-                // Body inputs may be references made by an upstream graph node.
-                // Only the public boundary must keep an incoming arena whole.
-                if incoming { demands[id] = keep_references(&shapes[id], demand).canonical(&shapes[id]); }
+                // Flat sees logical rows. Only the public input can own a physical arena.
+                if incoming { demands[id] = keep_references(input, demand).canonical(input); }
             }
             NodeKind::Tuple => {
                 for (&edge, field) in node.inputs.iter().zip(demand.fields(node.inputs.len())) {
@@ -341,14 +315,10 @@ fn analyze(
                 demands[node.inputs[0]].merge_unchecked(demand.list_element());
             }
             NodeKind::Op(NumOp::Core(Op::Ref)) => {
-                demands[node.inputs[0]].merge_unchecked(before_ref(&shapes[node.inputs[0]], demand));
+                demands[node.inputs[0]].merge_unchecked(demand);
             }
             NodeKind::Op(NumOp::Core(Op::Len)) => {
-                let need = match &shapes[node.inputs[0]] {
-                    Shape::List(_) => Demand::List(Box::new(Demand::None)),
-                    Shape::Ref(_) => Demand::Ref(Box::new(Demand::List(Box::new(Demand::None)))),
-                    _ => unreachable!("Len input is a list or a reference to a list"),
-                };
+                let need = Demand::List(Box::new(Demand::None));
                 demands[node.inputs[0]].merge_unchecked(need);
             }
             NodeKind::Op(NumOp::Core(Op::MapList(body))) => {

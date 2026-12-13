@@ -115,9 +115,7 @@ pub fn run_case<R>(cfg: &Cfg, name: &str, what: &str, src: &str, input: Value, e
     }
     #[cfg(feature = "profile")]
     if cfg.profile {
-        corgi::explain::profile::reset();
-        black_box(p.run(input.clone()));
-        let report = corgi::explain::profile::report();
+        let report = p.profile(&input);
         let total: Duration = report.iter().map(|r| r.2).sum();
         println!("== {name}: time per op, {rows} rows, {:.0} ns/row in all", total.as_nanos() as f64 / rows as f64);
         for (op, n, t) in report.iter().take(16) {

@@ -2,7 +2,7 @@ use super::*;
 use crate::flat::col::ColData;
 use crate::flat::heap::BoundsIn;
 use crate::ops::NumOp;
-use crate::{eval_graph, shape_of, Builder};
+use crate::{eval_graph, shape_of, Builder, Value};
 
 /// `repeat(x, k) -> [(x, i) for i in 0..k]`: a one-to-many kernel.
 struct Repeat { input: Shape, output: Shape }

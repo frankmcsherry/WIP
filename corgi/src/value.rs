@@ -18,15 +18,9 @@ pub enum Value {
                                   // `None` of `Option = Sum{Unit | T}`, and JSON `null`.
     Ref(Arc<Value>, Arc<Vec<usize>>),
                                   // a column of REFERENCED LIST ROWS (`&[T]`): row `j` is row
-                                  // `rows[j]` of the shared list (always a `List`, the arena). `ref`
-                                  // takes them (nothing copied), `clone` copies them out; `gather` on
-                                  // a Ref moves only the row numbers. A lossy gather out of range
-                                  // names an empty row of the arena (see [`with_empty_row`]). The explicit "by reference, not by value" — a
-                                  // closure's `&ctx`, a `&str` into a shared text. Only a list row is
-                                  // unbounded, so only a list row is ever referenced: `ref` passes
-                                  // through products and sums and leaves bounded rows by value. (The
-                                  // row numbers sit behind an `Arc` like a leaf: a clone is a
-                                  // refcount bump.)
+                                  // rows[j] of the shared list. The arena and row numbers
+                                  // are shared on clone. Flat reads them as a route and
+                                  // materializes the selected lists on return.
 }
 
 /// an arena with an empty row, and that row's number: the zero a reference names (the empty list,
@@ -209,7 +203,7 @@ impl std::hash::Hash for Bounds {
 /// `Const` is the UNIFORM case — every row carries one tag, so row `i` sits at offset `i` in that
 /// lane — and it is what `inject`, `lift`, and any `Fail` column that has not actually failed
 /// produce. This is the `Sum`-side twin of [`Bounds::Stride`]: uniformity is O(1) to detect
-/// (`const_tag`), it costs no columns at all to represent, and it PROPAGATES — a gather of one
+/// (match on `Tags::Const`), it costs no columns at all to represent, and it PROPAGATES — a gather of one
 /// stays one, a lane map leaves it alone. It mirrors `columnar`'s `Discriminant`, whose
 /// "homogeneous" state stores `[tag, count]` and synthesises the identity offsets, so the dynamic
 /// and static columnar layouts agree on the case. Equality and hash are by the ASSIGNMENT, so a
@@ -417,10 +411,8 @@ impl Scalar {
 }
 
 /// a leaf column: one storage per variant, each a naturally aligned `Vec` behind an `Arc` (leaves
-/// are write-once read-many; `eval` clones freely for shared edges, so a leaf clone must be a
-/// refcount bump, not a buffer copy). `U8` and `I64` both hold integers, the same values at two
-/// widths: a kernel reading two integer leaves at different storages widens the byte one first
-/// ([`Prim::meet`]). `F64` holds floats, as their total-order keys. The `prim!` macro lists the
+/// are write-once read-many, so a leaf clone shares the buffer). U8 and I64 both hold
+/// integers at different widths. F64 holds floats as total-order keys. The macro lists the
 /// storages ONCE and generates the enum and every per-storage method.
 macro_rules! prim {
     ($($V:ident => $t:ty),+ $(,)?) => {
@@ -544,7 +536,7 @@ macro_rules! prim {
 
             /// row `i` as a `usize`, read in place — how a small-int column (a `Sum`'s
             /// discriminant) is read. There is deliberately no whole-column `Vec<usize>` decode:
-            /// producing one to look at some of a column made a scalar `compare_at` O(column).
+            /// producing one to look at some of a column made a scalar comparison O(column).
             #[inline]
             pub(crate) fn usize_at(&self, i: usize) -> usize {
                 match self { $( Prim::$V(v) => v[i].word() as usize, )+ }
@@ -1303,7 +1295,11 @@ pub fn show(v: &Value) -> String {
         }
         Value::List(b, vals) => format!("List ends={:?} <{}>", b.to_vec(), show(vals)),
         Value::Unit(n) => format!("()x{n}"),
-        Value::Ref(..) => format!("Ref <{}>", show(&crate::engine::clone_ref(v.clone()))),
+        Value::Ref(..) => {
+            let mut h = crate::flat::heap::Heap::new();
+            let x = crate::flat::bridge::view(&mut h, v);
+            format!("Ref <{}>", show(&crate::flat::bridge::to_corgi(&mut h, &x)))
+        }
     }
 }
 

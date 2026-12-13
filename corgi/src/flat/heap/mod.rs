@@ -525,6 +525,12 @@ impl<'a> Heap<'a> {
             Const::Float(x) => self.leaf(ColData::f64(vec![*x])),
             Const::Tuple(fs) if fs.is_empty() => self.unit(1),
             Const::Tuple(fs) => { let fs: Vec<V> = fs.iter().map(|f| self.constant(f)).collect(); self.prod(fs) }
+            Const::Sum(shapes, tag, payload) => {
+                let lanes: Vec<_> = shapes.iter().enumerate().map(|(i, shape)| {
+                    if i == *tag { self.constant(payload) } else { self.empty(shape) }
+                }).collect();
+                self.sum(TagsIn::Const { tag: *tag, rows: 1 }, lanes)
+            }
             Const::List(shape, es) => {
                 let elems = if es.is_empty() {
                     self.empty(shape)
@@ -876,6 +882,8 @@ pub enum Const {
     Int(i64, Kind),
     Float(f64),
     Tuple(Vec<Const>),
+    /// All lane shapes, the selected tag and its payload.
+    Sum(Vec<Shape>, usize, Box<Const>),
     /// The elements' shape, which an empty list needs, and the elements.
     List(Shape, Vec<Const>),
 }

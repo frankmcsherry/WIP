@@ -152,7 +152,11 @@ fn main() {
         for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
             for len in [8, 64] {
                 let v = lists(&mut rng, n, 1024, len, 0, false, leaf, |_, rng| rng.below(1024));
-                let t = best(reps, n, || { black_box(corgi::hash(black_box(&v))); });
+                let t = best(reps, n, || {
+                    let mut h = corgi::flat::heap::Heap::new();
+                    let x = corgi::flat::bridge::view(&mut h, black_box(&v));
+                    black_box(h.hash_rows(x));
+                });
                 println!("{:<52} {t:8.2} ns/row", format!("hash   {lname}, rows of {len}"));
             }
         }

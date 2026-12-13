@@ -1,13 +1,16 @@
 //! The operator vocabulary. Every *semantic* op is a unary `T0 -> T1` evaluated by
-//! `eval`; the input's type carries the shape requirement (no `arity()`). The two
+//! flat; the input's type carries the shape requirement (no `arity()`). The two
 //! structural nodes (`Input`, `Tuple`) are handled by the evaluator, not here.
 
 use crate::engine::{
     blend, clone_ref, compress, fill, gather, gather_lanes, index_plan, owner_ids, partition, push_span, take_ref, take_spans, Owners,
 };
-use crate::graph::{try_eval_graph, Graph, OpLike};
-use crate::shape::{one_field_of, same, shape_of_value, Shape, ONE_FIELD};
-use crate::value::{Bounds, Prim, Rows, Tags, Value};
+use crate::graph::try_eval_graph;
+use crate::graph::{Graph, OpLike};
+use crate::shape::{one_field_of, same, shape_of_value};
+use crate::shape::{Shape, ONE_FIELD};
+use crate::value::{Bounds, Prim, Rows, Tags};
+use crate::value::Value;
 use std::sync::Arc;
 
 /// the rounds of a `Fold` or `FoldScan`. Round `t` runs the body once, over every row that has a
@@ -260,7 +263,7 @@ impl Pattern {
         (!fits).then_some((self, v))
     }
 
-    /// [`Pattern::check`] on a shape read from the flat arena's headers. Flat has no references,
+    /// Check the pattern against a shape read from the flat arena's headers. Flat has no references,
     /// so a reference pattern checks what it refers to.
     pub(crate) fn check_sh(&self, s: crate::flat::heap::Sh<'_>) -> Result<(), String> {
         self.mismatch_sh(s).map_or(Ok(()), |(part, got)| {
@@ -436,16 +439,9 @@ pub enum Op<L> {
                     // plain scan can't (running deltas, indexing, RLE). `Fold` is kept separate — the
                     // R=Unit specialization, ~1.6x cheaper than FoldScan (no output pair, no output stitching).
     CapList,        // capture: (X, List<Y>) -> List<(X,Y)> — pair a context with every element
-                    // (né Broadcast); the list-side closure capture. Copies X per element unless X
-                    // is referenced — then it is one reference per element (a closure's `&ctx`).
-    // REF — referenced list rows. The explicit by-reference/by-value pair: everything that moves
-    // rows (`gather`, hence the capture family, `Lit`, and the merges) moves only row numbers on a Ref, and
-    // nothing copies referenced rows except `Clone`. The readers `Gather`/`Find`/`Len`
-    // accept a referenced list haystack; every other op on a Ref is the shape error "clone first".
-    Ref,            // T -> T'           every top-level List<X> in T becomes Ref<List<X>> (through
-                    //                   products and sums; O(rows), nothing copied)
-    Clone,          // T -> T'           every Ref<List<X>> in T becomes List<X> (the ONLY copy of
-                    //                   referenced rows; `clone` undoes `ref`)
+                    // Flat can route each element to its context row.
+    Ref,            // T -> T   flat already routes rows through their source
+    Clone,          // T -> T   materialize routed rows
 
     // ---- structural operations: reshape nestings the layout already stores; linear bounds work
     // at most, no per-element compute. Isos: List⊗Prod (Transpose/Zip), List⊗Sum (Unweave/Weave).

@@ -319,7 +319,7 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// The content hash of each row, identical to corgi's: leaves by their words, products field
+    /// The content hash of each row: leaves by their words, products field
     /// by field, sums tag then payload, lists by length and elements (lists of leaves as bytes
     /// or words, through foldhash).
     pub fn hash_rows(&mut self, x: V) -> V {

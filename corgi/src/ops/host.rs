@@ -13,7 +13,8 @@
 use std::sync::Arc;
 
 use crate::flat::heap::{Heap, V};
-use crate::shape::{one_field_of, shape_of_value, Shape, ONE_FIELD};
+use crate::shape::{one_field_of, shape_of_value, ONE_FIELD};
+use crate::shape::Shape;
 use crate::value::Value;
 
 /// A kernel over columns. `eval` receives a value of shape `input()` with at least one row, its

@@ -4,7 +4,7 @@
 //! already longest-first, ragged, one row much longer than the rest) and whatever the state's shape
 //! (a leaf, a tuple, a list, a sum, a sum of lists, references, and unit).
 
-use corgi::{eval_graph, parse_ml, Bounds, Builder, Graph, NumOp, Op, OpLike, Value};
+use corgi::{eval_graph, parse_ml, Bounds, Builder, Graph, NumOp, Op, Value};
 
 fn gather(v: &Value, rows: &[usize]) -> Value {
     gather_lanes(&[v], &vec![0; rows.len()], rows)
@@ -72,13 +72,13 @@ fn short_lists(next: &mut impl FnMut() -> u64, n: usize) -> Value {
     Value::List(ends(&lens).into(), Box::new(Value::i64(ints(next, total, 100))))
 }
 
-fn op(o: Op<NumOp>, v: Value) -> Value {
-    NumOp::Core(o).eval(v).unwrap()
+fn references(list: Value) -> Value {
+    let rows = (0..list.len()).collect();
+    Value::Ref(std::sync::Arc::new(list), std::sync::Arc::new(rows))
 }
 
-/// by value: references cloned out, so two columns naming the same rows compare equal.
 fn norm(v: Value) -> Value {
-    op(Op::Clone, v)
+    eval_graph(&parse_ml("input clone").unwrap(), v)
 }
 
 /// a two-lane sum over `n` rows with random tags; `lane(k)` builds a lane of `k` rows.
@@ -162,7 +162,7 @@ fn fold_and_foldscan_match_a_per_row_reference() {
         let list = Value::List(bounds.clone(), Box::new(Value::i64(ints(&mut next, bounds.to_vec().last().copied().unwrap_or(0), 10))));
         let refs = |next: &mut dyn FnMut() -> u64| {
             let mut g = || next();
-            Value::Prod(vec![op(Op::Ref, short_lists(&mut g, n)), op(Op::Ref, short_lists(&mut g, n))])
+            Value::Prod(vec![references(short_lists(&mut g, n)), references(short_lists(&mut g, n))])
         };
         // (state, seed, fold body, foldscan body): the scan body returns (state, output).
         let cases: Vec<(&str, Value, &str, &str)> = vec![

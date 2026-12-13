@@ -49,9 +49,7 @@ fn words_round_trip() {
     assert_eq!(i64s_of_words(w), xs);
 }
 
-/// A `Value` clone must be a refcount bump, not a column copy: `eval_graph` clones at every
-/// shared edge. A `List`'s partition is the same size as a `u64` payload column, so a bare
-/// `Vec` here made a shared edge cost as much again as the data it carried.
+/// Cloning a list should share its partition, which can be as large as its payload.
 #[test]
 fn cloning_a_list_shares_its_partition() {
     let list = Value::List(Bounds::offsets(vec![1, 3, 6]), Box::new(Value::i64(vec![0; 6])));
