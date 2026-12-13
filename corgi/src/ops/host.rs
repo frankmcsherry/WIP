@@ -13,8 +13,7 @@
 use std::sync::Arc;
 
 use crate::flat::heap::{Heap, V};
-use crate::shape::{one_field_of, shape_of_value, Shape, ONE_FIELD};
-use crate::value::Value;
+use crate::shape::Shape;
 
 /// A kernel over columns. `eval` receives a value of shape `input()` with at least one row, its
 /// routes resolved at every depth so that its columns read as plain slices, and must return a
@@ -53,37 +52,6 @@ impl std::fmt::Debug for HostOp {
 }
 impl std::hash::Hash for HostOp {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.0.name().hash(h) }
-}
-
-impl HostOp {
-    pub fn eval(&self, input: Value) -> Result<Value, String> {
-        let k = &self.0;
-        // Checked before the zero-row return, so typing (`shape_of`) reports it.
-        check_declared(&**k)?;
-        let got = shape_of_value(&input);
-        if &got != k.input() {
-            let note = if one_field_of(&got, k.input()) { ONE_FIELD } else { "" };
-            return Err(format!("{}: expected input {}, got {}{note}", k.name(), k.input(), got));
-        }
-        let n = input.len();
-        if n == 0 {
-            return Ok(Value::empty(k.output()));
-        }
-        // The reference evaluator holds `Value`s; the kernel runs in an arena over them.
-        let mut h = Heap::new();
-        let x = crate::flat::bridge::view(&mut h, &input);
-        h.flat_all(&x);
-        let out = k.eval(&mut h, x);
-        let shape = crate::flat::bridge::corgi_shape(&h.shape(&out));
-        if &shape != k.output() {
-            return Err(format!("{}: declared output {}, returned {}", k.name(), k.output(), shape));
-        }
-        if h.rows(&out) != n {
-            return Err(format!("{}: {} rows in, {} rows out", k.name(), n, h.rows(&out)));
-        }
-        Ok(crate::flat::bridge::to_corgi(&mut h, &out))
-    }
-
 }
 
 /// A kernel's declared shapes' own errors, which hold whatever the input: shapes with no row count.

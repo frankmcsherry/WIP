@@ -1,9 +1,6 @@
-//! Canonical one-shot foldhash 0.2.0 quality, with a caller-supplied fixed seed. Copied from
-//! corgi (`src/hash/foldhash.rs`, its golden test left there), so that content ids match corgi's.
-//!
+//! One-shot foldhash 0.2.0 quality with a caller-supplied seed.
 //! Altered from Orson Peters' foldhash: safe loads, always little endian, always full u128
-//! products and 64-bit rotations. Upstream deliberately allows platform/version differences;
-//! corgi's content ids do not. Keep this algorithm and its constants pinned.
+//! products and 64-bit rotations across targets.
 //! See foldhash-LICENSE for the original license.
 
 const SEEDS: [u64; 6] = [

@@ -3,8 +3,7 @@
 //! into static errors. An integer's storage (a byte, an `i64`) is not part of its shape: the same
 //! integers are the same value however they are held.
 //!
-//! The shape-checker is `eval` lifted to shape terms: each op's rule (`Op::judge`)
-//! pattern-matches the input shape, reads arity off it, and propagates forward. Every
+//! The evaluator checks each op on zero rows and propagates its output shape. Every
 //! shape is concrete — a `Sum` names all its lanes' shapes, so `Inject` carries the
 //! whole sum it builds and the merge ops (`Unwrap`, `Select`, `Find`'s two lists) simply
 //! require equality. Lengths/strata are a separate pass.
@@ -20,26 +19,12 @@ pub enum Shape {
     Sum(Vec<Shape>), // one shape per variant lane (a lane no row carries is an empty column of it)
     List(Box<Shape>),
     Unit, // the length-carrying unit (payload-free); `None` of `Option = Sum{Unit | T}`.
-    Ref(Box<Shape>), // references to rows of the named shape; today only `Ref<List<T>>` (`&[T]`), made by `ref`
-}
-
-/// the one shape two merging operands must share: their common shape, or the type error.
-pub(crate) fn same(a: &Shape, b: &Shape) -> Result<Shape, String> {
-    if a == b {
-        return Ok(a.clone());
-    }
-    let note = if one_field_of(a, b) || one_field_of(b, a) { ONE_FIELD } else { "" };
-    Err(format!("shapes differ: {a} vs {b}{note}"))
+    Ref(Box<Shape>), // references to rows of the named shape; today only `Ref<List<T>>` (`&[T]`), read as lists by flat
 }
 
 /// the note on a shape error whose operand is a one-field tuple of what was wanted: the trap of
 /// writing `(e)` for `e`, as parentheses build a tuple wherever they appear.
 pub(crate) const ONE_FIELD: &str = " (a one-field tuple: parentheses build a tuple, so `(e)` is not `e`)";
-
-/// is `got` a one-field tuple of exactly `want`?
-pub(crate) fn one_field_of(got: &Shape, want: &Shape) -> bool {
-    matches!(got, Shape::Prod(fields) if fields.len() == 1 && fields[0] == *want)
-}
 
 /// the structural shape of a concrete value.
 pub fn shape_of_value(v: &Value) -> Shape {

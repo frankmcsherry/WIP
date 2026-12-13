@@ -2,7 +2,7 @@
 
 corgi's values held as flat headers in an arena, with kernels written against that representation.
 It runs corgi's compiled graphs (through `bridge`): `corgi::eval_graph`, `corgi::shape_of` and `Program` run and type graphs with it.
-corgi keeps its front end (parse, optimize), whose passes still type with corgi's own evaluator, kept as `corgi::reference` until it is removed.
+The optimizer uses the same evaluator for per-node typing and scalar constant folding.
 
 ## The representation
 
@@ -26,18 +26,17 @@ A node owns nothing; every field is an index.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
 - `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module that depends on the rest of corgi, with `mod.rs`'s `run` and `shape`, which `corgi::eval_graph` and `corgi::shape_of` call.
-- A graph's flat program is translated on its first run or typing and kept on the graph.
+- Evaluation and output typing cache a graph's translation.
+Per-node typing translates with a temporary map from each graph node to its final flat step.
 
 ## Checking and measuring
 
 The unit tests are corgi's (`cargo test` in `corgi/`).
-The harnesses that check and measure flat against corgi's own evaluator are the `corgi-flat` crate at the repository root; its `README.md` lists them.
+The randomized ordering and merge tests use plain Rust rows with derived ordering.
 
-## Status
+## Historical measurements
 
-Every check passes against corgi: the tests, `conform`, the corpus, corgi's programs, and the 44 ClickBench queries.
-In DDIR (a local branch that routes DDIR's corgi calls through `shadow`), on December 6 every shadowed call agreed with corgi on the AoC suite (33 answers), nine example programs and the 41 LDBC SF0.1 reads, results compared as corgi values through `to_corgi`.
-Host functions are corgi's `HostKernel`, written against the arena and declaring their input and output shapes; flat runs them as `Op::Call`, and corgi's reference evaluator runs them through `bridge::view` and `to_corgi`.
+These comparisons predate the removal of the original evaluator.
 
 Measured time, flat over corgi (lower is better; under 1 is faster than corgi), on one laptop:
 

@@ -1,14 +1,10 @@
-//! The bridge from corgi to the flat evaluator, for the `conform` and `corpus` binaries and the
-//! shadow ([`crate::shadow`]):
-//! a corgi graph translated op by op into a flat program, corgi values built into an arena, and
-//! corgi values as plain vectors for comparison, and flat values back as corgi values.
+//! Translate graphs and move values between the public representation and flat arenas.
 
 use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
 use crate::flat::col::{ColData, ColRef, Kind, Store};
 use crate::value::Prim;
 use crate::flat::eval::{Builder, Call, Op, Program};
 use crate::flat::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
-use crate::flat::inspect::Plain;
 use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
 use crate::flat::kernels::wise::{Bin, Num, Pred as P, Shift};
 
@@ -16,6 +12,11 @@ use crate::flat::kernels::wise::{Bin, Num, Pred as P, Shift};
 
 /// A corgi graph as a flat program.
 pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
+    translate_nodes(g).map(|(program, _)| program)
+}
+
+/// Also return the step that produces each source node, in increasing order.
+pub(crate) fn translate_nodes(g: &Graph<NumOp>) -> Result<(Program, Vec<usize>), String> {
     let mut b = Builder::default();
     // Each corgi node's flat node: one corgi op may take several flat ones.
     let mut at: Vec<usize> = Vec::with_capacity(g.node_count());
@@ -36,7 +37,7 @@ pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
         };
         at.push(n);
     }
-    Ok(b.finish(at[g.output()]))
+    Ok((b.finish(at[g.output()]), at))
 }
 
 pub fn num(s: &Scalar) -> Num {
@@ -101,7 +102,11 @@ pub fn const_of(v: &Value, r: usize) -> Const {
             let (a, z) = b.span(r);
             Const::List(stored_shape(xs), (a..z).map(|i| const_of(xs, i)).collect())
         }
-        Value::Sum(..) => panic!("sum constants"),
+        Value::Sum(tags, lanes) => {
+            let tag = tags.tag_at(r);
+            let payload = const_of(&lanes[tag], tags.offset_at(r));
+            Const::Sum(lanes.iter().map(stored_shape).collect(), tag, Box::new(payload))
+        }
         Value::Ref(arena, rows) => const_of(arena, rows[r]),
     }
 }
@@ -208,6 +213,7 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
         },
         Value::Prim(_) => h.leaf(ColData::f64(v.as_f64("to_flat").unwrap())),
         Value::Unit(n) => h.unit(*n),
+        Value::Prod(fs) if fs.is_empty() => h.unit(0),
         Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| to_flat(h, f)).collect(); h.prod(fs) }
         Value::List(b, xs) => {
             let e = to_flat(h, xs);
@@ -244,6 +250,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
             None => to_flat(h, v),
         },
         Value::Unit(n) => h.unit(*n),
+        Value::Prod(fs) if fs.is_empty() => h.unit(0),
         Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| view(h, f)).collect(); h.prod(fs) }
         Value::List(b, xs) => {
             let e = view(h, xs);
@@ -457,55 +464,5 @@ fn input_ends(v: &Value, at: usize, len: usize) -> Option<crate::Bounds> {
         },
         Value::Sum(_, lanes) => lanes.iter().find_map(|l| input_ends(l, at, len)),
         Value::Ref(arena, _) => input_ends(arena, at, len),
-    }
-}
-
-/// A corgi value as plain vectors.
-pub fn plain(v: &Value) -> Plain {
-    match v {
-        Value::Prim(_) if is_int(v) => Plain::Ints(v.as_i64("plain").unwrap().into_owned()),
-        Value::Prim(_) => Plain::Floats(v.as_f64("plain").unwrap().into_iter().map(f64::to_bits).collect()),
-        Value::Unit(_) => Plain::Tuple(Vec::new()),
-        Value::Prod(fs) => Plain::Tuple(fs.iter().map(plain).collect()),
-        Value::List(b, xs) => Plain::List(b.to_vec(), Box::new(plain(xs))),
-        Value::Sum(tags, lanes) => {
-            let n = v.len();
-            let at: Vec<(usize, usize)> = (0..n).map(|i| (tags.tag_at(i), tags.offset_at(i))).collect();
-            let lanes = lanes.iter().enumerate().map(|(l, lane)| {
-                let offs: Vec<usize> = at.iter().filter(|(t, _)| *t == l).map(|&(_, o)| o).collect();
-                pick(&plain(lane), &offs)
-            }).collect();
-            Plain::Sum(at.iter().map(|&(t, _)| t).collect(), lanes)
-        }
-        Value::Ref(arena, rows) => pick(&plain(arena), rows),
-    }
-}
-
-pub fn pick(p: &Plain, at: &[usize]) -> Plain {
-    // Plain::pick is crate-private; rebuild it through a heap round trip would be heavier, so
-    // pick by hand for the forms corgi lanes take.
-    match p {
-        Plain::Ints(xs) => Plain::Ints(at.iter().map(|&i| xs[i]).collect()),
-        Plain::Floats(xs) => Plain::Floats(at.iter().map(|&i| xs[i]).collect()),
-        Plain::Tuple(fs) => Plain::Tuple(fs.iter().map(|f| pick(f, at)).collect()),
-        Plain::List(ends, inner) => {
-            let (mut out, mut picks) = (Vec::new(), Vec::new());
-            for &i in at {
-                let (a, z) = (if i == 0 { 0 } else { ends[i - 1] }, ends[i]);
-                picks.extend(a..z);
-                out.push(picks.len());
-            }
-            Plain::List(out, Box::new(pick(inner, &picks)))
-        }
-        Plain::Sum(tags, lanes) => {
-            let mut rank = vec![0; tags.len()];
-            let mut seen = vec![0; lanes.len()];
-            for (i, &t) in tags.iter().enumerate() { rank[i] = seen[t]; seen[t] += 1; }
-            let lanes = (0..lanes.len()).map(|l| {
-                let offs: Vec<usize> = at.iter().filter(|&&i| tags[i] == l).map(|&i| rank[i]).collect();
-                pick(&lanes[l], &offs)
-            }).collect();
-            Plain::Sum(at.iter().map(|&i| tags[i]).collect(), lanes)
-        }
     }
 }

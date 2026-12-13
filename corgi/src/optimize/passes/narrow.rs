@@ -1,11 +1,10 @@
 //! Build each producer once at the union of its readers' requests.
 //! Readers use field access in that producer's compact type.
-use crate::demand::{before_ref, DemandAnalysis};
+use crate::demand::DemandAnalysis;
 use crate::graph::NodeKind;
 use crate::{Builder, Demand, Graph, NumOp, Op, Shape};
 
 /// Read `wanted` from a value stored at `available`, both in original coordinates.
-/// An existing reference cannot be narrowed by field access: report what remains.
 fn project(
     b: &mut Builder<NumOp>, source: usize, shape: &Shape,
     available: &Demand, wanted: &Demand,
@@ -65,17 +64,7 @@ fn project_inner(
             let result = if arms.is_empty() { source } else { b.add(Op::MapSum(arms), vec![source]) };
             Ok((result, Demand::Sum(actual)))
         }
-        (Shape::Ref(_), Demand::Ref(_)) => Ok((source, available.clone())),
         _ => Err(format!("cannot read {wanted:?} from {available:?} at {shape}")),
-    }
-}
-
-fn after_ref(shape: &Shape, need: Demand) -> Demand {
-    match (shape, need) {
-        (Shape::List(_), need @ Demand::List(_)) => Demand::Ref(Box::new(need)),
-        (Shape::Prod(fs), Demand::Prod(ds)) => Demand::Prod(fs.iter().zip(ds).map(|(s,d)| after_ref(s,d)).collect()),
-        (Shape::Sum(fs), Demand::Sum(ds)) => Demand::Sum(fs.iter().zip(ds).map(|(s,d)| after_ref(s,d)).collect()),
-        (_, need) => need,
     }
 }
 
@@ -204,9 +193,8 @@ fn movement(
             let pair = b.tuple(fields);
             let value = b.add(Op::Gather, vec![pair]);
             let Shape::Prod(shapes) = input else { unreachable!() };
-            let list = match &ds[1] { Demand::Ref(d) => (**d).clone(), d => d.clone() };
-            let haystack = if let Shape::Ref(s) = &shapes[1] { &**s } else { &shapes[1] };
-            let Shape::List(element) = haystack else { unreachable!() };
+            let list = ds[1].clone();
+            let Shape::List(element) = &shapes[1] else { unreachable!() };
             gather_result(b, value, &shapes[0], element, &list.list_element(), need)
         }
         Op::Flatten => {
@@ -267,10 +255,7 @@ pub(crate) fn rewrite_demand(
                         let (value, d) = project(&mut b, source, shape, have, &need.clone().list_element())?;
                         (b.add(Op::Enlist, vec![value]), Demand::List(Box::new(d)))
                     }
-                    NumOp::Core(Op::Ref) => {
-                        let (value, d) = project(&mut b, source, shape, have, &before_ref(shape, need.clone()))?;
-                        (b.add(Op::Ref, vec![value]), after_ref(shape, d))
-                    }
+                    NumOp::Core(Op::Ref) => project(&mut b, source, shape, have, need)?,
                     NumOp::Core(Op::Len) => (b.add(Op::Len, vec![source]), Demand::All),
                     NumOp::Core(Op::MapList(body)) => {
                         let a = &analysis.bodies[id][0].1;

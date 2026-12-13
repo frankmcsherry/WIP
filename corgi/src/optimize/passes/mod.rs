@@ -6,7 +6,7 @@ pub(crate) mod narrow;
 mod wiring;
 pub(super) use wiring::typed_wiring;
 
-use crate::graph::{Builder, Graph, Node, NodeKind, OpLike};
+use crate::graph::{Builder, Graph, Node, NodeKind};
 use crate::ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pattern, Pred};
 use crate::value::{Scalar, Value};
 use std::collections::HashMap;
@@ -391,6 +391,13 @@ pub(super) fn fold_scalar(g: Graph<NumOp>) -> Graph<NumOp> {
 /// Fold only one scalar lane of a numeric kernel. Never materialize a generated list or call a
 /// host kernel at compile time. Keep the literal's original row-count anchor, including inside a
 /// map or an empty sum lane. A shape error leaves the original operation in place.
+fn run_scalar(op: &NumOp, value: Value) -> Option<Value> {
+    let mut b = Builder::<NumOp>::default();
+    let x = b.input();
+    let y = b.add(op.clone(), vec![x]);
+    crate::flat::run(&b.finish(y), &value).ok()
+}
+
 fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<NumOp>> {
     // Fold pairs before immediate lowering, so a folded producer is visible
     // to every later scalar consumer in this same forward walk. As with
@@ -406,7 +413,7 @@ fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<
             NodeKind::Op(NumOp::Core(Op::Lit(value @ Value::Prim(p)))) if p.len() == 1 => Some(value.clone()),
             _ => None,
         };
-        let folded = op.eval(Value::Prod(vec![literal(left)?, literal(right)?])).ok()?;
+        let folded = run_scalar(op, Value::Prod(vec![literal(left)?, literal(right)?]))?;
         return Some(Node { kind: NodeKind::Op(NumOp::Core(Op::Lit(folded))), inputs: left.inputs.clone() });
     }
     match op {
@@ -417,7 +424,7 @@ fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<
     }
     let NodeKind::Op(NumOp::Core(Op::Lit(value @ Value::Prim(p)))) = &built[input].kind else { return None };
     if p.len() != 1 { return None; }
-    let folded = op.eval(value.clone()).ok()?;
+    let folded = run_scalar(op, value.clone())?;
     Some(Node { kind: NodeKind::Op(NumOp::Core(Op::Lit(folded))), inputs: built[input].inputs.clone() })
 }
 

@@ -164,9 +164,7 @@ fn main() {
         }
         #[cfg(feature = "profile")]
         if profile {
-            corgi::explain::profile::reset();
-            black_box(p.run(input.clone()));
-            let report = corgi::explain::profile::report();
+            let report = p.profile(&input);
             let total: Duration = report.iter().map(|r| r.2).sum();
             println!("== {}: time per op, {:.2} ms in all", q.name, total.as_secs_f64() * 1e3);
             for (op, n, t) in report.iter().take(12) {

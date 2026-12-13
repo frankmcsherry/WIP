@@ -1024,9 +1024,16 @@ mod sort_random {
         }
     }
 
-    /// the group oracle: a two-pointer walk with `compare_at`, classes galloped by scanning.
-    fn naive_groups(a: &crate::Value, b: &crate::Value) -> Vec<crate::flat::kernels::order::Run> {
-        use crate::ops::cmp::order::compare_at;
+    fn model(h: &Heap, v: &V) -> Vec<review::Val> {
+        (0..h.rows(v)).map(|r| review::val(h, v.0, r)).collect()
+    }
+
+    fn compare_at(x: &[review::Val], i: usize, y: &[review::Val], j: usize) -> std::cmp::Ordering {
+        x[i].cmp(&y[j])
+    }
+
+    /// A two-pointer walk over plain Rust rows, finding each class by scanning.
+    fn naive_groups(a: &[review::Val], b: &[review::Val]) -> Vec<crate::flat::kernels::order::Run> {
         use crate::flat::kernels::order::Run;
         use std::cmp::Ordering;
         let (na, nb) = (a.len(), b.len());
@@ -1069,11 +1076,11 @@ mod sort_random {
         out
     }
 
-    /// Cross-engine survey on duplicate-bearing inputs, then merge their distinct rows.
+    /// Survey on duplicate-bearing inputs, then merge their distinct rows.
     /// The merge oracle concatenates, sorts, groups and sums independently of either survey.
     #[test]
     fn items_and_merge_against_reference() {
-        use crate::flat::{bridge::to_corgi, kernels::order::Run};
+        use crate::flat::kernels::order::Run;
         use std::num::NonZeroUsize;
         let mut rng = Rng(0xabcd_67ab_cdef_0123);
         for case in 0..400 {
@@ -1098,7 +1105,7 @@ mod sort_random {
             });
             assert!(items.intersection().eq(hits));
             assert_eq!(items.iter().count(), runs.len());
-            let (cx, cy) = (to_corgi(&mut h, &x), to_corgi(&mut h, &y));
+            let (cx, cy) = (model(&mut h, &x), model(&mut h, &y));
             let expected = naive_groups(&cx, &cy);
             assert_eq!(runs, expected, "case {case} {sh:?}");
             merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][case % 4]), (case / 4) % 2 == 1, &format!("case {case} {sh:?}"));
@@ -1106,28 +1113,25 @@ mod sort_random {
     }
 
     /// Merge two sorted, consolidated sides in pieces of `size`, against a reference that
-    /// concatenates them, sorts with corgi's engine, and sums each group of equal rows. With
+    /// concatenates them, sorts by derived Ord, and sums each group of equal rows. With
     /// `withhold`, by `merge_prefix`: the pieces and then the withheld suffix's rows, read from
     /// its side with that side's diffs, are the reference's rows, and the suffix is the whole
     /// trailing run of one side past the other's last row (none only where both sides end in
     /// one row, or both are empty).
     fn merge_against_reference(h: &mut Heap, (a, da): (&V, &V), (b, db): (&V, &V), size: Option<std::num::NonZeroUsize>, withhold: bool, what: &str) {
-        use crate::{engine::gather_lanes, ops::cmp::{order::compare_at, sort::sort_blocks}};
-        use crate::flat::bridge::to_corgi;
         use crate::flat::kernels::order::Run;
         use std::cmp::Ordering;
-        let (ca, cb) = (to_corgi(h, a), to_corgi(h, b));
-        let tags: Vec<usize> = (0..ca.len()).map(|_|0).chain((0..cb.len()).map(|_|1)).collect();
-        let offs: Vec<_> = (0..ca.len()).chain(0..cb.len()).collect();
-        let cat = gather_lanes(&[Some(&ca), Some(&cb)], &tags, &offs);
+        let (ca, cb) = (model(h, a), model(h, b));
+        let cat = [ca.as_slice(), cb.as_slice()].concat();
         let ds: Vec<_> = h.ints(da).iter().chain(h.ints(db).iter()).copied().collect();
-        let (perm, labels) = sort_blocks(&[], &cat);
+        let mut perm: Vec<_> = (0..cat.len()).collect();
+        perm.sort_by_key(|&i| &cat[i]);
         let mut expected = Vec::new();
         let mut i = 0;
         while i < perm.len() {
             let start = i;
             let mut sum = 0i64;
-            while i < perm.len() && labels[i] == labels[start] {
+            while i < perm.len() && cat[perm[i]] == cat[perm[start]] {
                 sum = sum.wrapping_add(ds[perm[i]]);
                 i += 1;
             }
@@ -1144,7 +1148,7 @@ mod sort_random {
         let body = expected.len() - tail.map_or(0, |(_, lo, hi, _, _)| hi - lo);
         let mut at = 0;
         for (rows, diffs) in chunks {
-            let rows = to_corgi(h, &rows);
+            let rows = model(h, &rows);
             let n = rows.len();
             assert_eq!(n, (body - at).min(size.map_or(usize::MAX, std::num::NonZeroUsize::get)), "{what}");
             assert_ne!(n, 0);
@@ -1208,7 +1212,6 @@ mod sort_random {
     /// and flat; and with bytes on one side against the same values as `i64` on the other.
     #[test]
     fn merge_lists_of_leaves_against_reference() {
-        use crate::flat::bridge::to_corgi;
         use std::num::NonZeroUsize;
         let mut r = Rng(0x5eed_1157_0f1e_af00);
         for case in 0..400 {
@@ -1241,7 +1244,7 @@ mod sort_random {
             };
             let ((x, a, da), (y, b, db)) = (side(&mut h, &pools[0]), side(&mut h, &pools[1]));
             let what = format!("case {case} {e:?} mixed {mixed}");
-            let (cx, cy) = (to_corgi(&mut h, &x), to_corgi(&mut h, &y));
+            let (cx, cy) = (model(&mut h, &x), model(&mut h, &y));
             let expected = naive_groups(&cx, &cy);
             assert_eq!(h.survey(&x, &y), expected, "{what}");
             merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][(case / 12) % 4]), (case / 2) % 2 == 1, &what);
@@ -1643,10 +1646,10 @@ mod sort_random {
 
         /// A row as plain Rust, ordered structurally by the derived `Ord`.
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        enum Val { I(i64), F(u64), T(Vec<Val>), S(usize, Box<Val>), L(Vec<Val>) }
+        pub(super) enum Val { I(i64), F(u64), T(Vec<Val>), S(usize, Box<Val>), L(Vec<Val>) }
 
         /// Row `r` of node `n`, read independently of the kernels; a row past the node is the default.
-        fn val(h: &Heap, n: usize, r: usize) -> Val {
+        pub(super) fn val(h: &Heap, n: usize, r: usize) -> Val {
             let rows = h.hdrs[n].rows;
             match h.hdrs[n].kind {
                 NodeKind::Select { base, positions } => {
@@ -2657,8 +2660,8 @@ fn to_corgi_puts_sum_lanes_in_row_order() {
 }
 
 #[test]
-fn float_results_agree_with_corgi_on_special_values() {
-    // A computed NaN loses its sign and payload in both engines; inputs keep every bit.
+fn float_results_survive_both_readback_paths() {
+    // A computed NaN loses its sign and payload on both paths; inputs keep every bit.
     use crate::Value;
     let specials = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN, -f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
     let (a, b): (Vec<f64>, Vec<f64>) = specials.iter().flat_map(|&x| specials.iter().map(move |&y| (x, y))).unzip();
@@ -2682,9 +2685,9 @@ fn float_results_agree_with_corgi_on_special_values() {
 }
 
 #[test]
-fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
+fn ranges_and_limits_at_the_edges_of_i64() {
     // A range near `i64::MAX` on a row that does not start at element 0 overflowed; a sort limit of
-    // `usize::MAX` overflowed. Both now give corgi's answer.
+    // `usize::MAX` overflowed. Check the actual rows, including defaults on misses.
     use crate::Value;
     let (min, max) = (i64::MIN, i64::MAX);
     let lists = |rows: &[&[i64]]| {
@@ -2702,26 +2705,22 @@ fn ranges_and_limits_at_the_edges_of_i64_agree_with_corgi() {
         (format!("{gr} fold_add"), triple(&[0, max - 2, 0], &[1, max, 1], lists(&[&[1, 2], &[3, 4], &[5]]))),
         ("input sort_limit 18446744073709551615".into(), lists(&[&[3, 1, 2], &[], &[5, 4]])),
     ];
-    for (src, input) in cases {
+    let answers = [
+        lists(&[&[1], &[0, 0], &[0, 0, 0, 5, 0], &[]]),
+        lists(&[&[0, 0, 0], &[3]]),
+        lists(&[&[0]]),
+        Value::i64(vec![1, 0, 5]),
+        lists(&[&[1, 2, 3], &[], &[4, 5]]),
+    ];
+    for ((src, input), want) in cases.into_iter().zip(answers) {
         let g = crate::optimize(&crate::parse_ml(&src).unwrap());
-        let want = crate::eval_graph(&g, input.clone());
-        let prog = crate::flat::bridge::translate(&g).unwrap();
-        let mut h = Heap::new();
-        let x = crate::flat::bridge::view(&mut h, &input);
-        let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
-        assert_eq!(crate::flat::bridge::to_corgi(&mut h, &out), want, "{src}");
+        assert_eq!(crate::eval_graph(&g, input), want, "{src}");
     }
 }
 
-/// Typing by running on zero rows, flat's against corgi's: every op word applied to inputs of
-/// many shapes, and ascriptions. They must agree on which programs are ill-typed, and on the
-/// output type of the rest. Not covered: corgi's `Ref` type, which flat does not have (`ref`
-/// then `map` or `sort` is a type error in corgi and not in flat), and host ops.
+/// Per-node typing includes dead nodes and omits steps internal to a translation.
 mod typing {
     use crate::Shape as C;
-    use crate::flat::bridge::{flat_shape, translate};
-    use crate::flat::eval::Eval;
-
     fn shapes() -> Vec<C> {
         let (i, f) = (C::Int, C::Float);
         let l = |s: C| C::List(Box::new(s));
@@ -2755,24 +2754,34 @@ mod typing {
     }
 
     #[test]
-    fn typing_agrees_with_corgi_over_ops_and_shapes() {
-        let (mut n, mut typed, mut bad) = (0, 0, Vec::new());
+    fn node_shapes_cover_the_graph() {
         for src in programs() {
-            let g = crate::optimize(&crate::parse_ml(src).unwrap_or_else(|e| panic!("{src}: {e}")));
-            let prog = translate(&g).unwrap();
+            let g = crate::optimize(&crate::parse_ml(src).unwrap());
             for shape in shapes() {
-                n += 1;
-                let want = crate::shape_of(&g, &shape);
-                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Eval::default().shape_of(&prog, &flat_shape(&shape))));
-                match (&want, &got) {
-                    (Err(_), Ok(Err(_))) => {}
-                    (Ok(w), Ok(Ok(g))) if flat_shape(w).same_type(g) => typed += 1,
-                    _ => bad.push(format!("`{src}` on {shape}: corgi {want:?}, flat {:?}", got.map_err(|_| "panicked"))),
-                }
+                let output = crate::node_shapes(&g, &shape).map(|nodes| {
+                    assert_eq!(nodes.len(), g.node_count());
+                    nodes[g.output()].clone()
+                });
+                assert_eq!(output, crate::shape_of(&g, &shape), "{src} on {shape}");
             }
         }
-        assert!(bad.is_empty(), "{} of {n} disagree:\n{}", bad.len(), bad.join("\n"));
-        assert!(typed > n / 10 && typed < n, "both well- and ill-typed cases: {typed} of {n}");
+    }
+
+    #[test]
+    fn expanded_comparison_and_dead_nodes() {
+        use crate::{Builder, NumOp, CmpOp, Op, Value};
+        let mut b = Builder::<NumOp>::default();
+        let x = b.input();
+        let Value::Prim(bytes) = Value::u8(vec![1, 2]) else { unreachable!() };
+        let eq = b.add(CmpOp::ListImm(false, bytes), vec![x]);
+        b.tuple(vec![]);
+        let list = C::List(Box::new(C::Int));
+        assert_eq!(crate::node_shapes(&b.finish(eq), &list).unwrap(), [list, C::Int, C::Unit]);
+
+        let mut b = Builder::<NumOp>::default();
+        let x = b.input();
+        b.add(Op::Len, vec![x]);
+        assert!(crate::node_shapes(&b.finish(x), &C::Int).is_err());
     }
 }
 
@@ -2935,5 +2944,7 @@ fn graph_returns_tags_alongside_the_sum_that_uses_them() {
     let both = b.tuple(vec![tags, sums]);
     let graph = b.finish(both);
     let input = Value::List(vec![2].into(), Box::new(Value::i64(vec![0, 1])));
-    assert_eq!(crate::eval_graph(&graph, input.clone()), crate::reference::eval_graph(&graph, input));
+    let list = |xs| Value::List(vec![2].into(), Box::new(xs));
+    let sums = Value::sum(vec![0, 1], vec![Value::i64(vec![0]), Value::i64(vec![1])]);
+    assert_eq!(crate::eval_graph(&graph, input), Value::Prod(vec![list(Value::u8(vec![0, 1])), list(sums)]));
 }

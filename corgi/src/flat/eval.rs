@@ -130,7 +130,7 @@ pub struct Eval {
     prof: Option<Profile>,
 }
 
-/// Each op's runs and own time (its time less the ops its body ran), as corgi's profile counts.
+/// Each op's runs and own time, excluding nested calls.
 #[derive(Default)]
 struct Profile {
     /// The time of the ops run inside each op still running.
@@ -172,6 +172,14 @@ impl Eval {
 
     /// [`Eval::run`], with a shape error returned rather than raised.
     pub fn try_run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> Result<V, TypeError> {
+        self.run_steps(h, p, arg, |_, _, _| {})
+    }
+
+    /// Observe this frame's results before their last reads consume them.
+    /// Nested programs enter through try_run with their own frame.
+    pub(crate) fn run_steps(&mut self, h: &mut Heap<'_>, p: &Program, arg: V,
+        mut observe: impl FnMut(usize, &Heap<'_>, &V),
+    ) -> Result<V, TypeError> {
         // This run's frame on each stack: a map's or fold's body runs nested, above its caller's.
         let base = (self.vals.len(), self.uses.len());
         self.uses.extend_from_slice(&p.uses);
@@ -195,6 +203,7 @@ impl Eval {
                     }
                 }
             };
+            observe(self.vals.len() - base.0, h, &v);
             self.vals.push(Some(v));
         }
         // Steps nothing read are released now; an unused Input never became a step's value.
