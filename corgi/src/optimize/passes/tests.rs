@@ -5,14 +5,12 @@ use crate::frontend::parse_ml;
 #[test]
 fn range_gather_preserves_padding_empty_ranges_and_recursive_payloads() {
     use crate::{Bounds, Tags};
-    use std::sync::Arc;
     let ints = Value::i64((0..21).collect());
     let lists = Value::List(Bounds::Stride(1, 21), Box::new(ints.clone()));
     let payloads = vec![
         ints.clone(), Value::u8((0..21).collect()), Value::f64((0..21).map(|i| i as f64).collect()),
         Value::Unit(21), Value::Prod(vec![ints.clone(), lists.clone()]), lists.clone(),
         Value::Sum(Tags::Const(0, 21), vec![ints, Value::Unit(0)]),
-        Value::Ref(Arc::new(lists), Arc::new((0..21).collect())),
     ];
     let graph = parse_ml("input map (((lo, hi), xs) -> ((lo, hi) range, xs) gather)").unwrap();
     let fused = crate::optimize(&graph);
@@ -20,14 +18,12 @@ fn range_gather_preserves_padding_empty_ranges_and_recursive_payloads() {
     assert!(!any_node(&fused, &|k| matches!(k, NodeKind::Op(NumOp::Core(Op::Range)))));
     for payload in payloads {
         let data = Value::List(vec![0, 1, 3, 3, 7, 10, 21].into(), Box::new(payload));
-        for data in [data.clone(), Value::Ref(Arc::new(data), Arc::new(vec![6, 0, 3, 2, 1, 5, 4]))] {
         let input = Value::List(Bounds::Stride(7, 1), Box::new(Value::Prod(vec![
             Value::Prod(vec![Value::i64(vec![-3, -1, 0, 1, 4, 3, 5]), Value::i64(vec![2, -3, 4, 8, 4, 1, 9])]), data,
         ])));
         assert_eq!(crate::eval_graph(&fused, input.clone()), crate::eval_graph(&graph, input.clone()));
         let shape = crate::shape_of_value(&input);
         assert_eq!(crate::shape_of(&fused, &shape), crate::shape_of(&graph, &shape));
-        }
     }
 }
 

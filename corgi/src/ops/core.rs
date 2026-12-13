@@ -8,7 +8,7 @@ use crate::value::Value;
 
 /// a shape with holes: what a tuple pattern takes apart, and what an ascription `: S` checks. A
 /// pattern of n fields wants a product of exactly n fields (the unit, for none), each matching its
-/// own pattern; `Int`, `Float`, `List`, `Sum` and `Ref` want what the shapes of those names are, at
+/// own pattern; `Int`, `Float`, `List` and `Sum` want what the shapes of those names are, at
 /// every level; `_` (a name, in a tuple pattern) takes anything.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Pattern {
@@ -18,12 +18,10 @@ pub enum Pattern {
     Float,
     List(Box<Pattern>),
     Sum(Vec<Pattern>),
-    Ref(Box<Pattern>),
 }
 
 impl Pattern {
-    /// Check the pattern against a shape read from the flat arena's headers. Flat has no references,
-    /// so a reference pattern checks what it refers to.
+    /// Check the pattern against a shape read from the flat arena's headers.
     pub(crate) fn check_sh(&self, s: crate::flat::heap::Sh<'_>) -> Result<(), String> {
         self.mismatch_sh(s).map_or(Ok(()), |(part, got)| {
             let at = if std::ptr::eq(part, self) { String::new() } else { format!("in the pattern {self}, ") };
@@ -35,7 +33,6 @@ impl Pattern {
     fn mismatch_sh<'h>(&self, s: crate::flat::heap::Sh<'h>) -> Option<(&Pattern, crate::flat::heap::Sh<'h>)> {
         let fits = match self {
             Pattern::Any => return None,
-            Pattern::Ref(p) => return p.mismatch_sh(s),
             Pattern::Tuple(ps) if s.arity() == Some(ps.len()) => return ps.iter().enumerate().find_map(|(i, p)| p.mismatch_sh(s.field(i))),
             Pattern::Sum(ps) if s.lanes() == Some(ps.len()) => return ps.iter().enumerate().find_map(|(i, p)| p.mismatch_sh(s.lane(i))),
             Pattern::List(p) => match s.elem() { Some(e) => return p.mismatch_sh(e), None => false },
@@ -56,7 +53,6 @@ impl Pattern {
             Pattern::Int => "an Int".into(),
             Pattern::Float => "a Float".into(),
             Pattern::List(_) => "a list".into(),
-            Pattern::Ref(_) => "a reference".into(),
             Pattern::Any => "anything".into(),
         }
     }
@@ -72,7 +68,6 @@ impl Pattern {
             (Pattern::Tuple(a), Pattern::Tuple(b)) => Pattern::Tuple(all(a, b)?),
             (Pattern::Sum(a), Pattern::Sum(b)) => Pattern::Sum(all(a, b)?),
             (Pattern::List(a), Pattern::List(b)) => Pattern::List(Box::new(a.meet(b)?)),
-            (Pattern::Ref(a), Pattern::Ref(b)) => Pattern::Ref(Box::new(a.meet(b)?)),
             (Pattern::Int, Pattern::Int) => Pattern::Int,
             (Pattern::Float, Pattern::Float) => Pattern::Float,
             _ => return None,
@@ -89,7 +84,6 @@ impl Pattern {
             Pattern::Int => Shape::Int,
             Pattern::Float => Shape::Float,
             Pattern::List(p) => Shape::List(Box::new(p.whole()?)),
-            Pattern::Ref(p) => Shape::Ref(Box::new(p.whole()?)),
         })
     }
 }
@@ -104,7 +98,6 @@ impl From<&Shape> for Pattern {
             Shape::Prod(ss) => Pattern::Tuple(ss.iter().map(Pattern::from).collect()),
             Shape::Sum(ss) => Pattern::Sum(ss.iter().map(Pattern::from).collect()),
             Shape::List(s) => Pattern::List(Box::new(Pattern::from(&**s))),
-            Shape::Ref(s) => Pattern::Ref(Box::new(Pattern::from(&**s))),
         }
     }
 }
@@ -133,7 +126,6 @@ impl std::fmt::Display for Pattern {
             Pattern::Int => write!(f, "int"),
             Pattern::Float => write!(f, "float"),
             Pattern::List(p) => write!(f, "List({p})"),
-            Pattern::Ref(p) => write!(f, "Ref({p})"),
             Pattern::Tuple(ps) => {
                 write!(f, "(")?;
                 list(f, ps, ", ")?;
@@ -199,7 +191,6 @@ pub enum Op<L> {
                     // R=Unit specialization, ~1.6x cheaper than FoldScan (no output pair, no output stitching).
     CapList,        // capture: (X, List<Y>) -> List<(X,Y)> — pair a context with every element
                     // Flat can route each element to its context row.
-    Ref,            // T -> T   flat already routes rows through their source
     Clone,          // T -> T   materialize routed rows
 
     // ---- structural operations: reshape nestings the layout already stores; linear bounds work

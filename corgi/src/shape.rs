@@ -19,7 +19,6 @@ pub enum Shape {
     Sum(Vec<Shape>), // one shape per variant lane (a lane no row carries is an empty column of it)
     List(Box<Shape>),
     Unit, // the length-carrying unit (payload-free); `None` of `Option = Sum{Unit | T}`.
-    Ref(Box<Shape>), // references to rows of the named shape; today only `Ref<List<T>>` (`&[T]`), read as lists by flat
 }
 
 /// the note on a shape error whose operand is a one-field tuple of what was wanted: the trap of
@@ -35,7 +34,6 @@ pub fn shape_of_value(v: &Value) -> Shape {
         Value::Sum(_, variants) => Shape::Sum(variants.iter().map(shape_of_value).collect()),
         Value::List(_, vals) => Shape::List(Box::new(shape_of_value(vals))),
         Value::Unit(_) => Shape::Unit,
-        Value::Ref(list, _) => Shape::Ref(Box::new(shape_of_value(list))),
     }
 }
 
@@ -54,7 +52,6 @@ impl std::fmt::Display for Shape {
             }
             Shape::List(t) => write!(f, "List<{t}>"),
             Shape::Unit => write!(f, "()"),
-            Shape::Ref(t) => write!(f, "Ref<{t}>"),
         }
     }
 }

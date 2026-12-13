@@ -73,7 +73,6 @@ pub fn flat_shape(s: &Shape) -> FShape {
         Shape::Prod(ss) => FShape::Prod(ss.iter().map(flat_shape).collect()),
         Shape::Sum(ss) => FShape::Sum(ss.iter().map(flat_shape).collect()),
         Shape::List(s) => FShape::List(Box::new(flat_shape(s))),
-        Shape::Ref(s) => flat_shape(s),
     }
 }
 
@@ -107,7 +106,6 @@ pub fn const_of(v: &Value, r: usize) -> Const {
             let payload = const_of(&lanes[tag], tags.offset_at(r));
             Const::Sum(lanes.iter().map(stored_shape).collect(), tag, Box::new(payload))
         }
-        Value::Ref(arena, rows) => const_of(arena, rows[r]),
     }
 }
 
@@ -121,7 +119,6 @@ fn stored_shape(v: &Value) -> FShape {
         Value::Prod(fs) => FShape::Prod(fs.iter().map(stored_shape).collect()),
         Value::List(_, xs) => FShape::List(Box::new(stored_shape(xs))),
         Value::Sum(_, lanes) => FShape::Sum(lanes.iter().map(stored_shape).collect()),
-        Value::Ref(arena, _) => stored_shape(arena),
     }
 }
 
@@ -153,7 +150,6 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Unweave => ShapeOp::Unweave.into(),
             COp::Hash => OrderOp::Hash.into(),
             COp::Pattern(p) => Op::Check(p.clone()),
-            COp::Ref => Op::Ref,
             COp::Clone => Op::Clone,
             COp::Len => ShapeOp::Len.into(),
             COp::MapList(g) => Op::Map(translate(g)?),
@@ -225,18 +221,11 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
             let t = TagsIn::Column { tags: (0..n).map(|i| tags.tag_at(i) as u8).collect(), offs: (0..n).map(|i| tags.offset_at(i) as i64).collect() };
             h.sum(t, ls)
         }
-        Value::Ref(arena, rows) => {
-            let a = to_flat(h, arena);
-            let g = h.gather(&[&a], &vec![0; rows.len()], rows);
-            h.release(a);
-            g
-        }
     }
 }
 
 /// A corgi value in the arena without copying its columns: integer and byte leaves, row ends,
-/// a sum's tags and offsets, and a reference's rows are borrowed as read-only lanes, and only
-/// headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
+/// and a sum's tags and offsets are borrowed as read-only lanes, and only headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
 /// the one copy: corgi holds a float as its order key, the arena as the float.
 pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
     use crate::Leaf;
@@ -272,14 +261,6 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
                     h.sum(t, ls)
                 }
             }
-        }
-        Value::Ref(arena, rows) => {
-            let a = view(h, arena);
-            let at = h.leaf(Lane::I64(words(rows.as_slice())));
-            let out = h.route_to(&a, &at);
-            h.release(a);
-            h.release(at);
-            out
         }
     }
 }
@@ -449,7 +430,6 @@ fn input_leaf(v: &Value, at: usize, len: usize) -> Option<Value> {
         Value::Prod(fs) => fs.iter().find_map(|f| input_leaf(f, at, len)),
         Value::List(_, xs) => input_leaf(xs, at, len),
         Value::Sum(_, lanes) => lanes.iter().find_map(|l| input_leaf(l, at, len)),
-        Value::Ref(arena, _) => input_leaf(arena, at, len),
     }
 }
 
@@ -463,6 +443,5 @@ fn input_ends(v: &Value, at: usize, len: usize) -> Option<crate::Bounds> {
             _ => input_ends(xs, at, len),
         },
         Value::Sum(_, lanes) => lanes.iter().find_map(|l| input_ends(l, at, len)),
-        Value::Ref(arena, _) => input_ends(arena, at, len),
     }
 }

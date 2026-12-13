@@ -255,7 +255,6 @@ pub(crate) fn rewrite_demand(
                         let (value, d) = project(&mut b, source, shape, have, &need.clone().list_element())?;
                         (b.add(Op::Enlist, vec![value]), Demand::List(Box::new(d)))
                     }
-                    NumOp::Core(Op::Ref) => project(&mut b, source, shape, have, need)?,
                     NumOp::Core(Op::Len) => (b.add(Op::Len, vec![source]), Demand::All),
                     NumOp::Core(Op::MapList(body)) => {
                         let a = &analysis.bodies[id][0].1;

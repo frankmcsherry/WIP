@@ -511,7 +511,6 @@ mod eval_tests {
     #[test]
     fn view_borrows_and_reads_as_the_copy() {
         use crate::{Bounds, Value};
-        use std::sync::Arc;
         let text = |rows: &[&str]| {
             let (mut ends, mut bytes) = (Vec::new(), Vec::new());
             for r in rows { bytes.extend_from_slice(r.as_bytes()); ends.push(bytes.len()); }
@@ -525,7 +524,6 @@ mod eval_tests {
             Value::List(Bounds::Stride(2, 3), Box::new(Value::i64(vec![1, 2, 3, 4, 5, 6]))),
             Value::sum(vec![1, 0, 1], vec![Value::i64(vec![9]), text(&["p", "q"])]),
             Value::sum(vec![0, 0], vec![Value::i64(vec![4, 5]), Value::i64(Vec::new())]),
-            Value::Ref(Arc::new(text(&["a", "bb", "ccc"])), Arc::new(vec![2, 0, 2])),
         ];
         for v in &values {
             let (mut a, mut b) = (Heap::new(), Heap::new());
@@ -2604,11 +2602,11 @@ mod typing {
 
     fn programs() -> Vec<&'static str> {
         vec![
-            "input : int", "input : float", "input : List(int)", "input : List(_)", "input : (int, _)", "input : (_, List(int))", "input : ()", "input : List((int, int))", "input : (float, float)", "enum N = I int | F float in input inject I", "enum N = I int | F float in input inject F", "enum O = None () | Some in input inject Some", "input ref len", "input ref clone map (x -> x)", "input len", "(input.0, input.1) add", "(input.0, input.1) sub", "(input.0, input.1) div", "(input.0, input.1) rem", "(input.0, input.1) min", "(input.0, input.1) xor", "(input.0, input.1) lt", "(input.0, input.1) eq", "(input.0, input.1, input.2) select", "input neg", "input to_float", "(input, 2) add", "(input, 2.5) mul", "(input, 2) rem", "(input, 2.5) rem", "(input, 3) lt", "(input, 2.5) ge", "(input, 7) and", "input shl_b64 3", "input enlist", "input zip", "input transpose", "input flatten", "input chunk 2", "input cut", "input unweave",
+            "input : int", "input : float", "input : List(int)", "input : List(_)", "input : (int, _)", "input : (_, List(int))", "input : ()", "input : List((int, int))", "input : (float, float)", "enum N = I int | F float in input inject I", "enum N = I int | F float in input inject F", "enum O = None () | Some in input inject Some", "input clone map (x -> x)", "input len", "(input.0, input.1) add", "(input.0, input.1) sub", "(input.0, input.1) div", "(input.0, input.1) rem", "(input.0, input.1) min", "(input.0, input.1) xor", "(input.0, input.1) lt", "(input.0, input.1) eq", "(input.0, input.1, input.2) select", "input neg", "input to_float", "(input, 2) add", "(input, 2.5) mul", "(input, 2) rem", "(input, 2.5) rem", "(input, 3) lt", "(input, 2.5) ge", "(input, 7) and", "input shl_b64 3", "input enlist", "input zip", "input transpose", "input flatten", "input chunk 2", "input cut", "input unweave",
             "input filter", "input append", "input cap_list", "input cap_sum", "input gather", "input get", "input branch 2", "input unwrap",
             "input range", "input iota", "input unit", "input hash", "input sort_by", "input sort_limit 3", "input adjacent", "input find",
             "input fold_add", "input fold_mul", "input fold_min", "input fold_all", "input scan_add", "input scan_max", "input scan_any",
-            "input split \",\"", "input chunk 0", "input branch 3", "input enlist zip", "input enlist append", "input map (x -> x.0)", "input map (x -> (x.0, x.1) lt)", "input map (x -> x len)", "input map (x -> x fold_add)", "input cap_list map ((a, b) -> (a, b) add)", "input sort_by map ((k, v, r) -> (k, r) add)", "(input.0 enlist, input.1) find", "input transpose zip", "input unweave", "input map (x -> x unit)", "input hash", "(input, input) cap_list", "input unit enlist", "input iota fold_max", "(input, 0) gather", "input parse_int", "input.0", "input.1", "input.2", "input ref", "input clone", "input sort",
+            "input split \",\"", "input chunk 0", "input branch 3", "input enlist zip", "input enlist append", "input map (x -> x.0)", "input map (x -> (x.0, x.1) lt)", "input map (x -> x len)", "input map (x -> x fold_add)", "input cap_list map ((a, b) -> (a, b) add)", "input sort_by map ((k, v, r) -> (k, r) add)", "(input.0 enlist, input.1) find", "input transpose zip", "input unweave", "input map (x -> x unit)", "input hash", "(input, input) cap_list", "input unit enlist", "input iota fold_max", "(input, 0) gather", "input parse_int", "input.0", "input.1", "input.2", "input clone", "input sort",
             "input map (x -> x)", "input map (x -> (x, 1) add)", "input match (0 (x -> x), 1 (x -> x))", "input match (0 (x -> (x, 1) add))",
             "let (s, xs) = input in (s, xs) fold ((a, x) -> (a, x) add)", "let (s, xs) = input in (s, xs) foldscan ((a, x) -> ((a, x) add, a))",
             "((input.0, input.1) range, input.2) gather",

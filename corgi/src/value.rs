@@ -16,14 +16,6 @@ pub enum Value {
     Unit(usize),                  // a length-carrying unit column: `n` rows, no payload. The terminal
                                   // object as a COLUMN (a fieldless `Prod` has no length witness); the
                                   // `None` of `Option = Sum{Unit | T}`, and JSON `null`.
-    Ref(Arc<Value>, Arc<Vec<usize>>),
-                                  // a column of REFERENCED LIST ROWS (`&[T]`): row `j` is row
-                                  // rows[j] of the shared list. The arena and row numbers
-                                  // are shared on clone. Flat reads them as a route and
-                                  // materializes the selected lists on return. The explicit
-                                  // "by reference, not by value": a closure's `&ctx`, a `&str`
-                                  // into a shared text. Only a list row is unbounded, so only a
-                                  // list row is ever referenced.
 }
 
 /// how a `List`'s flattened `values` partition into rows. `Offsets` is the general end-offset-per-row
@@ -460,10 +452,6 @@ impl Value {
             }
             Shape::List(s) => Value::List(Bounds::offsets(Vec::new()), Box::new(Value::empty(s))),
             Shape::Unit => Value::Unit(0),
-            Shape::Ref(s) => match &**s {
-                Shape::List(_) => Value::Ref(Arc::new(Value::empty(s)), Arc::new(Vec::new())),
-                other => panic!("Value::empty: Ref<{other}> — only list rows are referenced"),
-            },
         }
     }
 
@@ -475,7 +463,6 @@ impl Value {
             Value::Sum(t, _) => t.len(),
             Value::List(b, _) => b.len(),
             Value::Unit(n) => *n,
-            Value::Ref(_, rows) => rows.len(),
         }
     }
 
@@ -567,11 +554,6 @@ pub fn show(v: &Value) -> String {
         }
         Value::List(b, vals) => format!("List ends={:?} <{}>", b.to_vec(), show(vals)),
         Value::Unit(n) => format!("()x{n}"),
-        Value::Ref(..) => {
-            let mut h = crate::flat::heap::Heap::new();
-            let x = crate::flat::bridge::view(&mut h, v);
-            format!("Ref <{}>", show(&crate::flat::bridge::to_corgi(&mut h, &x)))
-        }
     }
 }
 

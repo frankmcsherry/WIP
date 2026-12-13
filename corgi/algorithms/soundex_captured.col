@@ -1,8 +1,8 @@
-# soundex with the digit table captured by reference: the table literal is built once per word
-# (not once per letter), and each letter reads it through a reference.
+# soundex with the digit table captured by `cap_list`: the table literal is built once per word
+# (not once per letter), and each letter reads it through the route the capture makes.
 let w = input map (c -> (((c, 65) ge, (c, 90) le) min, (c, 32) add, c) select) in
 # The digit of each letter, from a table indexed by letter ('0' for vowels, h, w and y).
-let codes = ("01230120022455012623010202" ref, w) cap_list map ((t, c) -> ((c, 97) sub, t) get) in
+let codes = ("01230120022455012623010202", w) cap_list map ((t, c) -> ((c, 97) sub, t) get) in
 # Left to right, remembering the last digit written: a letter writes its digit when it is not '0'
 # and differs from the last one. A vowel resets the last digit; `h` and `w` leave it alone.
 let steps = (0, (w, codes) zip) foldscan ((last, (c, d)) ->

@@ -69,7 +69,7 @@ pub(crate) fn check_declared(k: &dyn HostKernel) -> Result<(), String> {
 fn counts_rows(s: &Shape) -> bool {
     match s {
         Shape::Prod(fs) => fs.first().is_some_and(counts_rows),
-        Shape::Int | Shape::Float | Shape::List(_) | Shape::Sum(_) | Shape::Unit | Shape::Ref(_) => true,
+        Shape::Int | Shape::Float | Shape::List(_) | Shape::Sum(_) | Shape::Unit => true,
     }
 }
 

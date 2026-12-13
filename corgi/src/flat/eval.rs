@@ -17,8 +17,7 @@ use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::S
 pub enum Op {
     /// The input unchanged (corgi's `Pattern`, a type check).
     Id,
-    /// `ref` and `clone`: no change to the value. `ref` does nothing; `clone` resolves a route.
-    Ref,
+    /// `clone`: no change to the value; it resolves a route.
     Clone,
     /// Field `i` of a product.
     Field(usize),
@@ -240,8 +239,6 @@ impl Eval {
         if let Err(e) = Self::check(h, op, &x) { return Err(Self::note_one_field(h, op, &x, e)); }
         let out = match op {
             Op::Id | Op::Check(_) => x,
-            // `ref` is a semantic no-op: a route over the whole value would only be resolved later.
-            Op::Ref => x,
             Op::Clone => { h.flat(&x); x }
             Op::Field(i) => h.field(x, *i),
             Op::Lit(c) => {
@@ -300,7 +297,7 @@ impl Eval {
     /// own type is checked when the body runs.
     fn check(h: &Heap<'_>, op: &Op, x: &V) -> Result<(), TypeError> {
         match op {
-            Op::Id | Op::Ref | Op::Clone | Op::Lit(_) | Op::Unit => Ok(()),
+            Op::Id | Op::Clone | Op::Lit(_) | Op::Unit => Ok(()),
             Op::Check(p) => p.check_sh(h.sh(x)).map_err(TypeError),
             Op::Field(i) => match h.sh(x).arity() {
                 Some(n) if *i < n => Ok(()),

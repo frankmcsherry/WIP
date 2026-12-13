@@ -72,11 +72,6 @@ fn short_lists(next: &mut impl FnMut() -> u64, n: usize) -> Value {
     Value::List(ends(&lens).into(), Box::new(Value::i64(ints(next, total, 100))))
 }
 
-fn references(list: Value) -> Value {
-    let rows = (0..list.len()).collect();
-    Value::Ref(std::sync::Arc::new(list), std::sync::Arc::new(rows))
-}
-
 fn norm(v: Value) -> Value {
     eval_graph(&parse_ml("input clone").unwrap(), v)
 }
@@ -162,7 +157,7 @@ fn fold_and_foldscan_match_a_per_row_reference() {
         let list = Value::List(bounds.clone(), Box::new(Value::i64(ints(&mut next, bounds.to_vec().last().copied().unwrap_or(0), 10))));
         let refs = |next: &mut dyn FnMut() -> u64| {
             let mut g = || next();
-            Value::Prod(vec![references(short_lists(&mut g, n)), references(short_lists(&mut g, n))])
+            Value::Prod(vec![short_lists(&mut g, n), short_lists(&mut g, n)])
         };
         // (state, seed, fold body, foldscan body): the scan body returns (state, output).
         let cases: Vec<(&str, Value, &str, &str)> = vec![
