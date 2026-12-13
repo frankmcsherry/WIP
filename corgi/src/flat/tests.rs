@@ -590,7 +590,7 @@ mod eval_tests {
         }
         // The leaf is the corgi column itself.
         let v = Value::i64(vec![5, 6, 7]);
-        let ptr = crate::arrange::borrowed_i64(&v).unwrap().as_ptr();
+        let ptr = v.borrowed_i64().unwrap().as_ptr();
         let mut h = Heap::new();
         let x = crate::flat::bridge::view(&mut h, &v);
         assert_eq!(h.ints(&x).as_ptr(), ptr);
@@ -1024,11 +1024,55 @@ mod sort_random {
         }
     }
 
+    /// the group oracle: a two-pointer walk with `compare_at`, classes galloped by scanning.
+    fn naive_groups(a: &crate::Value, b: &crate::Value) -> Vec<crate::flat::kernels::order::Run> {
+        use crate::ops::cmp::order::compare_at;
+        use crate::flat::kernels::order::Run;
+        use std::cmp::Ordering;
+        let (na, nb) = (a.len(), b.len());
+        let (mut i, mut j) = (0, 0);
+        let mut out = Vec::new();
+        while i < na && j < nb {
+            match compare_at(a, i, b, j) {
+                Ordering::Less => {
+                    let s = i;
+                    while i < na && compare_at(a, i, b, j) == Ordering::Less {
+                        i += 1;
+                    }
+                    out.push(Run::A(s, i));
+                }
+                Ordering::Greater => {
+                    let s = j;
+                    while j < nb && compare_at(b, j, a, i) == Ordering::Less {
+                        j += 1;
+                    }
+                    out.push(Run::B(s, j));
+                }
+                Ordering::Equal => {
+                    let (si, sj) = (i, j);
+                    while i < na && compare_at(a, i, b, sj) == Ordering::Equal {
+                        i += 1;
+                    }
+                    while j < nb && compare_at(b, j, a, si) == Ordering::Equal {
+                        j += 1;
+                    }
+                    out.push(Run::Both(si, i, sj, j));
+                }
+            }
+        }
+        if i < na {
+            out.push(Run::A(i, na));
+        }
+        if j < nb {
+            out.push(Run::B(j, nb));
+        }
+        out
+    }
+
     /// Cross-engine survey on duplicate-bearing inputs, then merge their distinct rows.
     /// The merge oracle concatenates, sorts, groups and sums independently of either survey.
     #[test]
     fn items_and_merge_against_reference() {
-        use crate::arrange::{self, GroupRun};
         use crate::flat::{bridge::to_corgi, kernels::order::Run};
         use std::num::NonZeroUsize;
         let mut rng = Rng(0xabcd_67ab_cdef_0123);
@@ -1055,10 +1099,7 @@ mod sort_random {
             assert!(items.intersection().eq(hits));
             assert_eq!(items.iter().count(), runs.len());
             let (cx, cy) = (to_corgi(&mut h, &x), to_corgi(&mut h, &y));
-            let expected: Vec<_> = arrange::survey_groups(&cx, &cy).into_iter().map(|r| match r {
-                GroupRun::A(a, b) => Run::A(a, b), GroupRun::B(a, b) => Run::B(a, b),
-                GroupRun::Both(a, b, c, d) => Run::Both(a, b, c, d),
-            }).collect();
+            let expected = naive_groups(&cx, &cy);
             assert_eq!(runs, expected, "case {case} {sh:?}");
             merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][case % 4]), (case / 4) % 2 == 1, &format!("case {case} {sh:?}"));
         }
@@ -1071,16 +1112,16 @@ mod sort_random {
     /// trailing run of one side past the other's last row (none only where both sides end in
     /// one row, or both are empty).
     fn merge_against_reference(h: &mut Heap, (a, da): (&V, &V), (b, db): (&V, &V), size: Option<std::num::NonZeroUsize>, withhold: bool, what: &str) {
-        use crate::arrange;
+        use crate::{engine::gather_lanes, ops::cmp::{order::compare_at, sort::sort_blocks}};
         use crate::flat::bridge::to_corgi;
         use crate::flat::kernels::order::Run;
         use std::cmp::Ordering;
         let (ca, cb) = (to_corgi(h, a), to_corgi(h, b));
-        let tags: Vec<_> = (0..ca.len()).map(|_|0).chain((0..cb.len()).map(|_|1)).collect();
+        let tags: Vec<usize> = (0..ca.len()).map(|_|0).chain((0..cb.len()).map(|_|1)).collect();
         let offs: Vec<_> = (0..ca.len()).chain(0..cb.len()).collect();
-        let cat = arrange::gather_lanes(&[Some(&ca), Some(&cb)], &tags, &offs);
+        let cat = gather_lanes(&[Some(&ca), Some(&cb)], &tags, &offs);
         let ds: Vec<_> = h.ints(da).iter().chain(h.ints(db).iter()).copied().collect();
-        let (perm, labels) = arrange::sort_blocks(&[], &cat);
+        let (perm, labels) = sort_blocks(&[], &cat);
         let mut expected = Vec::new();
         let mut i = 0;
         while i < perm.len() {
@@ -1109,7 +1150,7 @@ mod sort_random {
             assert_ne!(n, 0);
             for (j, d) in h.ints(&diffs).iter().enumerate() {
                 let (i, sum) = expected[at + j];
-                assert_eq!(arrange::compare_at(&rows, j, &cat, i), Ordering::Equal, "{what}");
+                assert_eq!(compare_at(&rows, j, &cat, i), Ordering::Equal, "{what}");
                 assert_eq!(*d, sum, "{what}");
             }
             at += n;
@@ -1120,17 +1161,17 @@ mod sort_random {
                 assert!(lo < hi && hi == x.len(), "{what}: the suffix {lo}..{hi} of {} rows", x.len());
                 for r in lo..hi {
                     let (i, sum) = expected[at + r - lo];
-                    assert_eq!(arrange::compare_at(x, r, &cat, i), Ordering::Equal, "{what}: suffix row {r}");
+                    assert_eq!(compare_at(x, r, &cat, i), Ordering::Equal, "{what}: suffix row {r}");
                     assert_eq!(ds[base + r], sum, "{what}: suffix row {r}");
                 }
                 if y.len() == 0 { assert_eq!(lo, 0, "{what}: the other side is empty"); } else {
                     let last = y.len() - 1;
-                    assert_eq!(arrange::compare_at(x, lo, y, last), Ordering::Greater, "{what}: the suffix starts past the other side");
-                    assert!(lo == 0 || arrange::compare_at(x, lo - 1, y, last) != Ordering::Greater, "{what}: the suffix is the whole trailing run");
+                    assert_eq!(compare_at(x, lo, y, last), Ordering::Greater, "{what}: the suffix starts past the other side");
+                    assert!(lo == 0 || compare_at(x, lo - 1, y, last) != Ordering::Greater, "{what}: the suffix is the whole trailing run");
                 }
             }
             None if withhold => assert!(ca.len() == 0 && cb.len() == 0 || ca.len() > 0 && cb.len() > 0
-                && arrange::compare_at(&ca, ca.len() - 1, &cb, cb.len() - 1) == Ordering::Equal, "{what}: no suffix, but one side ends past the other"),
+                && compare_at(&ca, ca.len() - 1, &cb, cb.len() - 1) == Ordering::Equal, "{what}: no suffix, but one side ends past the other"),
             None => {}
         }
     }
@@ -1167,8 +1208,7 @@ mod sort_random {
     /// and flat; and with bytes on one side against the same values as `i64` on the other.
     #[test]
     fn merge_lists_of_leaves_against_reference() {
-        use crate::arrange::{self, GroupRun};
-        use crate::flat::{bridge::to_corgi, kernels::order::Run};
+        use crate::flat::bridge::to_corgi;
         use std::num::NonZeroUsize;
         let mut r = Rng(0x5eed_1157_0f1e_af00);
         for case in 0..400 {
@@ -1202,10 +1242,7 @@ mod sort_random {
             let ((x, a, da), (y, b, db)) = (side(&mut h, &pools[0]), side(&mut h, &pools[1]));
             let what = format!("case {case} {e:?} mixed {mixed}");
             let (cx, cy) = (to_corgi(&mut h, &x), to_corgi(&mut h, &y));
-            let expected: Vec<_> = arrange::survey_groups(&cx, &cy).into_iter().map(|g| match g {
-                GroupRun::A(a, b) => Run::A(a, b), GroupRun::B(a, b) => Run::B(a, b),
-                GroupRun::Both(a, b, c, d) => Run::Both(a, b, c, d),
-            }).collect();
+            let expected = naive_groups(&cx, &cy);
             assert_eq!(h.survey(&x, &y), expected, "{what}");
             merge_against_reference(&mut h, (&a, &da), (&b, &db), NonZeroUsize::new([0, 1, 7, 64][(case / 12) % 4]), (case / 2) % 2 == 1, &what);
         }
@@ -1707,6 +1744,7 @@ mod sort_random {
                 let (ia, ib) = (picks(&mut r, m, n), picks(&mut r, m, n));
                 let expect: Vec<i8> = ia.iter().zip(&ib).map(|(&i, &j)| val(&h, v.id(), i).cmp(&val(&h, w.id(), j)) as i8).collect();
                 assert_eq!(h.signs(v.id(), w.id(), &ia, &ib), expect, "case {case} {sh:?}: signs");
+                assert_eq!(h.equal_idx(&v, &w, &ia, &ib), expect.iter().map(|&s| i8::from(s != 0)).collect::<Vec<_>>(), "case {case}: equality");
                 let mut bounds: Vec<usize> = (1..n).filter(|&i| val(&h, v.id(), i - 1) != val(&h, v.id(), i)).collect();
                 bounds.push(n);
                 assert_eq!(h.group_bounds(&v), bounds, "case {case} {sh:?}: group_bounds");
@@ -2878,4 +2916,24 @@ fn survey_shared_prefix_can_end_inside_a_repeated_value() {
     let mut expected: Vec<_> = (0..63).map(|i| Run::Both(i, i + 1, i, i + 1)).collect();
     expected.extend([Run::Both(63, 66, 63, 65), Run::B(65, 66), Run::A(66, 67)]);
     assert_eq!(h.survey(&a, &b), expected);
+}
+
+/// Unweave exposes the same local column as a leaf and as the original sum's tags.
+#[test]
+fn graph_returns_tags_alongside_the_sum_that_uses_them() {
+    use crate::{Builder, NumOp, Op, Value};
+    let mut inner = Builder::<NumOp>::default();
+    let x = inner.input();
+    let pair = inner.tuple(vec![x, x]);
+    let sum = inner.add(Op::Branch(2), vec![pair]);
+
+    let mut b = Builder::<NumOp>::default();
+    let list = b.input();
+    let sums = b.add(Op::MapList(Box::new(inner.finish(sum))), vec![list]);
+    let split = b.add(Op::Unweave, vec![sums]);
+    let tags = b.add(Op::Field(0), vec![split]);
+    let both = b.tuple(vec![tags, sums]);
+    let graph = b.finish(both);
+    let input = Value::List(vec![2].into(), Box::new(Value::i64(vec![0, 1])));
+    assert_eq!(crate::eval_graph(&graph, input.clone()), crate::reference::eval_graph(&graph, input));
 }

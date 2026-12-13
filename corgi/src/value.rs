@@ -368,8 +368,9 @@ pub(crate) fn f64_result_key(f: f64) -> u64 {
     f64_key(if f.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { f })
 }
 
-/// the `f64` whose key is `k`.
-pub(crate) fn f64_of_key(k: u64) -> f64 {
+/// The float a [`Leaf::F64Keys`] word holds: corgi's own decoding, for a caller that reads
+/// the keys without copying them.
+pub fn f64_of_key(k: u64) -> f64 {
     f64::from_bits(if k >> 63 == 1 { k ^ SIGN } else { !k })
 }
 
@@ -1336,3 +1337,56 @@ impl<'a> Ints<'a> {
 
 #[cfg(test)]
 mod tests;
+
+/// A leaf's elements as they are stored, borrowed: `i64`s, bytes, or floats as their order
+/// keys (corgi holds a float as the word that sorts as it does).
+pub enum Leaf<'a> { I64(&'a [i64]), U8(&'a [u8]), F64Keys(&'a [u64]) }
+
+impl Value {
+    /// Borrow a leaf held as native `i64`s. Returns `None` for narrow storage and every
+    /// other shape, including products. This storage probe never allocates or widens values.
+    pub fn borrowed_i64(&self) -> Option<&[i64]> {
+        match self {
+            Value::Prim(Prim::I64(xs)) => Some(xs.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Borrow a leaf at its storage, for a caller that builds its own view of corgi's columns
+    /// without copying them. `None` for every other shape.
+    pub fn borrowed_leaf(&self) -> Option<Leaf<'_>> {
+        match self {
+            Value::Prim(Prim::I64(xs)) => Some(Leaf::I64(xs.as_slice())),
+            Value::Prim(Prim::U8(xs)) => Some(Leaf::U8(xs.as_slice())),
+            Value::Prim(Prim::F64(xs)) => Some(Leaf::F64Keys(xs.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// A column's integers as `i64`s, if it is an integer leaf — peeling single-field products,
+    /// which order identically to the field they wrap. `None` for any other shape: whether a
+    /// column is a bare integer is a question about its shape, never its storage.
+    ///
+    /// Borrowed where the integers are held as `i64`s, widened where they are held narrower.
+    /// Without it every leaf inspection from outside corgi has to `gather(..).into_i64(..)` or
+    /// clone, because a shared column's `Arc` cannot be unwrapped: callers pay a full column copy
+    /// to look at values they only read.
+    pub fn leaf_slice(&self) -> Option<std::borrow::Cow<'_, [i64]>> {
+        match self {
+            Value::Prim(p) if p.is_int() => self.as_i64("leaf_slice").ok(),
+            Value::Prod(fs) if fs.len() == 1 => fs[0].leaf_slice(),
+            _ => None,
+        }
+    }
+}
+
+impl Tags {
+    /// A sum's tags (a byte per row) and within-lane offsets, borrowed, when they are columns;
+    /// `None` for a constant tag.
+    pub fn sum_columns(&self) -> Option<(&[u8], &[usize])> {
+        match self {
+            crate::Tags::Column(Prim::U8(t), offs) => Some((t.as_slice(), offs.as_slice())),
+            _ => None,
+        }
+    }
+}

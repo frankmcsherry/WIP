@@ -72,6 +72,13 @@ fn agree_cmp(a: &Value, b: &Value) {
 /// The implicit pair forms must answer exactly what the same pairs written out do — they are a
 /// cheaper way to SAY the pairs, not a different comparison. Checked over every shape the
 /// comparator recurses through, since only the entry is implicit and each arm has to carry it.
+fn equal_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+    use crate::flat::{bridge::view, heap::Heap};
+    let mut h = Heap::new();
+    let (a, b) = (view(&mut h, a), view(&mut h, b));
+    h.equal_idx(&a, &b, ia, ib)
+}
+
 #[test]
 fn implicit_pairs_match_explicit_ones() {
     let shapes = [
@@ -176,7 +183,6 @@ fn compare_idx_cross_pairs() {
 #[test]
 fn public_indexed_comparison_across_storage() {
     use std::sync::Arc;
-    use crate::arrange::{compare_idx, equal_idx};
     let lists = Value::List(vec![0, 1, 3, 4].into(), Box::new(Value::i64(vec![1, 1, 2, -3])));
     let refs = Value::Ref(Arc::new(lists.clone()), Arc::new(vec![3, 0, 2, 1]));
     let other = Value::List(vec![0, 1, 4, 5].into(), Box::new(Value::u8(vec![1, 1, 2, 3, 3])));
@@ -202,18 +208,6 @@ fn public_indexed_comparison_across_storage() {
     assert_eq!(compare_cols(&ints, &bytes), [-1, 0, 0, 1]);
     assert_eq!(equal_idx(&ints, &bytes, &[1, 2, 3], &[1, 2, 3]).iter()
         .map(|&s| s == 0).collect::<Vec<_>>(), [true, true, false]);
-}
-
-#[test]
-#[should_panic(expected = "compare_idx: pair count")]
-fn public_indexed_comparison_requires_matching_index_counts() {
-    crate::arrange::compare_idx(&Value::Unit(1), &Value::Unit(1), &[0], &[]);
-}
-
-#[test]
-#[should_panic(expected = "equal_idx: pair count")]
-fn indexed_equality_requires_matching_index_counts() {
-    crate::arrange::equal_idx(&Value::Unit(1), &Value::Unit(1), &[0], &[]);
 }
 
 #[test]

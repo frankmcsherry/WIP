@@ -4,7 +4,19 @@
 //! already longest-first, ragged, one row much longer than the rest) and whatever the state's shape
 //! (a leaf, a tuple, a list, a sum, a sum of lists, references, and unit).
 
-use corgi::{arrange, eval_graph, parse_ml, Bounds, Builder, Graph, NumOp, Op, OpLike, Value};
+use corgi::{eval_graph, parse_ml, Bounds, Builder, Graph, NumOp, Op, OpLike, Value};
+
+fn gather(v: &Value, rows: &[usize]) -> Value {
+    gather_lanes(&[v], &vec![0; rows.len()], rows)
+}
+
+fn gather_lanes(srcs: &[&Value], tags: &[usize], rows: &[usize]) -> Value {
+    use corgi::flat::{bridge::{to_corgi, view}, heap::Heap};
+    let mut h = Heap::new();
+    let sources: Vec<_> = srcs.iter().map(|v| view(&mut h, v)).collect();
+    let out = h.gather(&sources.iter().collect::<Vec<_>>(), tags, rows);
+    to_corgi(&mut h, &out)
+}
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
     let mut s = seed | 1;
@@ -95,10 +107,10 @@ fn per_row(body: &Graph<NumOp>, seed: &Value, list: &Value, scan: bool) -> Vec<(
         .into_iter()
         .enumerate()
         .map(|(r, end)| {
-            let mut acc = arrange::gather(seed, &[r]);
+            let mut acc = gather(seed, &[r]);
             let mut outs = Vec::new();
             for p in start..end {
-                let out = eval_graph(body, Value::Prod(vec![acc, arrange::gather(vals, &[p])]));
+                let out = eval_graph(body, Value::Prod(vec![acc, gather(vals, &[p])]));
                 if scan {
                     let [state, o]: [Value; 2] = out.into_prod("scan body").unwrap().try_into().unwrap();
                     acc = state;
@@ -127,14 +139,14 @@ fn check(what: &str, body_src: &str, scan: bool, seed: &Value, list: &Value) {
     };
     assert_eq!(state.len(), expect.len(), "{what}: row count");
     for (r, (acc, routs)) in expect.into_iter().enumerate() {
-        assert_eq!(norm(arrange::gather(&state, &[r])), norm(acc), "{what}: row {r}'s state");
+        assert_eq!(norm(gather(&state, &[r])), norm(acc), "{what}: row {r}'s state");
         if let Some(o) = &outs {
-            let got = norm(arrange::gather(o, &[r]));
+            let got = norm(gather(o, &[r]));
             let Value::List(b, vals) = &got else { panic!("{what}: FoldScan output is a list") };
             assert_eq!(b.to_vec(), vec![routs.len()], "{what}: row {r}'s output count");
             if !routs.is_empty() {
-                let srcs: Vec<Option<&Value>> = routs.iter().map(Some).collect();
-                let want = arrange::gather_lanes(&srcs, &(0..routs.len()).collect::<Vec<_>>(), &vec![0; routs.len()]);
+                let srcs: Vec<&Value> = routs.iter().collect();
+                let want = gather_lanes(&srcs, &(0..routs.len()).collect::<Vec<_>>(), &vec![0; routs.len()]);
                 assert_eq!(**vals, norm(want), "{what}: row {r}'s outputs");
             }
         }

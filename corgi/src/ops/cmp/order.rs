@@ -1,7 +1,7 @@
 //! Structural comparison — the order machinery `sort`/`dedup`/`group`/`find` reduce to, minus the sort
 //! itself, which is `super::sort`. Here: `mod compare` (the bulk structural comparator `compare_idx`,
 //! which `Rel` and `find` reduce to), `mod labels` (the block-label vocabulary the sort speaks and
-//! `dedup`/`group` read), and `group_bounds`; the merge kernel is `super::survey`.
+//! `dedup`/`group` read).
 
 use crate::value::{Bounds, Prim, Rows, Value};
 use std::cmp::Ordering;
@@ -9,36 +9,14 @@ use std::cmp::Ordering;
 pub(crate) use compare::*;
 pub(crate) use labels::*;
 
-/// Scalar structural compare: row `i` of `a` vs row `j` of `b` (same shape). The merge/search
-/// scalar form of [`compare_idx`]; exposed (via `crate::arrange`) for using corgi columns as a
-/// differential-dataflow arrangement substrate.
+/// Scalar structural comparison used by test oracles.
+#[cfg(test)]
 pub(crate) fn compare_at(a: &Value, i: usize, b: &Value, j: usize) -> Ordering {
     match compare_idx(a, b, &[i], &[j])[0] {
         s if s < 0 => Ordering::Less,
         0 => Ordering::Equal,
         _ => Ordering::Greater,
     }
-}
-
-/// Segment ends of the maximal equal-value runs in a structurally-sorted column `keys`: `out[g]` is
-/// the exclusive end of group `g`, so group `g` occupies `out[g-1]..out[g]` (with an implicit
-/// `out[-1] = 0`) and `out.last() == keys.len()`. One columnar adjacent-compare pass — the
-/// single-column analogue of the equal-key boundaries a survey reveals across two runs.
-pub fn group_bounds(keys: &Value) -> Vec<usize> {
-    let n = keys.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    // signs[k] = order of keys[k] vs keys[k+1]; a nonzero sign is a group boundary after k.
-    let signs = compare_adjacent(keys);
-    let mut ends = Vec::new();
-    for (k, &s) in signs.iter().enumerate() {
-        if s != 0 {
-            ends.push(k + 1);
-        }
-    }
-    ends.push(n);
-    ends
 }
 
 mod compare {
@@ -336,7 +314,7 @@ mod compare {
                 ord
             }
 
-            // Unit rows carry no payload — always equal. (Added for `crate::arrange`: a unit-valued
+            // Unit rows carry no payload — always equal. (Added for arrangement callers: a unit-valued
             // column, e.g. `distinct`'s output, must be a sortable arrangement payload.)
             (Value::Unit(_), Value::Unit(_)) => vec![0i8; m],
 
@@ -355,14 +333,8 @@ mod compare {
         compare_in(a, b, Pairs::Diagonal(a.len()), true)
     }
 
-    /// Indexed equality: zero exactly when the named rows agree. Nonzero signs are unspecified.
-    pub fn equal_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
-        assert_eq!(ia.len(), ib.len(), "equal_idx: pair count");
-        compare_in(a, b, Pairs::Explicit(ia, ib), true)
-    }
-
     /// the adjacent case, asked only for equality: `out[k]` is zero exactly when row `k` of `v`
-    /// equals row `k+1` — the run boundaries of a sorted column ([`super::group_bounds`]), and the
+    /// equals row `k+1` — the run boundaries of a sorted column, and the
     /// shape a `windows(2)` scan has.
     pub fn compare_adjacent(v: &Value) -> Vec<i8> {
         compare_in(v, v, Pairs::Adjacent(v.len().saturating_sub(1)), true)

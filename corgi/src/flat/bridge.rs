@@ -233,14 +233,14 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
 /// headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
 /// the one copy: corgi holds a float as its order key, the arena as the float.
 pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
-    use crate::arrange::{borrowed_leaf, sum_columns, Leaf};
+    use crate::Leaf;
     use crate::flat::col::Lane;
     let words = |xs: &'a [usize]| -> &'a [i64] { bytemuck::cast_slice(xs) };
     match v {
-        Value::Prim(_) => match borrowed_leaf(v) {
+        Value::Prim(_) => match v.borrowed_leaf() {
             Some(Leaf::I64(xs)) => h.leaf(Lane::I64(xs)),
             Some(Leaf::U8(xs)) => h.leaf(Lane::U8(xs)),
-            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| crate::arrange::f64_of_key(w)).collect())),
+            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| crate::f64_of_key(w)).collect())),
             None => to_flat(h, v),
         },
         Value::Unit(n) => h.unit(*n),
@@ -254,7 +254,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
         }
         Value::Sum(tags, lanes) => {
             let ls: Vec<V> = lanes.iter().map(|l| view(h, l)).collect();
-            match sum_columns(tags) {
+            match tags.sum_columns() {
                 Some((t, o)) => h.sum_borrowed(Lane::U8(t), Lane::I64(words(o)), ls),
                 None => {
                     let n = v.len();
@@ -400,7 +400,8 @@ impl Readout<'_> {
             };
             if let Some(v) = input_leaf(input, at, len) { return v; }
         }
-        if self.take {
+        // Metadata may still read this column.
+        if self.take && h.crefs[col] == 1 {
             if let crate::flat::heap::Slot::Local(_) = h.cols[col] {
                 let crate::flat::heap::Slot::Local(d) = std::mem::replace(&mut h.cols[col], crate::flat::heap::Slot::Dead) else { unreachable!() };
                 let v = match d.store {
@@ -430,9 +431,9 @@ fn affine_value(f: crate::flat::col::Affine, kind: Kind) -> Value {
 /// The leaf of `v` whose buffer starts at address `at` and holds `len` elements, if any: a column
 /// the arena borrowed and handed back unchanged.
 fn input_leaf(v: &Value, at: usize, len: usize) -> Option<Value> {
-    use crate::arrange::{borrowed_leaf, Leaf};
+    use crate::Leaf;
     match v {
-        Value::Prim(_) => match borrowed_leaf(v)? {
+        Value::Prim(_) => match v.borrowed_leaf()? {
             Leaf::I64(xs) => (xs.as_ptr() as usize == at && xs.len() == len).then(|| v.clone()),
             Leaf::U8(xs) => (xs.as_ptr() as usize == at && xs.len() == len).then(|| v.clone()),
             Leaf::F64Keys(_) => None,

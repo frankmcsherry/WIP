@@ -9,7 +9,6 @@
 pub(crate) mod order;
 pub(crate) mod search;
 pub(crate) mod sort;
-pub(crate) mod survey;
 
 use crate::engine::gather;
 use order::{compare_adjacent, compare_cols, compare_idx, equal_cols, segment_labels};

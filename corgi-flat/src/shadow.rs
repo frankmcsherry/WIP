@@ -4,19 +4,17 @@
 //! own, which is the flat engine. The table of calls is written to `<file>` as
 //! it grows, most corgi time first.
 //!
-//! A host switches by importing from here instead of from corgi: [`eval_graph`], [`hash`], and
-//! [`arrange`] (corgi's `arrange` module, with the calls the flat engine has shadowed).
-//! `compare_at`, one row pair per call, is only counted. `FLAT_SHADOW_SAMPLE=<n>` (default 300) bounds how many calls of each kind and shape
+//! A host switches by importing from here instead of from corgi: [`eval_graph`] and [`hash`].
+//! `FLAT_SHADOW_SAMPLE=<n>` (default 300) bounds how many calls of each kind and shape
 //! the flat engine runs; corgi's time is kept for all calls and for the sampled ones apart.
 
 
 use corgi::flat::bridge::{to_corgi, translate, view};
 use corgi::flat::eval::{Eval, Program};
-use corgi::flat::heap::{Ends, Heap, V};
-use corgi::{Graph, NumOp, Value};
+use corgi::flat::heap::Heap;
+use corgi::{Graph, NumOp, Op, OpLike, Value};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -111,8 +109,6 @@ fn write(st: &State) {
         };
         s += &format!("| {op} | {key} | {} | {} | {:.1} | {} | {:.1} | {:.1} | {ratio} | {result} |\n", r.calls, r.rows, ms(r.corgi), r.sampled, ms(r.corgi_sampled), ms(r.flat));
     }
-    let calls = COMPARE_AT.load(Relaxed);
-    if calls > 0 { s += &format!("\n`compare_at` (one row pair per call, not timed): {calls} calls\n"); }
     s += "\n## Graphs\n";
     let mut gs: Vec<_> = st.graphs.values().collect();
     gs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -151,7 +147,7 @@ pub fn eval_graph(g: &Graph<NumOp>, v: Value) -> Value {
             h.flat_all(&o);
             let tf = t.elapsed();
             (tf, to_corgi(&mut h, &o))
-        }).map(|(tf, got)| (tf, got == deref(&out)))
+        }).map(|(tf, got)| (tf, got == NumOp::Core(Op::Clone).eval(out.clone()).unwrap()))
     });
     record("eval", label, rows, tc, flat);
     out
@@ -176,169 +172,4 @@ pub fn hash(v: &Value) -> Vec<u64> {
     }).map(|(tf, got)| (tf, got == out)));
     record("hash", key, v.len(), tc, flat);
     out
-}
-
-/// `v` with every reference replaced by the rows it names, as flat's results come back.
-fn deref(v: &Value) -> Value {
-    match v {
-        Value::Prim(_) | Value::Unit(_) => v.clone(),
-        Value::Prod(fs) => Value::Prod(fs.iter().map(deref).collect()),
-        Value::List(b, xs) => Value::List(b.clone(), Box::new(deref(xs))),
-        Value::Sum(t, lanes) => Value::Sum(t.clone(), lanes.iter().map(deref).collect()),
-        Value::Ref(arena, rows) => corgi::arrange::gather(&deref(arena), rows),
-    }
-}
-
-static COMPARE_AT: AtomicU64 = AtomicU64::new(0);
-
-/// corgi's `arrange` module, with the calls the flat engine shadows replaced.
-pub mod arrange {
-    pub use corgi::arrange::*;
-    use super::*;
-
-    pub fn gather(v: &Value, idx: &[usize]) -> Value {
-        if path().is_none() { return corgi::arrange::gather(v, idx); }
-        let key = shape(v);
-        let go = sampled("gather", &key);
-        let t = Instant::now();
-        let out = corgi::arrange::gather(v, idx);
-        let tc = t.elapsed();
-        let flat = go.then(|| flat_run(|| {
-            let mut h = Heap::new();
-            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
-            let t = Instant::now();
-            let x = view(&mut h, v);
-            let o = h.gather_copy(&[&x], &vec![0; idx.len()], idx);
-            let tf = t.elapsed();
-            (tf, to_corgi(&mut h, &o))
-        }).map(|(tf, got)| (tf, got == deref(&out))));
-        record("gather", key, idx.len(), tc, flat);
-        out
-    }
-
-    pub fn gather_lanes(srcs: &[Option<&Value>], tags: &[usize], off: &[usize]) -> Value {
-        if path().is_none() { return corgi::arrange::gather_lanes(srcs, tags, off); }
-        let key = srcs.iter().flatten().next().map_or(String::from("?"), |v| shape(v));
-        let go = sampled("gather_lanes", &key) && srcs.iter().all(Option::is_some);
-        let t = Instant::now();
-        let out = corgi::arrange::gather_lanes(srcs, tags, off);
-        let tc = t.elapsed();
-        let flat = go.then(|| flat_run(|| {
-            let mut h = Heap::new();
-            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
-            let t = Instant::now();
-            let xs: Vec<V> = srcs.iter().map(|s| view(&mut h, s.unwrap())).collect();
-            let refs: Vec<&V> = xs.iter().collect();
-            let o = h.gather_copy(&refs, tags, off);
-            let tf = t.elapsed();
-            (tf, to_corgi(&mut h, &o))
-        }).map(|(tf, got)| (tf, got == deref(&out))));
-        record("gather_lanes", key, tags.len(), tc, flat);
-        out
-    }
-
-    /// Sorted within each run of equal labels. The flat side sorts by the same runs and is
-    /// checked for the same permutation and the same runs of equal rows.
-    pub fn sort_blocks(labels: &[u64], v: &Value) -> (Vec<usize>, Vec<u64>) {
-        if path().is_none() { return corgi::arrange::sort_blocks(labels, v); }
-        // The key notes the segments' mean size, as a power of two: it decides which sort runs.
-        let segs = 1 + (1..labels.len()).filter(|&i| labels[i] != labels[i - 1]).count();
-        let key = format!("{} in segments of ~2^{}", shape(v), (v.len() / segs).max(1).ilog2());
-        let go = sampled("sort_blocks", &key);
-        let t = Instant::now();
-        let out = corgi::arrange::sort_blocks(labels, v);
-        let tc = t.elapsed();
-        let flat = go.then(|| flat_run(|| {
-            let n = v.len();
-            // No labels is one segment.
-            let mut ends: Vec<i64> = (1..labels.len()).filter(|&i| labels[i] != labels[i - 1]).map(|i| i as i64).collect();
-            if n > 0 { ends.push(n as i64); }
-            let mut h = Heap::new();
-            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
-            let t = Instant::now();
-            let x = view(&mut h, v);
-            let (perm, starts) = h.sort_rows(&x, Ends::Col(&ends));
-            let tf = t.elapsed();
-            (tf, (perm, starts))
-        }).map(|(tf, (perm, starts))| {
-            let runs: Vec<bool> = (0..out.1.len()).map(|q| q == 0 || out.1[q] != out.1[q - 1]).collect();
-            (tf, perm == out.0 && starts == runs)
-        }));
-        record("sort_blocks", key, v.len(), tc, flat);
-        out
-    }
-
-    pub fn survey_groups(a: &Value, b: &Value) -> Vec<GroupRun> {
-        if path().is_none() { return corgi::arrange::survey_groups(a, b); }
-        let key = shape(a);
-        let go = sampled("survey_groups", &key);
-        let t = Instant::now();
-        let out = corgi::arrange::survey_groups(a, b);
-        let tc = t.elapsed();
-        let flat = go.then(|| flat_run(|| {
-            let mut h = Heap::new();
-            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
-            let t = Instant::now();
-            let (x, y) = (view(&mut h, a), view(&mut h, b));
-            let runs = h.survey(&x, &y);
-            let tf = t.elapsed();
-            (tf, runs)
-        }).map(|(tf, runs)| {
-            use corgi::flat::kernels::order::Run;
-            let agree = runs.len() == out.len() && runs.iter().zip(&out).all(|(r, g)| match (r, g) {
-                (Run::A(p, q), GroupRun::A(s, t)) | (Run::B(p, q), GroupRun::B(s, t)) => (p, q) == (s, t),
-                (Run::Both(p, q, r, u), GroupRun::Both(s, t, v, w)) => (p, q, r, u) == (s, t, v, w),
-                _ => false,
-            });
-            (tf, agree)
-        }));
-        record("survey_groups", key, a.len() + b.len(), tc, flat);
-        out
-    }
-
-    pub fn group_bounds(keys: &Value) -> Vec<usize> {
-        if path().is_none() { return corgi::arrange::group_bounds(keys); }
-        let key = shape(keys);
-        let go = sampled("group_bounds", &key);
-        let t = Instant::now();
-        let out = corgi::arrange::group_bounds(keys);
-        let tc = t.elapsed();
-        let flat = go.then(|| flat_run(|| {
-            let mut h = Heap::new();
-            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
-            let t = Instant::now();
-            let x = view(&mut h, keys);
-            let b = h.group_bounds(&x);
-            (t.elapsed(), b)
-        }).map(|(tf, b)| (tf, b == out)));
-        record("group_bounds", key, keys.len(), tc, flat);
-        out
-    }
-
-    /// Equality of row pairs: zero where equal. The flat side is its batched structural compare.
-    pub fn equal_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
-        if path().is_none() { return corgi::arrange::equal_idx(a, b, ia, ib); }
-        let key = shape(a);
-        let go = sampled("equal_idx", &key);
-        let t = Instant::now();
-        let out = corgi::arrange::equal_idx(a, b, ia, ib);
-        let tc = t.elapsed();
-        let flat = go.then(|| flat_run(|| {
-            let mut h = Heap::new();
-            // The columns are borrowed, not copied (`bridge::view`), and that is timed.
-            let t = Instant::now();
-            let (x, y) = (view(&mut h, a), view(&mut h, b));
-            let s = h.signs(x.id(), y.id(), ia, ib);
-            let tf = t.elapsed();
-            (tf, s)
-        }).map(|(tf, s)| (tf, s.iter().zip(&out).all(|(p, q)| (*p == 0) == (*q == 0)))));
-        record("equal_idx", key, ia.len(), tc, flat);
-        out
-    }
-
-    /// One row pair, compared: counted, not timed (a clock read would cost as much as the call).
-    pub fn compare_at(a: &Value, i: usize, b: &Value, j: usize) -> std::cmp::Ordering {
-        if path().is_some() { COMPARE_AT.fetch_add(1, Relaxed); }
-        corgi::arrange::compare_at(a, i, b, j)
-    }
 }

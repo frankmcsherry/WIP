@@ -162,11 +162,9 @@ fn sort<T: Row>(rep: &mut Report, name: &str, rows: &[T]) {
     let n = rows.len();
     let v = T::column(rows);
     let (rust, want) = time(|| { let mut idx: Vec<usize> = (0..n).collect(); idx.sort_by(|&a, &b| rows[a].cmp(&rows[b])); idx });
-    let (c, got) = time(|| corgi::arrange::sort_blocks(&[], &v).0);
-    let corgi = (c, got == want);
     let e = [n as i64];
     let (f, got) = time_flat(&v, |h, x| h.sort_rows(x, Ends::Col(&e)).0);
-    rep.cell(&format!("sort {name}"), n, rust, Some(corgi), Some((f, got == want)));
+    rep.cell(&format!("sort {name}"), n, rust, None, Some((f, got == want)));
 }
 
 /// Ends of runs of equal rows in sorted rows.
@@ -180,10 +178,8 @@ fn group<T: Row>(rep: &mut Report, name: &str, rows: &[T]) {
         ends.push(n);
         ends
     });
-    let (c, got) = time(|| corgi::arrange::group_bounds(&v));
-    let corgi = (c, got == want);
     let (f, got) = time_flat(&v, |h, x| h.group_bounds(x));
-    rep.cell(&format!("group bounds {name}"), n, rust, Some(corgi), Some((f, got == want)));
+    rep.cell(&format!("group bounds {name}"), n, rust, None, Some((f, got == want)));
 }
 
 /// How two sorted inputs interleave: maximal runs from one side, and equal classes.
@@ -194,13 +190,11 @@ fn survey<T: Row>(rep: &mut Report, name: &str, a: &[T], b: &[T]) {
     b.sort();
     let (va, vb) = (T::column(&a), T::column(&b));
     let (rust, want) = time(|| merge_runs(&a, &b));
-    let (c, got) = time(|| corgi::arrange::survey_groups(&va, &vb));
-    let corgi = (c, format!("{got:?}") == format!("{want:?}"));
     let mut h = Heap::new();
     let (x, y) = (to_flat(&mut h, &va), to_flat(&mut h, &vb));
     let (f, got) = time(|| h.survey(&x, &y));
     let flat = (f, format!("{got:?}") == format!("{want:?}"));
-    rep.cell(&format!("survey {name}"), a.len() + b.len(), rust, Some(corgi), Some(flat));
+    rep.cell(&format!("survey {name}"), a.len() + b.len(), rust, None, Some(flat));
 }
 
 #[derive(Debug)]
@@ -292,14 +286,11 @@ fn gather<T: Row>(rep: &mut Report, name: &str, a: &[T], b: &[T], rng: &mut Rng)
     let (rust, want) = time(|| tags.iter().zip(&offs).map(|(&t, &o)| srcs[t][o].clone()).collect::<Vec<T>>());
     let want = plain(&T::column(&want));
     let (va, vb) = (T::column(a), T::column(b));
-    let refs = [Some(&va), Some(&vb)];
-    let (c, got) = time(|| corgi::arrange::gather_lanes(&refs, &tags, &offs));
-    let corgi = (c, plain(&got) == want);
     let mut h = Heap::new();
     let (x, y) = (to_flat(&mut h, &va), to_flat(&mut h, &vb));
     let got = { let o = h.gather_copy(&[&x, &y], &tags, &offs); let p = h.plain(&o); h.release(o); p };
     let (f, _) = time(|| { let o = h.gather_copy(&[&x, &y], &tags, &offs); h.release(o); });
-    rep.cell(&format!("gather {name}"), n, rust, Some(corgi), Some((f, got == want)));
+    rep.cell(&format!("gather {name}"), n, rust, None, Some((f, got == want)));
 }
 
 /// A hash of each row. The hashes differ; this times the work only.

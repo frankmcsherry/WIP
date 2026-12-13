@@ -18,8 +18,10 @@
 //! eye; 8 K rows (64 KB) is a control that proves dispatch is amortized — NOT a target. Run:
 //! `cargo bench --bench gaps`.
 
+mod kernels;
+
 use corgi::{Bounds,
-    arrange, eval_graph, parse_ml, ArithOp, BinOp, Builder, Graph, NumOp,
+    eval_graph, parse_ml, ArithOp, BinOp, Builder, Graph, NumOp,
     Op, Program, Scalar, Value,
 };
 use std::env;
@@ -715,7 +717,7 @@ fn family_arrange(n: usize, reps: u32) {
     let col = Value::i64(src.clone());
 
     let c = rust_t(reps, || {
-        black_box(arrange::sort_perm(black_box(&col)));
+        black_box(kernels::sort_perm(black_box(&col)));
     });
     let r = rust_t(reps, || {
         let s = black_box(&src);
@@ -744,7 +746,7 @@ fn family_arrange(n: usize, reps: u32) {
         for (i, &t) in tags.iter().enumerate() { lanes[t].push(payload[i]); }
         let col = Value::sum(tags.clone(), lanes.into_iter().map(Value::i64).collect());
         let c = rust_t(reps, || {
-            black_box(arrange::sort_perm(black_box(&col)));
+            black_box(kernels::sort_perm(black_box(&col)));
         });
         let r = rust_t(reps, || {
             let (tags, payload) = (black_box(&tags), black_box(&payload));
@@ -762,7 +764,7 @@ fn family_arrange(n: usize, reps: u32) {
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
         let col = Value::List(Bounds::offsets(ends.clone()), Box::new(Value::i64(elems.clone())));
         let c = rust_t(reps, || {
-            black_box(arrange::sort_perm(black_box(&col)));
+            black_box(kernels::sort_perm(black_box(&col)));
         });
         let r = rust_t(reps, || {
             let (ends, elems) = (black_box(&ends), black_box(&elems));
@@ -775,7 +777,7 @@ fn family_arrange(n: usize, reps: u32) {
     }
 
     // R9/R10 the SEGMENTED structured sorts: the same Sum and List columns sorted within outer rows
-    // of ~4 elements (`segment_labels`), i.e. `sort` over a list of sums / a list of lists. A
+    // of ~4 elements, i.e. `sort` over a list of sums / a list of lists. A
     // sort under fine labels is one tiny block per row, which is where a per-block recursion pays
     // its allocations n/4 times; the Rust side sorts each row's slice in place.
     {
@@ -785,10 +787,9 @@ fn family_arrange(n: usize, reps: u32) {
         for (i, &t) in tags.iter().enumerate() { lanes[t].push(payload[i]); }
         let col = Value::sum(tags.clone(), lanes.into_iter().map(Value::i64).collect());
         let rows = n / 4;
-        let outer = Bounds::offsets((1..=rows).map(|r| r * 4).collect());
-        let labels = arrange::segment_labels(&outer);
+        let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
-            black_box(arrange::sort_blocks(black_box(&labels), black_box(&col)));
+            black_box(kernels::sort_blocks(black_box(&segments), black_box(&col)));
         });
         let r = rust_t(reps, || {
             let (tags, payload) = (black_box(&tags), black_box(&payload));
@@ -808,10 +809,9 @@ fn family_arrange(n: usize, reps: u32) {
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
         let col = Value::List(Bounds::offsets(ends.clone()), Box::new(Value::i64(elems.clone())));
         let rows = n / 4;
-        let outer = Bounds::offsets((1..=rows).map(|r| r * 4).collect());
-        let labels = arrange::segment_labels(&outer);
+        let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
-            black_box(arrange::sort_blocks(black_box(&labels), black_box(&col)));
+            black_box(kernels::sort_blocks(black_box(&segments), black_box(&col)));
         });
         let r = rust_t(reps, || {
             let (ends, elems) = (black_box(&ends), black_box(&elems));
@@ -831,8 +831,8 @@ fn family_arrange(n: usize, reps: u32) {
     let offsets: Vec<usize> = (0..n).map(|i| i >> 1).collect();
     let (left_col, right_col) = (Value::i64(left.clone()), Value::i64(right.clone()));
     let c = rust_t(reps, || {
-        black_box(arrange::gather_lanes(
-            &[Some(black_box(&left_col)), Some(black_box(&right_col))],
+        black_box(kernels::gather_lanes(
+            &[black_box(&left_col), black_box(&right_col)],
             black_box(&tags),
             black_box(&offsets),
         ));

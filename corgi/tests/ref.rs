@@ -67,34 +67,6 @@ fn order_reads_through_references() {
     }
 }
 
-/// merging reference columns over ONE arena moves row numbers only; over distinct arenas each
-/// arena contributes the rows the result names, once (never once per reference, never its rows
-/// that nothing names), and either way the rows are the rows.
-#[test]
-fn merges_keep_references() {
-    use corgi::arrange::gather_lanes;
-    use std::sync::Arc;
-    // rows [1], [2, 3], [4]
-    let arena = Arc::new(Value::List(vec![1, 3, 4].into(), Box::new(Value::i64(vec![1, 2, 3, 4]))));
-    let a = Value::Ref(arena.clone(), Arc::new(vec![0, 1]));
-    let b = Value::Ref(arena.clone(), Arc::new(vec![2]));
-    let (tags, off) = ([1, 0, 0], [0, 1, 0]);
-    let merged = gather_lanes(&[Some(&a), Some(&b)], &tags, &off);
-    let Value::Ref(p, rows) = &merged else { panic!("a merge of references is references") };
-    assert!(Arc::ptr_eq(p, &arena), "one arena: row numbers only");
-    assert_eq!(**rows, vec![2, 1, 0]);
-
-    // rows [9, 8], [7], [6, 5]
-    let other = Arc::new(Value::List(vec![2, 3, 5].into(), Box::new(Value::i64(vec![9, 8, 7, 6, 5]))));
-    let c = Value::Ref(other, Arc::new(vec![0, 0, 1]));
-    let merged = gather_lanes(&[Some(&a), Some(&c)], &[1, 0, 1, 0, 1], &[0, 0, 1, 1, 2]);
-    let Value::Ref(p, _) = &merged else { panic!() };
-    let Value::List(_, held) = &**p else { panic!("an arena is a list") };
-    assert_eq!((p.len(), held.len()), (4, 6), "a's two rows and c's two, each once; c's unnamed [6, 5] left behind");
-    let expect = Value::List(vec![2, 3, 5, 7, 8].into(), Box::new(Value::i64(vec![9, 8, 1, 9, 8, 2, 3, 7])));
-    assert_eq!(run("input clone", merged), expect);
-}
-
 /// a fold whose seed is a reference reads it as the rows it names.
 #[test]
 fn fold_state_from_a_reference() {
