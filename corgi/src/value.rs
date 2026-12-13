@@ -23,54 +23,6 @@ pub enum Value {
                                   // materializes the selected lists on return.
 }
 
-/// an arena with an empty row, and that row's number: the zero a reference names (the empty list,
-/// what a lossy gather gives a position out of range). The arena's last row, when it is empty;
-/// otherwise a new arena, the same values with one more row end. Only a lossy gather that misses
-/// asks, the case that once panicked, so the copy of the row ends is paid only there.
-pub(crate) fn with_empty_row(list: &Arc<Value>) -> (Arc<Value>, usize) {
-    let (bounds, vals) = referenced(list);
-    let n = bounds.len();
-    if n > 0 && bounds.span(n - 1).0 == bounds.total() {
-        return (list.clone(), n - 1);
-    }
-    let mut ends = bounds.to_vec();
-    ends.push(bounds.total());
-    (Arc::new(Value::List(ends.into(), Box::new(vals.clone()))), n)
-}
-
-/// a reference column's arena, as its row ends and values.
-pub(crate) fn referenced(list: &Value) -> (&Bounds, &Value) {
-    match list {
-        Value::List(bounds, vals) => (bounds, vals),
-        other => unreachable!("a Ref names rows of a List, not of {}", shape_of_value(other)),
-    }
-}
-
-/// the rows of a haystack as a reader sees them: `span(i)` over one payload, whether the rows came
-/// as a `List` (a partition of its payload) or as a `Ref` (rows of a shared list, by number). The
-/// span-aware readers (`Gather`/`Find`/`Len`) take this via `rows_of`; every other
-/// op takes `into_list`, which only accepts a `List` — a Ref is the shape error "clone first".
-#[derive(Clone, Copy)]
-pub(crate) enum Rows<'a> {
-    Part(&'a Bounds),
-    Named(&'a Bounds, &'a [usize]),
-}
-
-impl Rows<'_> {
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Rows::Part(b) => b.len(),
-            Rows::Named(_, rows) => rows.len(),
-        }
-    }
-    pub(crate) fn span(&self, i: usize) -> (usize, usize) {
-        match self {
-            Rows::Part(b) => b.span(i),
-            Rows::Named(b, rows) => b.span(rows[i]),
-        }
-    }
-}
-
 /// how a `List`'s flattened `values` partition into rows. `Offsets` is the general end-offset-per-row
 /// form (row `i` is `[ends[i-1]..ends[i])`, `ends[-1] = 0`). `Stride` is the UNIFORM case — `rows` rows
 /// each exactly `stride` wide — a list carries it when its rows happen to be equal width. This is the
@@ -103,13 +55,6 @@ impl Bounds {
         match self {
             Bounds::Offsets(v) => v[i],
             Bounds::Stride(k, _) => (i + 1) * k,
-        }
-    }
-    /// total flattened element count.
-    pub(crate) fn total(&self) -> usize {
-        match self {
-            Bounds::Offsets(v) => v.last().copied().unwrap_or(0),
-            Bounds::Stride(k, rows) => k * rows,
         }
     }
     /// row `i`'s `[start, end)` span.
@@ -236,14 +181,6 @@ impl Tags {
         Tags::column(Prim::U8(Arc::new(tags.iter().map(|&t| t as u8).collect())), offsets)
     }
 
-    /// the single tag every row carries, if there is one — the O(1) uniformity test.
-    pub(crate) fn const_tag(&self) -> Option<usize> {
-        match self {
-            Tags::Const(t, _) => Some(*t),
-            Tags::Column(..) => None,
-        }
-    }
-
     /// the one tag a discriminant column carries throughout, if any (an empty column carries none:
     /// `Const` names a lane, and no lane is named by no rows — `len` 0 compares equal either way).
     fn uniform(tags: &Prim) -> Option<usize> {
@@ -317,12 +254,6 @@ impl std::hash::Hash for Tags {
 /// `u8` (an integer from 0 to 255: bytes, masks, tags), `i64` (an integer, two's complement) and a
 /// float's total-order key (`u64`).
 pub(crate) trait Elem: Copy + Ord + Default + std::fmt::Debug {
-    /// the storage width in bits.
-    const BITS: u32;
-    /// an unsigned key in the element's order: the sort radixes these, and packs them.
-    fn key(self) -> u64;
-    /// the element whose key is `k`.
-    fn from_key(k: u64) -> Self;
     /// the element's 64-bit word: an integer's two's complement, a float's key. Positions, tags
     /// and hashes read this, so a byte 5 and an `i64` 5 read alike.
     fn word(self) -> u64;
@@ -331,21 +262,12 @@ pub(crate) trait Elem: Copy + Ord + Default + std::fmt::Debug {
 const SIGN: u64 = 1 << 63;
 
 impl Elem for u8 {
-    const BITS: u32 = 8;
-    #[inline] fn key(self) -> u64 { self as u64 }
-    #[inline] fn from_key(k: u64) -> Self { k as u8 }
     #[inline] fn word(self) -> u64 { self as u64 }
 }
 impl Elem for i64 {
-    const BITS: u32 = 64;
-    #[inline] fn key(self) -> u64 { (self as u64) ^ SIGN }
-    #[inline] fn from_key(k: u64) -> Self { (k ^ SIGN) as i64 }
     #[inline] fn word(self) -> u64 { self as u64 }
 }
 impl Elem for u64 {
-    const BITS: u32 = 64;
-    #[inline] fn key(self) -> u64 { self }
-    #[inline] fn from_key(k: u64) -> Self { k }
     #[inline] fn word(self) -> u64 { self }
 }
 
@@ -356,27 +278,10 @@ pub(crate) fn f64_key(f: f64) -> u64 {
     if b >> 63 == 1 { !b } else { b ^ SIGN }
 }
 
-/// A computed float result as an order key. NaNs lose their sign and payload; input data
-/// uses `f64_key` directly and keeps every bit.
-pub(crate) fn f64_result_key(f: f64) -> u64 {
-    f64_key(if f.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { f })
-}
-
 /// The float a [`Leaf::F64Keys`] word holds: corgi's own decoding, for a caller that reads
 /// the keys without copying them.
 pub fn f64_of_key(k: u64) -> f64 {
     f64::from_bits(if k >> 63 == 1 { k ^ SIGN } else { !k })
-}
-
-/// the `u64` words as the `i64`s whose two's complement they are, in the same buffer: the two
-/// types share a size and alignment, so collecting the converted iterator reuses its allocation.
-pub(crate) fn i64s_of_words(xs: Vec<u64>) -> Vec<i64> {
-    xs.into_iter().map(|x| x as i64).collect()
-}
-
-/// the `i64`s as their two's complement words, in the same buffer.
-pub(crate) fn words_of_i64s(xs: Vec<i64>) -> Vec<u64> {
-    xs.into_iter().map(|x| x as u64).collect()
 }
 
 /// a one-row constant an immediate op carries: an integer, or a float as its total-order key
@@ -396,18 +301,6 @@ impl Scalar {
             Prim::F64(v) => Scalar::Float(v[i]),
         }
     }
-    /// the constant as an element of a leaf of its kind (a byte one only when it fits a byte):
-    /// its key read back at that storage.
-    pub(crate) fn elem<T: Elem>(self) -> T {
-        T::from_key(match self {
-            Scalar::Int(x) => x.key(),
-            Scalar::Float(k) => k,
-        })
-    }
-    /// does this constant agree in kind with the leaf (an integer for an integer, a float for a float)?
-    pub(crate) fn kind_of(&self, p: &Prim) -> bool {
-        matches!((self, p), (Scalar::Int(_), Prim::U8(_) | Prim::I64(_)) | (Scalar::Float(_), Prim::F64(_)))
-    }
 }
 
 /// a leaf column: one storage per variant, each a naturally aligned `Vec` behind an `Arc` (leaves
@@ -426,114 +319,6 @@ macro_rules! prim {
                 match self { $( Prim::$V(v) => v.len(), )+ }
             }
 
-            /// row by row, this leaf's row (by `ab`) and then `other`'s (by `bb`), and where each
-            /// row now ends. Both at one storage.
-            pub(crate) fn append_rows(&self, ab: &Bounds, other: &Prim, bb: &Bounds) -> (Prim, Vec<usize>) {
-                match (self, other) {
-                    $( (Prim::$V(a), Prim::$V(b)) => {
-                        let mut out = Vec::with_capacity(a.len() + b.len());
-                        let mut ends = Vec::with_capacity(ab.len());
-                        let (mut sa, mut sb) = (0, 0);
-                        for (ea, eb) in ab.ends().zip(bb.ends()) {
-                            out.extend_from_slice(&a[sa..ea]);
-                            out.extend_from_slice(&b[sb..eb]);
-                            ends.push(out.len());
-                            (sa, sb) = (ea, eb);
-                        }
-                        (Prim::$V(Arc::new(out)), ends)
-                    } )+
-                    _ => unreachable!("append_rows: one storage"),
-                }
-            }
-
-            /// row by row, each part's row in turn (by its bounds), and the rows' bounds:
-            /// [`Prim::append_rows`] for any number of parts, all at this leaf's storage. Parts of
-            /// one width per row (each an enlisted column, as a list of computed values is) make
-            /// rows of one width, read and written with no bounds per row.
-            pub(crate) fn append_rows_n(&self, parts: &[(&Bounds, &Prim)]) -> (Prim, Bounds) {
-                match self {
-                    $( Prim::$V(_) => {
-                        let vals: Vec<&[$t]> = parts
-                            .iter()
-                            .map(|(_, p)| match p {
-                                Prim::$V(v) => &v[..],
-                                _ => unreachable!("append_rows_n: one storage"),
-                            })
-                            .collect();
-                        let rows = parts[0].0.len();
-                        let mut out = Vec::with_capacity(vals.iter().map(|v| v.len()).sum());
-                        if let Some(widths) = parts.iter().map(|(b, _)| b.strided()).collect::<Option<Vec<usize>>>() {
-                            for r in 0..rows {
-                                for (v, &k) in vals.iter().zip(&widths) {
-                                    match k {
-                                        1 => out.push(v[r]),
-                                        k => out.extend_from_slice(&v[r * k..(r + 1) * k]),
-                                    }
-                                }
-                            }
-                            return (Prim::$V(Arc::new(out)), Bounds::Stride(widths.iter().sum(), rows));
-                        }
-                        let mut ends = Vec::with_capacity(rows);
-                        let mut starts = vec![0; parts.len()];
-                        for r in 0..rows {
-                            for (k, (b, _)) in parts.iter().enumerate() {
-                                let e = b.end(r);
-                                out.extend_from_slice(&vals[k][starts[k]..e]);
-                                starts[k] = e;
-                            }
-                            ends.push(out.len());
-                        }
-                        (Prim::$V(Arc::new(out)), ends.into())
-                    } )+
-                }
-            }
-
-            /// the elements of each span `(t, s, e)`, elements `s..e` of `srcs[t]`, in turn, each
-            /// copied whole. Integer sources at different storages give an `i64` result, each copied
-            /// element widened as it is written ([`Prim::copy_spans_wide`]), so the cost is the
-            /// elements copied and not the sources' lengths.
-            pub(crate) fn copy_spans(srcs: &[&Prim], spans: &[(usize, usize, usize)]) -> Prim {
-                if srcs.iter().any(|s| s.bits() != srcs[0].bits()) {
-                    return Prim::copy_spans_wide(srcs, spans);
-                }
-                match srcs[0] {
-                    $( Prim::$V(_) => {
-                        let vs: Vec<&[$t]> = srcs.iter().map(|p| match p {
-                            Prim::$V(v) => &v[..],
-                            _ => unreachable!("copy_spans: one storage"),
-                        }).collect();
-                        let mut out = Vec::with_capacity(spans.iter().map(|&(_, s, e)| e - s).sum());
-                        for &(t, s, e) in spans {
-                            out.extend_from_slice(&vs[t][s..e]);
-                        }
-                        Prim::$V(Arc::new(out))
-                    } )+
-                }
-            }
-
-            /// for each `i` in `idx`, the block of `k` rows starting at `i * k`.
-            pub(crate) fn gather_blocks(&self, idx: &[usize], k: usize) -> Prim {
-                match self {
-                    $( Prim::$V(v) => {
-                        let mut out = Vec::with_capacity(idx.len() * k);
-                        for &i in idx {
-                            out.extend(v[i * k..(i + 1) * k].iter().copied());
-                        }
-                        Prim::$V(Arc::new(out))
-                    } )+
-                }
-            }
-
-            /// keep the first `n` rows.
-            pub(crate) fn truncate(&mut self, n: usize) {
-                match self { $( Prim::$V(v) => truncate_arc(v, n), )+ }
-            }
-
-            /// the storage width in bits.
-            pub(crate) fn bits(&self) -> u32 {
-                match self { $( Prim::$V(_) => <$t as Elem>::BITS, )+ }
-            }
-
             /// row `i` as a `usize`, read in place — how a small-int column (a `Sum`'s
             /// discriminant) is read. There is deliberately no whole-column `Vec<usize>` decode:
             /// producing one to look at some of a column made a scalar comparison O(column).
@@ -547,321 +332,6 @@ macro_rules! prim {
             #[inline]
             pub(crate) fn word_at(&self, i: usize) -> u64 {
                 match self { $( Prim::$V(v) => v[i].word(), )+ }
-            }
-
-            /// row `i`'s order key (see [`Elem::key`]).
-            #[inline]
-            pub(crate) fn key_at(&self, i: usize) -> u64 {
-                match self { $( Prim::$V(v) => v[i].key(), )+ }
-            }
-
-            /// `n` copies of row `i` — the leaf case of a constant column ([`crate::engine::fill`]).
-            /// One fill, no index column: the broadcast a `gather` at a constant index amounts to.
-            pub(crate) fn repeat(&self, i: usize, n: usize) -> Prim {
-                match self {
-                    $( Prim::$V(v) => Prim::$V(Arc::new(
-                        if n == 0 { Vec::new() } else { vec![v[i]; n] }
-                    )), )+
-                }
-            }
-
-            /// row `j` of the result is row `idx[j]` of `self`.
-            pub(crate) fn gather(&self, idx: &[usize]) -> Prim {
-                match self {
-                    $( Prim::$V(v) => Prim::$V(Arc::new(idx.iter().map(|&i| v[i]).collect())), )+
-                }
-            }
-
-            /// the rows whose mask element is nonzero, in order, in one pass with no branch on the
-            /// mask: every row is written to the next free slot, and the slot is kept only if the
-            /// mask says so. The buffer has room for every row (plus the one slot written past the
-            /// last kept row); a sparse mask touches only its front, so the rest costs no memory.
-            pub(crate) fn compress(&self, mask: &[u8]) -> Prim {
-                match self {
-                    $( Prim::$V(v) => {
-                        let mut out = vec![<$t>::default(); v.len() + 1];
-                        let mut len = 0;
-                        for (&x, &b) in v.iter().zip(mask) {
-                            out[len] = x;
-                            len += (b != 0) as usize;
-                        }
-                        out.truncate(len);
-                        Prim::$V(Arc::new(out))
-                    } )+
-                }
-            }
-
-            /// the inverse of [`Prim::gather_lanes`]: row `i` written to lane `tags[i]`, at position
-            /// `off[i]` there, lane `t` holding `sizes[t]` rows. One pass, every row read in order.
-            pub(crate) fn partition<T: Copy>(&self, tags: &[T], off: &[usize], sizes: &[usize]) -> Vec<Prim>
-            where
-                usize: From<T>,
-            {
-                match self {
-                    $( Prim::$V(v) => {
-                        let mut lanes: Vec<Vec<$t>> = sizes.iter().map(|&n| vec![<$t>::default(); n]).collect();
-                        for ((&x, &t), &o) in v.iter().zip(tags).zip(off) {
-                            lanes[usize::from(t)][o] = x;
-                        }
-                        lanes.into_iter().map(|l| Prim::$V(Arc::new(l))).collect()
-                    } )+
-                }
-            }
-
-            /// `gather` with every position past the leaf reading zero (zero bits).
-            pub(crate) fn gather_or_zero(&self, idx: &[usize]) -> Prim {
-                match self {
-                    $( Prim::$V(v) => Prim::$V(Arc::new(idx.iter().map(|&i| v.get(i).copied().unwrap_or_default()).collect())), )+
-                }
-            }
-
-            /// multi-source gather: result row `k` is element `off[k]` of source `srcs[tags[k]]`. The
-            /// leaf of [`crate::engine::gather_lanes`]; `gather` is the 1-source case. The tags may
-            /// be a `Sum`'s own `u8` discriminants, read in place, or any `usize` column. Integer
-            /// sources at different storages give an `i64` result, each gathered element widened as
-            /// it is read ([`Prim::gather_lanes_wide`]), so the cost is the rows gathered and not
-            /// the sources' lengths.
-            pub(crate) fn gather_lanes<T: Copy>(srcs: &[&Prim], tags: &[T], off: &[usize]) -> Prim
-            where
-                usize: From<T>,
-            {
-                if srcs.iter().any(|s| s.bits() != srcs[0].bits()) {
-                    return Prim::gather_lanes_wide(srcs, tags, off);
-                }
-                match srcs[0] {
-                    $( Prim::$V(_) => {
-                        let cols: Vec<&[$t]> = srcs.iter().map(|s| match s {
-                            Prim::$V(v) => v.as_slice(),
-                            _ => panic!("gather_lanes: an integer meets a float"),
-                        }).collect();
-                        Prim::$V(Arc::new(tags.iter().zip(off).map(|(&t, &o)| cols[usize::from(t)][o]).collect()))
-                    } )+
-                }
-            }
-
-            /// the rows `index[..]` as order keys, appended to `out` — the one indirect read the
-            /// indexed sort makes; every pass after it is sequential.
-            pub(crate) fn pull_keys(&self, index: &[usize], out: &mut Vec<u64>) {
-                match self { $( Prim::$V(v) => out.extend(index.iter().map(|&i| v[i].key())), )+ }
-            }
-
-            /// a leaf of this storage holding the elements whose keys are `keys`: the sorted keys
-            /// are the sorted column.
-            pub(crate) fn like_keys(&self, keys: &[u64]) -> Prim {
-                self.like_keys_iter(keys.iter().copied())
-            }
-
-            /// `keys[q] = (keys[q] << width) | key(self[index[q]])`: this leaf's rows packed below
-            /// the keys already there, at the leaf's storage width.
-            pub(crate) fn pack_keys(&self, index: &[usize], keys: &mut [u64]) {
-                match self {
-                    $( Prim::$V(v) => {
-                        let bits = <$t as Elem>::BITS;
-                        for (k, &i) in keys.iter_mut().zip(index) { *k = k.checked_shl(bits).unwrap_or(0) | v[i].key(); }
-                    } )+
-                }
-            }
-
-            /// a leaf of this storage holding the elements whose keys `it` yields.
-            pub(crate) fn like_keys_iter(&self, it: impl Iterator<Item = u64>) -> Prim {
-                match self { $( Prim::$V(_) => Prim::$V(Arc::new(it.map(<$t>::from_key).collect())), )+ }
-            }
-
-            /// stable per-element hash: each element's word (an integer's two's complement, a
-            /// float's key) mixed by the splitmix64 finalizer. The leaf of [`crate::hash::hash`]. An
-            /// integer hashes by its value, so a byte 5 and an `i64` 5 hash alike.
-            pub(crate) fn hashes(&self) -> Vec<u64> {
-                match self {
-                    $( Prim::$V(v) => v.iter().map(|&x| crate::hash::mix64(x.word())).collect(), )+
-                }
-            }
-
-            /// Fold leaf hashes into an existing structural accumulator without materializing
-            /// a temporary hash column. The leaf encoding and hash are identical to `hashes`.
-            pub(crate) fn fold_hashes(&self, acc: &mut [u64], mut fold: impl FnMut(u64, u64) -> u64) {
-                match self {
-                    $( Prim::$V(v) => {
-                        for (a, &x) in acc.iter_mut().zip(v.iter()) {
-                            *a = fold(*a, crate::hash::mix64(x.word()));
-                        }
-                    } )+
-                }
-            }
-
-            /// append same-storage leaves end to end. Test-only: the leaf of `engine::concat`, the
-            /// `gather_lanes` reference oracle (no production path concatenates leaves).
-            #[cfg(test)]
-            pub(crate) fn concat(parts: &[&Prim]) -> Prim {
-                if parts.iter().any(|s| s.bits() != parts[0].bits()) {
-                    let wide: Vec<Prim> = parts.iter().map(|s| s.widen()).collect();
-                    return Prim::concat(&wide.iter().collect::<Vec<_>>());
-                }
-                match parts[0] {
-                    $( Prim::$V(_) => {
-                        let mut o = Vec::new();
-                        for &p in parts {
-                            match p {
-                                Prim::$V(x) => o.extend_from_slice(x),
-                                _ => panic!("concat: an integer meets a float"),
-                            }
-                        }
-                        Prim::$V(Arc::new(o))
-                    } )+
-                }
-            }
-        }
-
-        /// the pairwise kernels: each brings its two leaves to one storage ([`Prim::meet`]) and then
-        /// runs one loop per storage.
-        impl Prim {
-            /// lane-wise min (`take_max=false`) or max (`true`) of two columns, by value — an order
-            /// op, hence `cmp`'s, not arithmetic's. CONSUMES both operands and writes in place into
-            /// whichever is uniquely owned (the opportunistic reuse of arithmetic's `bin_into`);
-            /// only when both are shared do we allocate.
-            pub(crate) fn lane_pick(self, other: Prim, take_max: bool) -> Prim {
-                let (a, b) = Prim::meet(self, other);
-                match (a, b) {
-                    $( (Prim::$V(mut a), Prim::$V(mut b)) => {
-                        let pick = |x: $t, y: $t| if take_max { x.max(y) } else { x.min(y) };
-                        Prim::$V(if let Some(dst) = Arc::get_mut(&mut a) {
-                            for (x, &y) in dst.iter_mut().zip(b.iter()) { *x = pick(*x, y); }
-                            a
-                        } else if let Some(dst) = Arc::get_mut(&mut b) {
-                            for (&x, y) in a.iter().zip(dst.iter_mut()) { *y = pick(x, *y); }
-                            b
-                        } else {
-                            Arc::new(a.iter().zip(b.iter()).map(|(&x, &y)| pick(x, y)).collect())
-                        })
-                    } )+
-                    _ => unreachable!("meet brings both to one storage"),
-                }
-            }
-
-            /// lane-wise blend of two columns by a selector: `out[i]` is `self[i]` where `pick[i]`
-            /// is nonzero, else `other[i]`. It moves elements and never interprets them, and is
-            /// BRANCHLESS: the lane body is an unconditional select, so it vectorizes. The leaf of
-            /// [`crate::engine::blend`]. CONSUMES both and writes into whichever is uniquely owned.
-            pub(crate) fn blend(self, other: Prim, pick: &[u8]) -> Prim {
-                let (a, b) = Prim::meet(self, other);
-                match (a, b) {
-                    $( (Prim::$V(mut a), Prim::$V(mut b)) => {
-                        Prim::$V(if let Some(dst) = Arc::get_mut(&mut a) {
-                            for (x, (&y, &m)) in dst.iter_mut().zip(b.iter().zip(pick)) {
-                                *x = if m != 0 { *x } else { y };
-                            }
-                            a
-                        } else if let Some(dst) = Arc::get_mut(&mut b) {
-                            for (y, (&x, &m)) in dst.iter_mut().zip(a.iter().zip(pick)) {
-                                *y = if m != 0 { x } else { *y };
-                            }
-                            b
-                        } else {
-                            Arc::new(a.iter().zip(b.iter()).zip(pick)
-                                .map(|((&x, &y), &m)| if m != 0 { x } else { y }).collect())
-                        })
-                    } )+
-                    _ => unreachable!("meet brings both to one storage"),
-                }
-            }
-
-            /// structural order of paired records: `out[k]` = sign of `self[ia[k]]` vs `other[ib[k]]`
-            /// (`-1`/`0`/`+1`, as `Ordering as i8`). Reads through the indices, so gather-bound and
-            /// scalar on NEON; the dense column-vs-column compare is [`Prim::rel`].
-            pub(crate) fn cmp_idx(&self, ia: &[usize], ib: &[usize], other: &Prim) -> Vec<i8> {
-                match (self, other) {
-                    $( (Prim::$V(a), Prim::$V(b)) =>
-                        ia.iter().zip(ib).map(|(&i, &j)| (a[i] > b[j]) as i8 - (a[i] < b[j]) as i8).collect(), )+
-                    (Prim::U8(a), Prim::I64(b)) => ia.iter().zip(ib)
-                        .map(|(&i, &j)| (a[i] as i64).cmp(&b[j]) as i8).collect(),
-                    (Prim::I64(a), Prim::U8(b)) => ia.iter().zip(ib)
-                        .map(|(&i, &j)| a[i].cmp(&(b[j] as i64)) as i8).collect(),
-                    _ => panic!("cmp_idx: an integer meets a float"),
-                }
-            }
-
-            /// structural order of DENSE pairs: `out[k]` = sign of `self[k]` vs `other[k + skew]`,
-            /// for `n` pairs. The implicit-index leaf compare — `skew` 0 is the diagonal (row i vs
-            /// row i) and `skew` 1 the adjacent (row k vs row k+1). Both sides are read
-            /// sequentially, so this vectorizes where [`Prim::cmp_idx`] is two gathers per lane.
-            pub(crate) fn cmp_dense(&self, other: &Prim, n: usize, skew: usize) -> Vec<i8> {
-                match (self, other) {
-                    $( (Prim::$V(a), Prim::$V(b)) => (0..n)
-                        .map(|k| {
-                            let (x, y) = (a[k], b[k + skew]);
-                            (x > y) as i8 - (x < y) as i8
-                        })
-                        .collect(), )+
-                    (Prim::U8(a), Prim::I64(b)) => (0..n)
-                        .map(|k| (a[k] as i64).cmp(&b[k + skew]) as i8).collect(),
-                    (Prim::I64(a), Prim::U8(b)) => (0..n)
-                        .map(|k| a[k].cmp(&(b[k + skew] as i64)) as i8).collect(),
-                    _ => panic!("cmp_dense: an integer meets a float"),
-                }
-            }
-
-            /// lane-wise relational compare of two columns → a 0/1 byte mask. The three order-flags
-            /// arrive pre-resolved (`lt`/`eq`/`gt`), so the lane body is branchless and vectorizes.
-            pub(crate) fn rel(&self, other: &Prim, lt: bool, eq: bool, gt: bool) -> Vec<u8> {
-                let (a, b) = Prim::meet_ref(self, other);
-                match (&*a, &*b) {
-                    $( (Prim::$V(a), Prim::$V(b)) => a.iter().zip(b.iter())
-                        .map(|(x, y)| ((lt & (x < y)) | (eq & (x == y)) | (gt & (x > y))) as u8)
-                        .collect(), )+
-                    _ => unreachable!("meet brings both to one storage"),
-                }
-            }
-        }
-
-        /// the immediate kernels: a leaf against a constant of its kind. A byte leaf whose constant
-        /// is not a byte works at `i64`.
-        impl Prim {
-            /// `rel` against the constant `c`: the mask of rows whose comparison with `c` lands in
-            /// the chosen order flags.
-            pub(crate) fn rel_imm(&self, c: Scalar, lt: bool, eq: bool, gt: bool) -> Vec<u8> {
-                if let (Prim::U8(_), Scalar::Int(x)) = (self, c) {
-                    if !(0..=255).contains(&x) {
-                        return self.widen().rel_imm(c, lt, eq, gt);
-                    }
-                }
-                match self {
-                    // one loop per predicate: a single compare per lane, where folding the three
-                    // order flags into the body measured ~20% slower on a `gt` filter.
-                    $( Prim::$V(a) => {
-                        let y: $t = c.elem();
-                        match (lt, eq, gt) {
-                            (true, false, false) => a.iter().map(|&x| (x < y) as u8).collect(),
-                            (true, true, false) => a.iter().map(|&x| (x <= y) as u8).collect(),
-                            (false, true, false) => a.iter().map(|&x| (x == y) as u8).collect(),
-                            (true, false, true) => a.iter().map(|&x| (x != y) as u8).collect(),
-                            (false, false, true) => a.iter().map(|&x| (x > y) as u8).collect(),
-                            (false, true, true) => a.iter().map(|&x| (x >= y) as u8).collect(),
-                            // no flag or every flag: the predicate is constant
-                            (all, _, _) => vec![all as u8; a.len()],
-                        }
-                    } )+
-                }
-            }
-
-            /// lane-wise min (or max, with `take_max`) against the constant `c`; in place when
-            /// uniquely owned.
-            pub(crate) fn pick_imm(self, c: Scalar, take_max: bool) -> Prim {
-                if let (Prim::U8(_), Scalar::Int(x)) = (&self, c) {
-                    if !(0..=255).contains(&x) {
-                        return self.widen().pick_imm(c, take_max);
-                    }
-                }
-                match self {
-                    $( Prim::$V(mut a) => {
-                        let c: $t = c.elem();
-                        let pick = |x: $t| if take_max { x.max(c) } else { x.min(c) };
-                        Prim::$V(if let Some(dst) = Arc::get_mut(&mut a) {
-                            for x in dst.iter_mut() { *x = pick(*x); }
-                            a
-                        } else {
-                            Arc::new(a.iter().map(|&x| pick(x)).collect())
-                        })
-                    } )+
-                }
             }
         }
     };
@@ -879,86 +349,10 @@ impl Prim {
         !matches!(self, Prim::F64(_))
     }
 
-    /// the leaf with integers at `i64`: a byte leaf widens (one pass), any other is itself.
-    pub(crate) fn widen(&self) -> Prim {
-        match self {
-            Prim::U8(v) => Prim::I64(Arc::new(v.iter().map(|&x| x as i64).collect())),
-            other => other.clone(),
-        }
-    }
-
-    /// [`Prim::gather_lanes`] over integer sources at more than one storage: the result is at
-    /// `i64`, and each element is widened as it is read. Widening the sources first instead cost
-    /// a pass over every byte source, however few of its rows the gather took.
-    fn gather_lanes_wide<T: Copy>(srcs: &[&Prim], tags: &[T], off: &[usize]) -> Prim
-    where
-        usize: From<T>,
-    {
-        let cols: Vec<Ints> = srcs.iter().map(|s| Ints::of(s, "gather_lanes")).collect();
-        Prim::I64(Arc::new(tags.iter().zip(off).map(|(&t, &o)| cols[usize::from(t)].at(o)).collect()))
-    }
-
-    /// [`Prim::copy_spans`] over integer sources at more than one storage: the result is at
-    /// `i64`, and each copied element is widened as it is written, so a source is read only
-    /// where a span takes from it.
-    fn copy_spans_wide(srcs: &[&Prim], spans: &[(usize, usize, usize)]) -> Prim {
-        let cols: Vec<Ints> = srcs.iter().map(|s| Ints::of(s, "copy_spans")).collect();
-        let mut out = Vec::with_capacity(spans.iter().map(|&(_, s, e)| e - s).sum());
-        for &(t, s, e) in spans {
-            match cols[t] {
-                Ints::U8(v) => out.extend(v[s..e].iter().map(|&x| x as i64)),
-                Ints::I64(v) => out.extend_from_slice(&v[s..e]),
-            }
-        }
-        Prim::I64(Arc::new(out))
-    }
-
-    /// two leaves at one storage, to be combined lane by lane: two integer leaves at different
-    /// storages meet at `i64`. A leaf already there is returned as it was. An integer and a float
-    /// never meet; the typer keeps them apart, so meeting them is a bug.
-    pub(crate) fn meet(a: Prim, b: Prim) -> (Prim, Prim) {
-        assert_eq!(a.is_int(), b.is_int(), "an integer leaf meets a float leaf");
-        if a.bits() == b.bits() {
-            (a, b)
-        } else {
-            (a.widen(), b.widen())
-        }
-    }
-
-    /// [`Prim::meet`], borrowing where nothing needs to widen.
-    pub(crate) fn meet_ref<'a>(a: &'a Prim, b: &'a Prim) -> (std::borrow::Cow<'a, Prim>, std::borrow::Cow<'a, Prim>) {
-        use std::borrow::Cow;
-        assert_eq!(a.is_int(), b.is_int(), "an integer leaf meets a float leaf");
-        if a.bits() == b.bits() {
-            (Cow::Borrowed(a), Cow::Borrowed(b))
-        } else {
-            (Cow::Owned(a.widen()), Cow::Owned(b.widen()))
-        }
-    }
-
     /// an empty (zero-row) leaf: an integer one is `i64`, a float one is `F64`. Used to fill the
     /// unselected variants of an `Inject`.
     pub(crate) fn empty(int: bool) -> Prim {
         if int { Prim::I64(Arc::new(Vec::new())) } else { Prim::F64(Arc::new(Vec::new())) }
-    }
-
-    /// A leaf whose positions are the owned `idx` (each a word: a negative position is past every
-    /// row). An `i64` haystack rewrites that buffer in place into the result; other storages
-    /// allocate their own. The raw caller deliberately materializes even an identity gather
-    /// rather than adding an identity-detection scan to its single indexing pass. An index past
-    /// the leaf reads zero. (A clamped read and a select, with no branch, measured 10–18% slower
-    /// on pointer chasing than this bounds test, whose branch is predicted when indices are in
-    /// range.)
-    pub(crate) fn gather_words_owned(&self, mut idx: Vec<u64>) -> Prim {
-        if let Prim::I64(v) = self {
-            for x in idx.iter_mut() {
-                *x = v.get(*x as usize).copied().unwrap_or(0) as u64;
-            }
-            Prim::I64(Arc::new(i64s_of_words(idx)))
-        } else {
-            let idx: Vec<usize> = idx.into_iter().map(|i| usize::try_from(i).unwrap_or(usize::MAX)).collect();
-            self.gather_or_zero(&idx)
-        }
     }
 
     fn show(&self) -> String {
@@ -1083,74 +477,6 @@ impl Value {
     }
 
     pub fn is_empty(&self) -> bool { self.len() == 0 }
-
-    /// Whether every row has the same payload-free value.
-    pub(crate) fn unit_only(&self) -> bool {
-        match self {
-            Value::Unit(_) => true,
-            Value::Prod(fields) => fields.iter().all(Value::unit_only),
-            _ => false,
-        }
-    }
-
-    /// Whether two values have the same product structure and only `Unit` leaves.
-    pub(crate) fn same_unit_only_shape(&self, other: &Value) -> bool {
-        match (self, other) {
-            (Value::Unit(_), Value::Unit(_)) => true,
-            (Value::Prod(left), Value::Prod(right)) => {
-                left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.same_unit_only_shape(r))
-            }
-            _ => false,
-        }
-    }
-
-    /// keep the first `n` rows, through every shape. A prefix of rows is a prefix of each witness
-    /// column (a list's ends, a sum's tags and offsets), so nothing is rebased: each buffer is cut
-    /// where it is when uniquely held, and copied up to the cut when shared. A sum's lanes keep
-    /// their rows among the first `n`, which are counted from the rows cut off.
-    pub(crate) fn truncate(&mut self, n: usize) {
-        match self {
-            Value::Prim(p) => p.truncate(n),
-            Value::Prod(fields) => fields.iter_mut().for_each(|f| f.truncate(n)),
-            Value::Unit(rows) => *rows = n,
-            Value::Ref(_, rows) => truncate_arc(rows, n),
-            Value::List(bounds, vals) => {
-                let end = if n == 0 { 0 } else { bounds.end(n - 1) };
-                match bounds {
-                    Bounds::Offsets(ends) => truncate_arc(ends, n),
-                    Bounds::Stride(_, rows) => *rows = n,
-                }
-                vals.truncate(end);
-            }
-            Value::Sum(tags, lanes) => {
-                let mut keep: Vec<usize> = lanes.iter().map(Value::len).collect();
-                match tags {
-                    Tags::Const(t, rows) => {
-                        keep[*t] = n;
-                        *rows = n;
-                    }
-                    Tags::Column(ts, offsets) => {
-                        for i in n..ts.len() {
-                            keep[ts.usize_at(i)] -= 1;
-                        }
-                        ts.truncate(n);
-                        truncate_arc(offsets, n);
-                    }
-                }
-                for (lane, k) in lanes.iter_mut().zip(keep) {
-                    lane.truncate(k);
-                }
-            }
-        }
-    }
-}
-
-/// keep the first `n` entries: in place when uniquely held, else a copy of them.
-fn truncate_arc<T: Clone>(v: &mut Arc<Vec<T>>, n: usize) {
-    match Arc::get_mut(v) {
-        Some(owned) => owned.truncate(n),
-        None => *v = Arc::new(v[..n.min(v.len())].to_vec()),
-    }
 }
 
 /// a `Sum` taken apart: its lane assignment and its lanes.
@@ -1171,17 +497,6 @@ fn wrong(who: &str, wanted: &str, got: &Value, fits: fn(&Value) -> bool) -> Stri
 // the typer reports (an op's eval is `shape_of` when run on zero rows). `into_*` consume `self` and
 // move the buffers out.
 impl Value {
-    pub(crate) fn into_pair(self, who: &str) -> Result<(Value, Value), String> {
-        match self {
-            Value::Prod(mut cols) if cols.len() == 2 => {
-                let b = cols.pop().unwrap();
-                let a = cols.pop().unwrap();
-                Ok((a, b))
-            }
-            other => Err(wrong(who, "a pair", &other, |v| matches!(v, Value::Prod(c) if c.len() == 2))),
-        }
-    }
-
     pub fn into_prod(self, who: &str) -> Result<Vec<Value>, String> {
         match self {
             Value::Prod(cols) => Ok(cols),
@@ -1193,20 +508,6 @@ impl Value {
         match self {
             Value::List(bounds, vals) => Ok((bounds, *vals)),
             other => Err(wrong(who, "a list", &other, |v| matches!(v, Value::List(..)))),
-        }
-    }
-
-    /// a haystack's rows over its payload: a `List` (partition) or a `Ref` (rows of the shared
-    /// list, by number), for the readers that address rows through `span(i)` and never need the
-    /// payload to be exactly the rows. Borrowed: every reader only indexes the payload.
-    pub(crate) fn rows_of(&self, who: &str) -> Result<(Rows<'_>, &Value), String> {
-        match self {
-            Value::List(bounds, vals) => Ok((Rows::Part(bounds), vals)),
-            Value::Ref(list, rows) => {
-                let (bounds, vals) = referenced(list);
-                Ok((Rows::Named(bounds, rows), vals))
-            }
-            other => Err(wrong(who, "a list (or a referenced list)", other, |v| matches!(v, Value::List(..) | Value::Ref(..)))),
         }
     }
 
@@ -1243,43 +544,11 @@ impl Value {
         }
     }
 
-    /// [`Value::as_words`], owned: the `i64` buffer itself when uniquely held.
-    pub(crate) fn into_words(self, who: &str) -> Result<Vec<u64>, String> {
-        Ok(words_of_i64s(self.into_i64(who)?))
-    }
-
-    /// an integer leaf as a mask: a byte per row, nonzero where the row is. A byte leaf (what
-    /// every comparison writes) is borrowed as it is.
-    pub(crate) fn as_mask(&self, who: &str) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-        use std::borrow::Cow;
-        match self {
-            Value::Prim(Prim::U8(xs)) => Ok(Cow::Borrowed(&xs[..])),
-            Value::Prim(Prim::I64(xs)) => Ok(Cow::Owned(xs.iter().map(|&x| (x != 0) as u8).collect())),
-            other => Err(wrong(who, "an Int mask", other, |v| matches!(v, Value::Prim(p) if p.is_int()))),
-        }
-    }
-
-    /// borrow a byte leaf — text, which is a list of integers held as bytes. Crate-private: a host
-    /// reads integers by shape (`as_i64`), never by storage.
-    pub(crate) fn as_u8(&self, who: &str) -> Result<&[u8], String> {
-        match self {
-            Value::Prim(Prim::U8(xs)) => Ok(&xs[..]),
-            other => Err(wrong(who, "Int bytes", other, |v| matches!(v, Value::Prim(Prim::U8(_))))),
-        }
-    }
-
     /// a float leaf's values.
     pub fn as_f64(&self, who: &str) -> Result<Vec<f64>, String> {
         match self {
             Value::Prim(Prim::F64(ks)) => Ok(ks.iter().map(|&k| f64_of_key(k)).collect()),
             other => Err(wrong(who, "Float", other, |v| matches!(v, Value::Prim(Prim::F64(_))))),
-        }
-    }
-
-    pub(crate) fn into_prim(self, who: &str) -> Result<Prim, String> {
-        match self {
-            Value::Prim(p) => Ok(p),
-            other => Err(wrong(who, "a leaf", &other, |v| matches!(v, Value::Prim(_)))),
         }
     }
 }
@@ -1299,34 +568,6 @@ pub fn show(v: &Value) -> String {
             let mut h = crate::flat::heap::Heap::new();
             let x = crate::flat::bridge::view(&mut h, v);
             format!("Ref <{}>", show(&crate::flat::bridge::to_corgi(&mut h, &x)))
-        }
-    }
-}
-
-/// an integer leaf read in place at `i64`, whatever its storage: how a gather over leaves at
-/// different storages reads only the rows it takes.
-#[derive(Clone, Copy)]
-enum Ints<'a> {
-    U8(&'a [u8]),
-    I64(&'a [i64]),
-}
-
-impl<'a> Ints<'a> {
-    /// the leaf's integers; a float leaf here is a bug, as the typer keeps integers and floats apart.
-    fn of(p: &'a Prim, op: &str) -> Self {
-        match p {
-            Prim::U8(v) => Ints::U8(v),
-            Prim::I64(v) => Ints::I64(v),
-            Prim::F64(_) => panic!("{op}: an integer meets a float"),
-        }
-    }
-
-    /// element `i`, at `i64`.
-    #[inline]
-    fn at(self, i: usize) -> i64 {
-        match self {
-            Ints::U8(v) => v[i] as i64,
-            Ints::I64(v) => v[i],
         }
     }
 }

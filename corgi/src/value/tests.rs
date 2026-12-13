@@ -29,26 +29,6 @@ fn int_picks_the_narrowest_storage() {
     }
 }
 
-/// Two integer leaves at different storages meet at `i64`; one storage meets as it is.
-#[test]
-fn meet_widens_bytes() {
-    let (a, b) = Prim::meet(Prim::U8(Arc::new(vec![1, 2])), Prim::I64(Arc::new(vec![-1, 3])));
-    assert!(matches!((&a, &b), (Prim::I64(_), Prim::I64(_))));
-    assert_eq!(a, Prim::I64(Arc::new(vec![1, 2])));
-    let xs = Arc::new(vec![5u8]);
-    let (a, _) = Prim::meet(Prim::U8(xs.clone()), Prim::U8(Arc::new(vec![6])));
-    assert!(matches!(a, Prim::U8(v) if Arc::ptr_eq(&v, &xs)), "one storage meets without a copy");
-}
-
-/// The `i64` words a position reader sees are the integers' two's complement, in the same buffer.
-#[test]
-fn words_round_trip() {
-    let xs = vec![-1i64, 0, 5, i64::MIN];
-    let w = words_of_i64s(xs.clone());
-    assert_eq!(w, vec![u64::MAX, 0, 5, 1 << 63]);
-    assert_eq!(i64s_of_words(w), xs);
-}
-
 /// Cloning a list should share its partition, which can be as large as its payload.
 #[test]
 fn cloning_a_list_shares_its_partition() {
@@ -76,7 +56,6 @@ fn equality_is_by_partition_not_buffer() {
 #[test]
 fn one_tag_throughout_costs_no_columns() {
     let t = Tags::from_tags(vec![2, 2, 2, 2], 3);
-    assert_eq!(t.const_tag(), Some(2));
     assert!(matches!(t, Tags::Const(2, 4)));
     // ...and every row still reads back the same as the column form would answer.
     assert_eq!(t.tags_iter().collect::<Vec<_>>(), vec![2, 2, 2, 2]);
@@ -99,25 +78,4 @@ fn const_and_column_assignments_agree() {
     assert_eq!(h(&konst), h(&column));
     // a mixed assignment is not equal to either.
     assert_ne!(konst, Tags::from_tags(vec![1, 0, 1], 2));
-}
-
-/// A gather over integer leaves at different storages reads each source in place: the result is
-/// at `i64`, and holds each row as its source held it.
-#[test]
-fn gather_lanes_reads_mixed_storages_in_place() {
-    let (bytes, wide) = (Prim::U8(Arc::new(vec![1, 2, 255])), Prim::I64(Arc::new(vec![-1, 300])));
-    let (tags, off) = ([1usize, 0, 0, 1, 0], [1usize, 2, 0, 0, 1]);
-    let out = Prim::gather_lanes(&[&bytes, &wide], &tags, &off);
-    assert!(matches!(&out, Prim::I64(v) if **v == vec![300, 255, 1, -1, 2]));
-    let flipped = Prim::gather_lanes(&[&wide, &bytes], &[0usize, 1], &[0, 2]);
-    assert!(matches!(&flipped, Prim::I64(v) if **v == vec![-1, 255]));
-}
-
-/// Copying spans from integer leaves at different storages reads each source in place: the
-/// result is at `i64`, the spans in turn.
-#[test]
-fn copy_spans_reads_mixed_storages_in_place() {
-    let (bytes, wide) = (Prim::U8(Arc::new(vec![1, 2, 255])), Prim::I64(Arc::new(vec![-1, 300, 7])));
-    let out = Prim::copy_spans(&[&bytes, &wide], &[(1, 1, 3), (0, 0, 2), (0, 3, 3), (1, 0, 1)]);
-    assert!(matches!(&out, Prim::I64(v) if **v == vec![300, 7, 1, 2, -1]));
 }

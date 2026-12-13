@@ -3,13 +3,11 @@
 //! and every other node delegates to the vocabulary.
 
 use crate::ops::NumOp;
-use crate::shape::shape_of_value;
 use crate::shape::Shape;
 use crate::value::Value;
 
 /// An op vocabulary exposes its body graphs to structural passes.
 pub trait OpLike: Sized {
-    fn eval(&self, input: Value) -> Result<Value, String>;
     fn children(&self) -> Vec<&Graph<Self>> {
         Vec::new()
     }
@@ -120,58 +118,6 @@ pub fn eval_graph(g: &Graph<NumOp>, arg: Value) -> Value {
 /// flat program run on zero rows, which builds headers and no columns.
 pub fn shape_of(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
     crate::flat::shape(g, input)
-}
-
-/// The reference evaluator, corgi's own: evaluate the graph on one argument, CONSUMING it. `Input`
-/// takes it, `Tuple` gathers its edges
-/// into a product (or unit at the input row count when empty), every op delegates to `O::eval`.
-///
-/// A node's value is MOVED to its last consumer and only cloned for earlier ones, so the final
-/// reader holds the sole `Arc` to each leaf — `into_*` can move the buffer out (refcount 1) and an
-/// op can `Arc::make_mut` in place. Taking `arg` by value extends that to the FIRST op: `Input`
-/// moves the argument in rather than cloning it, so a caller that hands off sole ownership pays no
-/// input copy. Backward edges (see [`Graph::check`]) make the per-node consumer count a single pass.
-pub fn reference_eval_graph<O: OpLike>(g: &Graph<O>, arg: Value) -> Value {
-    try_eval_graph(g, arg).unwrap_or_else(|e| panic!("eval_graph: {e}"))
-}
-
-/// [`reference_eval_graph`] with the shape error surfaced: the form the typer and body-bearing ops use.
-pub(crate) fn try_eval_graph<O: OpLike>(g: &Graph<O>, arg: Value) -> Result<Value, String> {
-    let mut uses = vec![0usize; g.nodes.len()];
-    for node in &g.nodes { for &i in &node.inputs { uses[i] += 1; } }
-    uses[g.output] += 1; // the returned value is a use too, so a consumer can't move it out first
-
-    // take node `i`'s value: move it out on its last use, else clone (a cheap `Arc` bump).
-    let take = |vals: &mut Vec<Option<Value>>, uses: &mut [usize], i: usize| -> Value {
-        uses[i] -= 1;
-        if uses[i] == 0 { vals[i].take().unwrap() }
-        else { vals[i].as_ref().unwrap().clone() }
-    };
-
-    let rows = arg.len();
-    let mut arg = Some(arg); // moved into the (single) `Input` node; `take` errors on a second one
-    let mut vals: Vec<Option<Value>> = Vec::with_capacity(g.nodes.len());
-    for node in &g.nodes {
-        let v = match &node.kind {
-            NodeKind::Input => arg.take().expect("graph has more than one Input node"),
-            NodeKind::Tuple if node.inputs.is_empty() => Value::Unit(rows),
-            NodeKind::Tuple => {
-                Value::Prod(node.inputs.iter().map(|&i| take(&mut vals, &mut uses, i)).collect())
-            }
-            NodeKind::Op(o) => o.eval(take(&mut vals, &mut uses, node.inputs[0]))?,
-        };
-        vals.push(Some(v));
-    }
-    Ok(vals[g.output].take().unwrap())
-}
-
-/// The reference typer, corgi's own: shape-check the graph given the input's shape: `eval` on a
-/// ZERO-ROW column of that shape. Every
-/// op is total on zero rows (no data-dependent work remains), reports a mismatched operand as an
-/// `Err`, and produces an output of the shape it would at any length — so the value's shape is the
-/// program's, and there is no second, type-level copy of the vocabulary to keep in step.
-pub fn reference_shape_of<O: OpLike>(g: &Graph<O>, input: &Shape) -> Result<Shape, String> {
-    try_eval_graph(g, Value::empty(input)).map(|v| shape_of_value(&v))
 }
 
 /// Return the logical shape of each node in graph order, including dead nodes.
