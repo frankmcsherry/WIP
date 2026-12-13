@@ -220,9 +220,9 @@ pub enum Op<L> {
 
     // ---- fused forms & producers -------------------------------------------------------------
     Lit(Value),     // a constant element, filled to the input's length (anchored)
-    Hash,           // X -> Int   stable content hash of each row (all 64 bits, read as an i64):
-                    //        structural, by value, one pass
-                    // (the boundary id function — see [`crate::hash`]). TOTAL over any shape.
+    Hash,           // X -> Int   content hash of each row (all 64 bits, read as an i64):
+                    //        structural, by value, one pass; equal within a build, not across versions
+                    // (the boundary id function — see flat's `Heap::hash_rows`). TOTAL over any shape.
     Filter,         // List<(Int-mask, X)> -> List<X>  keep the elements whose mask is nonzero, in one
                     // pass. Total by construction: a list of pairs can't disagree in length. (The
                     // kernel expansion is map(branch); unweave; field — see the law.)

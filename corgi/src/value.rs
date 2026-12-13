@@ -20,7 +20,10 @@ pub enum Value {
                                   // a column of REFERENCED LIST ROWS (`&[T]`): row `j` is row
                                   // rows[j] of the shared list. The arena and row numbers
                                   // are shared on clone. Flat reads them as a route and
-                                  // materializes the selected lists on return.
+                                  // materializes the selected lists on return. The explicit
+                                  // "by reference, not by value": a closure's `&ctx`, a `&str`
+                                  // into a shared text. Only a list row is unbounded, so only a
+                                  // list row is ever referenced.
 }
 
 /// how a `List`'s flattened `values` partition into rows. `Offsets` is the general end-offset-per-row
