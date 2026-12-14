@@ -18,7 +18,7 @@
 //! eye; 8 K rows (64 KB) is a control that proves dispatch is amortized — NOT a target. Run:
 //! `cargo bench --bench gaps`.
 
-mod kernels;
+use corgi::rows;
 
 use corgi::{Bounds,
     eval_graph, parse_ml, ArithOp, BinOp, Builder, Graph, NumOp,
@@ -715,14 +715,14 @@ fn family_arrange(n: usize, reps: u32) {
     let col = Value::i64(src.clone());
 
     let c = rust_t(reps, || {
-        black_box(kernels::sort_perm(black_box(&col)));
+        black_box(rows::sort_rows(black_box(&col), &[]).0);
     });
     let r = rust_t(reps, || {
         let s = black_box(&src);
         let mut perm: Vec<usize> = (0..s.len()).collect();
         // Cache each key once while `perm` is still in input order. Plain `sort_by_key` would reload
         // the large key column at every comparison and is not an honest argsort ceiling at DRAM scale.
-        perm.sort_by_cached_key(|&i| s[i]); // stable, matching sort_perm's contract
+        perm.sort_by_cached_key(|&i| s[i]); // stable, matching sort_rows' contract
         black_box(perm);
     });
     row(
@@ -744,7 +744,7 @@ fn family_arrange(n: usize, reps: u32) {
         for (i, &t) in tags.iter().enumerate() { lanes[t].push(payload[i]); }
         let col = Value::sum(tags.clone(), lanes.into_iter().map(Value::i64).collect());
         let c = rust_t(reps, || {
-            black_box(kernels::sort_perm(black_box(&col)));
+            black_box(rows::sort_rows(black_box(&col), &[]).0);
         });
         let r = rust_t(reps, || {
             let (tags, payload) = (black_box(&tags), black_box(&payload));
@@ -762,7 +762,7 @@ fn family_arrange(n: usize, reps: u32) {
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
         let col = Value::list(Bounds::offsets(ends.clone()), Value::i64(elems.clone()));
         let c = rust_t(reps, || {
-            black_box(kernels::sort_perm(black_box(&col)));
+            black_box(rows::sort_rows(black_box(&col), &[]).0);
         });
         let r = rust_t(reps, || {
             let (ends, elems) = (black_box(&ends), black_box(&elems));
@@ -787,7 +787,7 @@ fn family_arrange(n: usize, reps: u32) {
         let rows = n / 4;
         let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
-            black_box(kernels::sort_blocks(black_box(&segments), black_box(&col)));
+            black_box(rows::sort_rows(black_box(&col), black_box(&segments)));
         });
         let r = rust_t(reps, || {
             let (tags, payload) = (black_box(&tags), black_box(&payload));
@@ -809,7 +809,7 @@ fn family_arrange(n: usize, reps: u32) {
         let rows = n / 4;
         let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
-            black_box(kernels::sort_blocks(black_box(&segments), black_box(&col)));
+            black_box(rows::sort_rows(black_box(&col), black_box(&segments)));
         });
         let r = rust_t(reps, || {
             let (ends, elems) = (black_box(&ends), black_box(&elems));
@@ -829,8 +829,8 @@ fn family_arrange(n: usize, reps: u32) {
     let offsets: Vec<usize> = (0..n).map(|i| i >> 1).collect();
     let (left_col, right_col) = (Value::i64(left.clone()), Value::i64(right.clone()));
     let c = rust_t(reps, || {
-        black_box(kernels::gather_lanes(
-            &[black_box(&left_col), black_box(&right_col)],
+        black_box(rows::gather_lanes(
+            &[Some(black_box(&left_col)), Some(black_box(&right_col))],
             black_box(&tags),
             black_box(&offsets),
         ));

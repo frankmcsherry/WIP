@@ -8,9 +8,8 @@
 //! The cases are `survey`, `sort`, `bare`, `pairs`, `hash`, `compare`, `positions`, `select` and
 //! `lanes`. `LANES_RUN=1` makes `lanes` take single rows from alternating sources.
 
-mod kernels;
-use kernels::{gather_lanes, sort_perm};
-use corgi::flat::{bridge::view, heap::Heap, kernels::order::Run};
+use corgi::rows::{gather, gather_lanes, group_bounds, sort_rows, survey};
+use corgi::flat::{bridge::view, heap::Heap};
 
 fn compare_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
     let mut h = Heap::new();
@@ -18,21 +17,6 @@ fn compare_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
     h.signs(a.id(), b.id(), ia, ib)
 }
 
-fn survey_groups(a: &Value, b: &Value) -> Vec<Run> {
-    let mut h = Heap::new();
-    let (a, b) = (view(&mut h, a), view(&mut h, b));
-    h.survey(&a, &b)
-}
-
-fn group_bounds(v: &Value) -> Vec<usize> {
-    let mut h = Heap::new();
-    let x = view(&mut h, v);
-    h.group_bounds(&x)
-}
-
-fn gather(v: &Value, rows: &[usize]) -> Value {
-    gather_lanes(&[v], &vec![0; rows.len()], rows)
-}
 use corgi::{Bounds, Value};
 use std::hint::black_box;
 use std::time::Instant;
@@ -81,7 +65,7 @@ fn lists(rng: &mut Rng, rows: usize, distinct: usize, len: usize, shared: usize,
     Value::list(ends.into(), vals)
 }
 
-fn sorted(v: &Value) -> Value { gather(v, &sort_perm(v)) }
+fn sorted(v: &Value) -> Value { gather(v, &sort_rows(v, &[]).0) }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
@@ -106,8 +90,8 @@ fn main() {
                     // two sides over the same keys, 16 rows a key a side.
                     let a = sorted(&keyed(&mut rng, n / 2, 16, same, len, shared, ragged, leaf));
                     let b = if same { a.clone() } else { sorted(&keyed(&mut rng, n / 2, 16, same, len, shared, ragged, leaf)) };
-                    let runs = survey_groups(&a, &b).len();
-                    let t = best(reps, n, || { black_box(survey_groups(black_box(&a), black_box(&b))); });
+                    let runs = survey(&a, &b).len();
+                    let t = best(reps, n, || { black_box(survey(black_box(&a), black_box(&b))); });
                     println!("{name:<52} {t:8.2} ns/row  ({runs} runs)");
                 }
                 let name = format!("sort   {lname}, {sname}, {shape}");
@@ -116,7 +100,7 @@ fn main() {
                     let mut perm: Vec<usize> = (0..n).collect();
                     for i in (1..n).rev() { perm.swap(i, rng.below(i + 1)); }
                     let v = gather(&v, &perm);
-                    let t = best(reps, n, || { black_box(sort_perm(black_box(&v))); });
+                    let t = best(reps, n, || { black_box(sort_rows(black_box(&v), &[]).0); });
                     println!("{name:<52} {t:8.2} ns/row");
                 }
             }
@@ -127,7 +111,7 @@ fn main() {
         for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
             for shared in [0, 2] {
                 let v = lists(&mut rng, n, n, 24, shared, true, leaf, |r, _| r);
-                let t = best(reps, n, || { black_box(sort_perm(black_box(&v))); });
+                let t = best(reps, n, || { black_box(sort_rows(black_box(&v), &[]).0); });
                 println!("{:<52} {t:8.2} ns/row", format!("bare sort {lname}, distinct, {shared} shared"));
             }
         }
@@ -218,7 +202,7 @@ fn main() {
             for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
                 let srcs: Vec<Value> = at.iter().map(|&rows| lists(&mut rng, rows, 1024, k, 0, false, leaf, |_, rng| rng.below(1024))).collect();
                 assert_eq!(srcs[0].as_list().unwrap().0.strided(), Some(k));
-                let refs: Vec<&Value> = srcs.iter().collect();
+                let refs: Vec<_> = srcs.iter().map(Some).collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });
                 println!("{:<52} {t:8.2} ns/row", format!("lanes  {lname}, fixed {k}"));
                 // the same rows under ragged bounds: one more row of another length in each source.
@@ -228,7 +212,7 @@ fn main() {
                     ends.push(rows * k);
                     Value::list(Bounds::offsets(ends), v.clone())
                 }).collect();
-                let refs: Vec<&Value> = ragged.iter().collect();
+                let refs: Vec<_> = ragged.iter().map(Some).collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });
                 println!("{:<52} {t:8.2} ns/row", format!("lanes  {lname}, ragged bounds, rows of {k}"));
             }

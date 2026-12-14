@@ -936,7 +936,7 @@ mod sort_random {
     /// sides of different sizes, some rows shared and some not.
     #[test]
     fn survey_agrees_with_structural_comparison() {
-        use crate::flat::kernels::order::Run;
+        use crate::Run;
         let mut r = Rng(0x1234_5678_9abc_def1);
         for case in 0..400 {
             let sh = shape(&mut r, 3);
@@ -976,8 +976,8 @@ mod sort_random {
     }
 
     /// A two-pointer walk over plain Rust rows, finding each class by scanning.
-    fn naive_groups(a: &[review::Val], b: &[review::Val]) -> Vec<crate::flat::kernels::order::Run> {
-        use crate::flat::kernels::order::Run;
+    fn naive_groups(a: &[review::Val], b: &[review::Val]) -> Vec<crate::Run> {
+        use crate::Run;
         use std::cmp::Ordering;
         let (na, nb) = (a.len(), b.len());
         let (mut i, mut j) = (0, 0);
@@ -1022,7 +1022,7 @@ mod sort_random {
     /// Compare the survey with a scan of plain Rust rows. Gathering both sides in run
     /// order should give the sorted concatenation, including duplicates.
     fn check_survey_gather(h: &mut Heap, a: &V, b: &V, what: &str) {
-        use crate::flat::kernels::order::Run;
+        use crate::Run;
         let (mut expected, right) = (model(h, a), model(h, b));
         let runs = h.survey(a, b);
         assert_eq!(runs, naive_groups(&expected, &right), "{what}");
@@ -1501,7 +1501,7 @@ mod sort_random {
         use super::{picks, Rng, Sh};
         use crate::flat::col::{key, Affine, ColData, ColRef};
         use crate::flat::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
-        use crate::flat::kernels::order::Run;
+        use crate::Run;
         use crate::flat::kernels::rows::Red;
 
         /// A row as plain Rust, ordered structurally by the derived `Ord`.
@@ -1990,7 +1990,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
 mod review_survey {
     use crate::flat::col::{Affine, ColData, Kind};
     use crate::flat::heap::{BoundsIn, Heap, TagsIn, V};
-    use crate::flat::kernels::order::Run;
+    use crate::Run;
 
     fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
 
@@ -2648,7 +2648,7 @@ mod typing {
 #[test]
 fn survey_counts_virtual_columns_wider_than_u32() {
     if usize::BITS <= 32 { return; }
-    use crate::flat::kernels::order::Run;
+    use crate::Run;
     let n = u32::MAX as usize;
     let mut h = Heap::new();
     let (a, b) = (h.unit(n + 3), h.unit(n));
@@ -2657,7 +2657,7 @@ fn survey_counts_virtual_columns_wider_than_u32() {
 
 #[test]
 fn survey_shared_prefix_can_end_inside_a_repeated_value() {
-    use crate::flat::kernels::order::Run;
+    use crate::Run;
     let mut h = Heap::new();
     let mut left: Vec<_> = (0..64).collect();
     left.extend([63, 63, 70]);

@@ -22,6 +22,7 @@ pub use value::bytes;
 pub(crate) mod demand;
 pub mod explain;
 pub mod flat;
+pub mod rows;
 pub(crate) mod frontend;
 pub(crate) mod graph;
 pub(crate) mod ops;
@@ -39,3 +40,14 @@ pub use optimize::{cancel_isos, compile, Compiled, cse, dce, fuse_maps, immediat
 pub use shape::{shape_of_value, Shape};
 pub use value::{show, Bounds, Prim, Scalar, Tags, Value, View};
 pub(crate) use value::f64_of_key;
+
+/// A run in a survey of two sorted values (see [`rows::survey`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Run {
+    /// Rows `lo .. hi` of the first side, all below the second side's next row.
+    A(usize, usize),
+    /// Rows `lo .. hi` of the second side, all below the first side's next row.
+    B(usize, usize),
+    /// Rows of both sides, all equal.
+    Both(usize, usize, usize, usize),
+}
