@@ -265,8 +265,8 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
     }
 }
 
-/// The flat value `v` as a corgi value, for a host that still holds `crate::Value` while it
-/// moves off it (DDIR): every route is resolved, affine columns are written out, and a sum's
+/// The flat value `v` as a corgi value, for a host kernel's operand (`Op::Call`), which is a
+/// `crate::Value`: every route is resolved, affine columns are written out, and a sum's
 /// lanes are put in row order, as corgi's offsets assume. Temporary: it goes with `Value`.
 pub fn to_corgi(h: &mut Heap, v: &V) -> Value {
     h.flat_all(v);

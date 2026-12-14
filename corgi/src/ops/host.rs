@@ -6,18 +6,20 @@
 //! answers that from the declared output without calling the kernel, and checks the declared
 //! shapes at every call, so a kernel never sees a column it did not declare.
 //!
-//! A kernel is written against the flat evaluator's arena (`Heap::ints`, `floats`, `field`,
-//! `unpair`, `elems`, `ends`, and the builders `leaf`, `prod`, `list`, `sum`), not against
-//! `Value`.
+//! A kernel is written against `Value`: its batch readers (`view`, `fields`, `into_prod`,
+//! `as_i64`, `as_f64`) and constructors (`Value::i64`, `Value::f64`, `prod`, `list`, `sum`).
+//! The evaluator moves the input out of its arena into a `Value` before the call, and the
+//! result back after.
 
 use std::sync::Arc;
 
-use crate::flat::heap::{Heap, V};
 use crate::shape::Shape;
+use crate::Value;
 
-/// A kernel over columns. `eval` receives a value of shape `input()` with at least one row, its
-/// routes resolved at every depth so that its columns read as plain slices, and must return a
-/// value of shape `output()` with the same number of rows.
+/// A kernel over columns. `eval` receives a value of shape `input()` with at least one row, and
+/// must return a value of shape `output()` with the same number of rows. The input is the
+/// kernel's own: no one else holds its columns, so a kernel may take its buffers apart
+/// (`into_prod`, `into_i64`) and reuse them without a copy.
 ///
 /// The contract, which corgi relies on but cannot check:
 /// - **Deterministic, no side effects.** The optimizer rewrites host nodes like any other op:
@@ -35,7 +37,7 @@ pub trait HostKernel: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn input(&self) -> &Shape;
     fn output(&self) -> &Shape;
-    fn eval(&self, h: &mut Heap<'_>, x: V) -> V;
+    fn eval(&self, x: Value) -> Value;
 }
 
 /// A host kernel as an op. Equal only to itself (the same `Arc`), so common-subexpression

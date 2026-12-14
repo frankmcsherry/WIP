@@ -52,7 +52,7 @@ pub enum Op {
 pub use crate::Pattern;
 
 /// A host kernel as an op, named by its kernel: corgi's [`crate::HostKernel`], which is written
-/// against the arena.
+/// against `Value`, so its operand leaves the arena for the call and its result comes back.
 #[derive(Clone)]
 pub struct Call(pub Arc<dyn crate::HostKernel>);
 
@@ -270,8 +270,10 @@ impl Eval {
                 let output = crate::flat::bridge::flat_shape(k.output());
                 // Typed from the declared output, without calling the kernel.
                 if rows == 0 { h.release(x); return Ok(h.empty(&output)); }
-                h.flat_all(&x);
-                let out = k.eval(h, x);
+                // The operand as a `Value` the kernel owns, and its result back in the arena.
+                let input = crate::flat::bridge::to_corgi(h, &x);
+                h.release(x);
+                let out = crate::flat::bridge::to_flat(h, &k.eval(input));
                 assert!(h.sh(&out).is_type(&output), "{}: declared output {}, returned {}", k.name(), k.output(), h.sh(&out));
                 assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", k.name(), h.rows(&out));
                 out

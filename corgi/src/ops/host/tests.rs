@@ -1,6 +1,4 @@
 use super::*;
-use crate::flat::col::ColData;
-use crate::flat::heap::BoundsIn;
 use crate::ops::NumOp;
 use crate::{eval_graph, shape_of, Builder, Value};
 
@@ -10,22 +8,18 @@ impl HostKernel for Repeat {
     fn name(&self) -> &str { "repeat" }
     fn input(&self) -> &Shape { &self.input }
     fn output(&self) -> &Shape { &self.output }
-    fn eval(&self, h: &mut Heap<'_>, input: V) -> V {
-        let (xs, ks) = h.unpair(input);
-        let (xs_, ks_) = (h.ints(&xs).into_owned(), h.ints(&ks).into_owned());
-        h.release(xs);
-        h.release(ks);
+    fn eval(&self, input: Value) -> Value {
+        let fs = input.into_prod("repeat").unwrap();
+        let (xs_, ks_) = (fs[0].as_i64("repeat").unwrap(), fs[1].as_i64("repeat").unwrap());
         let (mut x, mut i, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for r in 0..xs_.len() {
             for k in 0..ks_[r] {
                 x.push(xs_[r]);
                 i.push(k);
             }
-            ends.push(x.len() as i64);
+            ends.push(x.len());
         }
-        let (x, i) = (h.leaf(ColData::i64(x)), h.leaf(ColData::i64(i)));
-        let elems = h.prod([x, i]);
-        h.list(BoundsIn::Ends(ColData::i64(ends).into()), elems)
+        Value::list(ends.into(), Value::prod(vec![Value::i64(x), Value::i64(i)]))
     }
 }
 fn repeat() -> HostOp {
@@ -64,7 +58,7 @@ fn shapes_without_a_row_count_are_type_errors() {
         fn name(&self) -> &str { "k" }
         fn input(&self) -> &Shape { &self.0 }
         fn output(&self) -> &Shape { &self.1 }
-        fn eval(&self, _: &mut Heap<'_>, x: V) -> V { x }
+        fn eval(&self, x: Value) -> Value { x }
     }
     let p = Shape::Int;
     let empty = Shape::Prod(vec![]);
