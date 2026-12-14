@@ -38,7 +38,7 @@ pub fn run(cfg: &Cfg) {
         counts.extend(r.iter().map(|x| x.1));
         ends.push(bytes.len());
     }
-    let expected = Value::List(Bounds::offsets(ends), Box::new(Value::Prod(vec![Value::u8(bytes), Value::i64(counts)])));
+    let expected = Value::list(Bounds::offsets(ends), Value::prod(vec![Value::u8(bytes), Value::i64(counts)]));
     let rust = || inputs.iter().map(|s| reference(s)).collect::<Vec<_>>();
     let what = "strings of 0-24 bytes in runs of 1-4";
     run_case(cfg, "run_length_encode", what, include_str!("../../algorithms/run_length_encode.col"), bytes_col(&inputs), expected.clone(), rust);

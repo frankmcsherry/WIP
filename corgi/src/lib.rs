@@ -18,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-pub mod bytes;
+pub use value::bytes;
 pub(crate) mod demand;
 pub mod explain;
 pub mod flat;
@@ -37,4 +37,5 @@ pub use ops::host::{HostKernel, HostOp};
 pub use ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pattern, Pred, Red, ShiftOp, TextOp};
 pub use optimize::{cancel_isos, compile, Compiled, cse, dce, fuse_maps, immediates, narrow, optimize, peephole, Narrowed};
 pub use shape::{shape_of_value, Shape};
-pub use value::{show, Bounds, Leaf, f64_of_key, Scalar, Tags, Value};
+pub use value::{show, Bounds, Prim, Scalar, Tags, Value, View};
+pub(crate) use value::f64_of_key;

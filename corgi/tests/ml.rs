@@ -16,12 +16,10 @@ fn run_ml(src: &str, arg: &Value) -> String {
 }
 
 fn sample() -> Value {
-    Value::Prod(vec![
+    Value::prod(vec![
         int(&[10, 20, 30]),
-        Value::List(
-            vec![2, 3, 6].into(),
-            Box::new(Value::Prod(vec![int(&[1, 2, 3, 4, 5, 6]), int(&[100, 200, 300, 400, 500, 600])])),
-        ),
+        Value::list(
+            vec![2, 3, 6].into(), Value::prod(vec![int(&[1, 2, 3, 4, 5, 6]), int(&[100, 200, 300, 400, 500, 600])])),
         Value::sum(vec![0, 1, 0], vec![int(&[1111, 3333]), int(&[2222])]),
     ])
 }
@@ -30,9 +28,9 @@ fn sample() -> Value {
 /// storage each side holds.
 #[test]
 fn select_picks_each_list_row() {
-    let words = Value::List(vec![2, 2, 5].into(), Box::new(int(&[1, 2, 300, 4, 5])));
-    let bytes = Value::List(vec![1, 3, 3].into(), Box::new(Value::u8(vec![7, 8, 9])));
-    let input = Value::Prod(vec![Value::u8(vec![1, 0, 1]), words, bytes]);
+    let words = Value::list(vec![2, 2, 5].into(), int(&[1, 2, 300, 4, 5]));
+    let bytes = Value::list(vec![1, 3, 3].into(), Value::u8(vec![7, 8, 9]));
+    let input = Value::prod(vec![Value::u8(vec![1, 0, 1]), words, bytes]);
     assert_eq!(run_ml("let (m, a, b) = input in (m, a, b) select", &input), "List ends=[2, 4, 7] <[1, 2, 8, 9, 300, 4, 5]>");
 }
 
@@ -46,9 +44,9 @@ fn sum_scores_with_destructure() {
 /// one-field tuple, and a pattern `(x)` takes one apart.
 #[test]
 fn parentheses_around_one_expression_build_a_tuple() {
-    let input = Value::Prod(vec![int(&[1, 2]), int(&[3, 4])]);
+    let input = Value::prod(vec![int(&[1, 2]), int(&[3, 4])]);
     let pairs = "let (src, dst) = input in ((src), (dst))";
-    assert_eq!(Program::compile_ml(pairs).unwrap().run(input.clone()), Value::Prod(vec![Value::Prod(vec![int(&[1, 2])]), Value::Prod(vec![int(&[3, 4])])]));
+    assert_eq!(Program::compile_ml(pairs).unwrap().run(input.clone()), Value::prod(vec![Value::prod(vec![int(&[1, 2])]), Value::prod(vec![int(&[3, 4])])]));
     let round_trip = "let (x, y) = input in let ((a), (b)) = ((x), (y)) in (a, b) add";
     assert_eq!(run_ml(round_trip, &input), "[4, 6]");
 }
@@ -56,9 +54,9 @@ fn parentheses_around_one_expression_build_a_tuple() {
 /// `()` is the tuple with no fields, the unit, in an expression and in a pattern, as in a shape.
 #[test]
 fn empty_parentheses_are_the_unit() {
-    let input = Value::Prod(vec![int(&[1, 2]), int(&[3, 4])]);
+    let input = Value::prod(vec![int(&[1, 2]), int(&[3, 4])]);
     let keyed = Program::compile_ml("let (k, v) = input in (k, ())").unwrap().run(input.clone());
-    assert_eq!(keyed, Value::Prod(vec![int(&[1, 2]), Value::Unit(2)]));
+    assert_eq!(keyed, Value::prod(vec![int(&[1, 2]), Value::unit(2)]));
     let unkeyed = "let ((a, b), ()) = (input, ()) in (a, b) add";
     assert_eq!(run_ml(unkeyed, &input), "[4, 6]");
 }
@@ -207,7 +205,7 @@ fn call_reaches_the_words_a_scope_binds() {
     // and a word may be written in corgi
     scope.word("inc", parse_ml("(input, 1) add").unwrap()).unwrap();
     // inside a lambda body, one after the other
-    let rows = Value::List(vec![2, 3].into(), Box::new(int(&[1, 2, 3])));
+    let rows = Value::list(vec![2, 3].into(), int(&[1, 2, 3]));
     let g = parse_ml_in("input map (x -> x call double call inc)", &scope).unwrap();
     assert_eq!(show(&Program::from_graph(g).run(rows)), "List ends=[2, 3] <[3, 5, 7]>");
     // only the scope's words, and only through `call`
@@ -229,7 +227,7 @@ fn a_scope_declares_enums_for_every_program() {
     let total = parse_ml_in("input match (Small (n -> n), Big ((a, b) -> (a, b) add))", &scope).unwrap();
     let total = Program::from_graph(total);
     assert_eq!(show(&total.run(small.run(int(&[5])))), "[5]");
-    assert_eq!(show(&total.run(big.run(Value::Prod(vec![int(&[3]), int(&[4])])))), "[7]");
+    assert_eq!(show(&total.run(big.run(Value::prod(vec![int(&[3]), int(&[4])])))), "[7]");
     // the graph is the one a program declaring the enum itself would have
     let own = parse_ml("enum Size = Small int | Big (int, int) in input inject Small").unwrap();
     assert_eq!(own, parse_ml_in("input inject Small", &scope).unwrap());
@@ -405,9 +403,9 @@ fn jaro_winkler_examples_match_the_reference() {
     pairs.extend((0..2000).map(|_| (string(), string())));
     let column = |xs: Vec<&Vec<u8>>| {
         let ends: Vec<usize> = xs.iter().scan(0, |e, x| { *e += x.len(); Some(*e) }).collect();
-        Value::List(ends.into(), Box::new(Value::u8(xs.into_iter().flatten().copied().collect())))
+        Value::list(ends.into(), Value::u8(xs.into_iter().flatten().copied().collect()))
     };
-    let input = Value::Prod(vec![column(pairs.iter().map(|p| &p.0).collect()), column(pairs.iter().map(|p| &p.1).collect())]);
+    let input = Value::prod(vec![column(pairs.iter().map(|p| &p.0).collect()), column(pairs.iter().map(|p| &p.1).collect())]);
     for src in [include_str!("../algorithms/jaro_winkler_direct.col"), include_str!("../algorithms/jaro_winkler_by_byte.col")] {
         let p = Program::compile_ml(src).expect("parse error");
         let out = p.run(input.clone()).as_f64("similarity").unwrap();
@@ -427,10 +425,8 @@ fn word_rows(rows: &[&[&str]]) -> Value {
         }
         row_ends.push(word_ends.len());
     }
-    Value::List(
-        corgi::Bounds::offsets(row_ends),
-        Box::new(Value::List(corgi::Bounds::offsets(word_ends), Box::new(Value::u8(bytes)))),
-    )
+    Value::list(
+        corgi::Bounds::offsets(row_ends), Value::list(corgi::Bounds::offsets(word_ends), Value::u8(bytes)))
 }
 
 #[test]
@@ -467,12 +463,12 @@ fn tuple_masks_use_nonzero_truth() {
             for graph in [graph.clone(), corgi::optimize(&graph)] {
                 let p = Program::from_graph(graph);
                 assert_eq!(p.shape(&Shape::Int), Ok(Shape::Prod(vec![Shape::Int; 2])));
-                assert_eq!(p.run(int(&[0])), Value::Prod(vec![int(&[expected]); 2]), "{src}");
+                assert_eq!(p.run(int(&[0])), Value::prod(vec![int(&[expected]); 2]), "{src}");
             }
         }
     }
     // Written fields may read tuple-valued input, with both integer storages and values beyond 0/1.
-    let input = Value::Prod(vec![int(&[-1, 0, 2, i64::MIN]), Value::u8(vec![0, 2, 255, 1])]);
+    let input = Value::prod(vec![int(&[-1, 0, 2, i64::MIN]), Value::u8(vec![0, 2, 255, 1])]);
     for (op, expected) in [("all", vec![0, 0, 1, 1]), ("any", vec![1, 1, 1, 1])] {
         let graph = parse_ml(&format!("(input.0, input.1) {op}")).unwrap();
         for graph in [graph.clone(), corgi::optimize(&graph)] {
@@ -568,7 +564,7 @@ fn empty_list_literal_needs_its_shape() {
 /// shape error when the program is typed.
 #[test]
 fn ascriptions_check_shapes() {
-    let input = Value::Prod(vec![int(&[1, 2]), Value::List(vec![1, 3].into(), Box::new(int(&[4, 5, 6])))]);
+    let input = Value::prod(vec![int(&[1, 2]), Value::list(vec![1, 3].into(), int(&[4, 5, 6]))]);
     let shape = Shape::Prod(vec![Shape::Int, Shape::List(Box::new(Shape::Int))]);
     let typed = "let (k : int, vs : List(int)) = input in (k, vs fold_add : int) add : int";
     assert_eq!(Program::compile_ml(typed).unwrap().shape(&shape).unwrap(), Shape::Int);
@@ -631,7 +627,7 @@ fn built_in_shapes_cannot_be_declared() {
 /// columns, as long as each row has its elements.
 #[test]
 fn append_takes_any_number_of_lists() {
-    let input = Value::Prod(vec![int(&[1, 2]), int(&[300, 4])]);
+    let input = Value::prod(vec![int(&[1, 2]), int(&[300, 4])]);
     let three = "let (a, b) = input in (a enlist, b enlist, (a, b) add enlist) append";
     assert_eq!(run_ml(three, &input), "List ends=[3, 6] <[1, 300, 301, 2, 4, 6]>");
     // the same as the pairs it replaces
@@ -651,7 +647,7 @@ fn append_takes_any_number_of_lists() {
 #[test]
 fn closed_program_on_one_row_is_a_value() {
     let p = Program::compile_ml("enum Opt = None () | Some int in ([(1, \"a\"), (2, \"bc\")], 7 inject Some)").unwrap();
-    assert_eq!(show(&p.run(Value::Unit(1))), "(List ends=[2] <([1, 2], List ends=[1, 3] <[97, 98, 99]>)>, Sum tags=[1] [()x0, [7]])");
+    assert_eq!(show(&p.run(Value::unit(1))), "(List ends=[2] <([1, 2], List ends=[1, 3] <[97, 98, 99]>)>, Sum tags=[1] [()x0, [7]])");
 }
 
 /// `inject` into a variant whose payload shape the enum leaves open fills it with the payload's
@@ -660,7 +656,7 @@ fn closed_program_on_one_row_is_a_value() {
 fn inject_fills_an_open_lane_with_its_payloads_shape() {
     let both = Program::compile_ml("enum Option = None () | Some in (3 inject Some, \"dog\" inject Some)").unwrap();
     assert_eq!(both.shape(&Shape::Unit).unwrap().to_string(), "({() | Int}, {() | List<Int>})");
-    assert_eq!(show(&both.run(Value::Unit(1))), "(Sum tags=[1] [()x0, [3]], Sum tags=[1] [()x0, List ends=[3] <[100, 111, 103]>])");
+    assert_eq!(show(&both.run(Value::unit(1))), "(Sum tags=[1] [()x0, [3]], Sum tags=[1] [()x0, List ends=[3] <[100, 111, 103]>])");
     // matched by name and checked by ascription, whatever the payload
     assert_eq!(run_ml("enum Option = None () | Some in input inject Some : Option match (None (_ -> 0), Some (x -> (x, 1) add))", &int(&[1, 2])), "[2, 3]");
     // a declared lane is still checked, and the lanes not filled must be declared

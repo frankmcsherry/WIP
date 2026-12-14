@@ -14,5 +14,5 @@ pub fn tuple_lists<const N: usize>(rows: &[Vec<[i64; N]>]) -> Value {
         }
         ends.push(fields[0].len());
     }
-    Value::List(ends.into(), Box::new(Value::Prod(fields.into_iter().map(Value::i64).collect())))
+    Value::list(ends.into(), Value::prod(fields.into_iter().map(Value::i64).collect()))
 }

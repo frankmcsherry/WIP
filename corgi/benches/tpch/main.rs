@@ -48,21 +48,21 @@ fn read_u64s(path: &Path) -> Vec<u64> {
 
 /// a column as a one-row list: numbers as `List<Int>`, strings as `List<List<Int>>` (held as bytes).
 fn column(dir: &Path, name: &str) -> Value {
-    let one_row = |v: Value| Value::List(vec![v.len()].into(), Box::new(v));
+    let one_row = |v: Value| Value::list(vec![v.len()].into(), v);
     let numbers = dir.join(format!("{name}.u64"));
     if numbers.exists() {
         return one_row(Value::i64(read_u64s(&numbers).into_iter().map(|x| x as i64).collect()));
     }
     let ends: Vec<usize> = read_u64s(&dir.join(format!("{name}.ends"))).into_iter().map(|e| e as usize).collect();
     let bytes = std::fs::read(dir.join(format!("{name}.bytes"))).unwrap();
-    one_row(Value::List(ends.into(), Box::new(Value::u8(bytes))))
+    one_row(Value::list(ends.into(), Value::u8(bytes)))
 }
 
 /// a column's fields, in the canonical text form `prepare.py` writes DuckDB's answers in.
 fn fields(kind: &str, col: &Value) -> Vec<String> {
     match kind {
         "s" => {
-            let Value::List(bounds, bytes) = col else { panic!("a string column is a List<Int>") };
+            let Some((bounds, bytes)) = col.as_list() else { panic!("a string column is a List<Int>") };
             let bytes = bytes.as_i64("string").unwrap_or_else(|e| panic!("{e}"));
             let mut start = 0;
             bounds.to_vec().into_iter().map(|end| {
@@ -153,7 +153,7 @@ fn main() {
             continue;
         }
         let cols: Vec<Value> = q.columns.iter().map(|c| cache.entry(c.clone()).or_insert_with(|| column(&dir, c)).clone()).collect();
-        let input = if cols.len() == 1 { cols.into_iter().next().unwrap() } else { Value::Prod(cols) };
+        let input = if cols.len() == 1 { cols.into_iter().next().unwrap() } else { Value::prod(cols) };
         let p = Program::compile_ml(&q.src).unwrap_or_else(|e| panic!("{}: {e}", q.name));
         let got = canonical(&q.output, p.run(input.clone()));
         let want = std::fs::read_to_string(dir.join("expected").join(format!("{}.txt", q.name))).unwrap_or_default();

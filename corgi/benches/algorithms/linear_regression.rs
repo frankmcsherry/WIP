@@ -38,9 +38,9 @@ pub fn run(cfg: &Cfg) {
         }
         ends.push(xs.len());
     }
-    let input = Value::List(ends.into(), Box::new(Value::Prod(vec![Value::f64(xs), Value::f64(ys)])));
+    let input = Value::list(ends.into(), Value::prod(vec![Value::f64(xs), Value::f64(ys)]));
     let out: Vec<(f64, f64)> = rows.iter().map(|r| fit(r)).collect();
-    let expected = Value::Prod(vec![
+    let expected = Value::prod(vec![
         Value::f64(out.iter().map(|o| o.0).collect()),
         Value::f64(out.iter().map(|o| o.1).collect()),
     ]);

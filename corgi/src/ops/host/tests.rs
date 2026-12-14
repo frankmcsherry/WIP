@@ -48,7 +48,7 @@ fn a_host_kernel_types_runs_and_checks() {
     assert_eq!(shape_of(&g, &input_shape).unwrap(), Shape::List(Box::new(Shape::Prod(vec![p.clone(), p.clone()]))));
     // A mismatched input is a type error.
     assert!(shape_of(&g, &p).is_err());
-    let v = eval_graph(&g, Value::Prod(vec![Value::i64(vec![7, 9]), Value::i64(vec![2, 0])]));
+    let v = eval_graph(&g, Value::prod(vec![Value::i64(vec![7, 9]), Value::i64(vec![2, 0])]));
     let (bounds, vals) = v.into_list("test").unwrap();
     assert_eq!(bounds.to_vec(), vec![2, 2]);
     let cols = vals.into_prod("test").unwrap();

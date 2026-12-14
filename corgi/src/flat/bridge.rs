@@ -1,8 +1,8 @@
 //! Translate graphs and move values between the public representation and flat arenas.
 
-use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp, Value};
+use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp};
 use crate::flat::col::{ColData, ColRef, Kind, Store};
-use crate::value::Prim;
+use crate::value::{Value, Prim, Storage, Repr, Partition, Assignment, Bounds, Tags};
 use crate::flat::eval::{Builder, Call, Op, Program};
 use crate::flat::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
 use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
@@ -27,8 +27,8 @@ pub(crate) fn translate_nodes(g: &Graph<NumOp>) -> Result<(Program, Vec<usize>),
             // `xs eq c` with `c` a constant list of leaves (corgi's optimizer makes it from
             // `(xs, [..]) eq`): the list as a literal, which every row routes to, compared.
             NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(ne, c)), x) => {
-                let elems = Value::Prim(c.clone());
-                let list = Value::List(vec![elems.len()].into(), Box::new(elems));
+                let elems = Value(Repr::Prim(c.clone()));
+                let list = Value(Repr::List(vec![elems.len()].into(), Box::new(elems)));
                 let lit = b.op(Op::Lit(const_of(&list, 0)), at[x]);
                 let pair = b.tuple(&[at[x], lit]);
                 b.op(WiseOp::Cmp(if *ne { P::Ne } else { P::Eq }), pair)
@@ -92,16 +92,16 @@ pub fn corgi_shape(s: &FShape) -> Shape {
 /// byte stays a byte, as corgi's literals are.
 pub fn const_of(v: &Value, r: usize) -> Const {
     match v {
-        Value::Prim(Prim::U8(xs)) => Const::Int(xs[r] as i64, Kind::U8),
-        Value::Prim(Prim::I64(xs)) => Const::Int(xs[r], Kind::I64),
-        Value::Prim(Prim::F64(_)) => Const::Float(v.as_f64("const_of").unwrap()[r]),
-        Value::Unit(_) => Const::Tuple(Vec::new()),
-        Value::Prod(fs) => Const::Tuple(fs.iter().map(|f| const_of(f, r)).collect()),
-        Value::List(b, xs) => {
+        Value(Repr::Prim(Prim(Storage::U8(xs)))) => Const::Int(xs[r] as i64, Kind::U8),
+        Value(Repr::Prim(Prim(Storage::I64(xs)))) => Const::Int(xs[r], Kind::I64),
+        Value(Repr::Prim(Prim(Storage::F64(_)))) => Const::Float(v.float_at(r)),
+        Value(Repr::Unit(_)) => Const::Tuple(Vec::new()),
+        Value(Repr::Prod(fs)) => Const::Tuple(fs.iter().map(|f| const_of(f, r)).collect()),
+        Value(Repr::List(b, xs)) => {
             let (a, z) = b.span(r);
             Const::List(stored_shape(xs), (a..z).map(|i| const_of(xs, i)).collect())
         }
-        Value::Sum(tags, lanes) => {
+        Value(Repr::Sum(tags, lanes)) => {
             let tag = tags.tag_at(r);
             let payload = const_of(&lanes[tag], tags.offset_at(r));
             Const::Sum(lanes.iter().map(stored_shape).collect(), tag, Box::new(payload))
@@ -112,13 +112,13 @@ pub fn const_of(v: &Value, r: usize) -> Const {
 /// The shape of a corgi value's rows, with each leaf at its storage.
 fn stored_shape(v: &Value) -> FShape {
     match v {
-        Value::Prim(Prim::U8(_)) => FShape::Leaf(Kind::U8),
-        Value::Prim(Prim::I64(_)) => FShape::Leaf(Kind::I64),
-        Value::Prim(Prim::F64(_)) => FShape::Leaf(Kind::F64),
-        Value::Unit(_) => FShape::Prod(Vec::new()),
-        Value::Prod(fs) => FShape::Prod(fs.iter().map(stored_shape).collect()),
-        Value::List(_, xs) => FShape::List(Box::new(stored_shape(xs))),
-        Value::Sum(_, lanes) => FShape::Sum(lanes.iter().map(stored_shape).collect()),
+        Value(Repr::Prim(Prim(Storage::U8(_)))) => FShape::Leaf(Kind::U8),
+        Value(Repr::Prim(Prim(Storage::I64(_)))) => FShape::Leaf(Kind::I64),
+        Value(Repr::Prim(Prim(Storage::F64(_)))) => FShape::Leaf(Kind::F64),
+        Value(Repr::Unit(_)) => FShape::Prod(Vec::new()),
+        Value(Repr::Prod(fs)) => FShape::Prod(fs.iter().map(stored_shape).collect()),
+        Value(Repr::List(_, xs)) => FShape::List(Box::new(stored_shape(xs))),
+        Value(Repr::Sum(_, lanes)) => FShape::Sum(lanes.iter().map(stored_shape).collect()),
     }
 }
 
@@ -203,19 +203,19 @@ pub fn is_int(v: &Value) -> bool { matches!(crate::shape_of_value(v), Shape::Int
 pub fn to_flat(h: &mut Heap, v: &Value) -> V {
     match v {
         // Integers keep their storage: corgi's byte leaves (text) stay bytes.
-        Value::Prim(_) if is_int(v) => match v.as_i64("to_flat").unwrap() {
+        Value(Repr::Prim(_)) if is_int(v) => match v.as_i64("to_flat").unwrap() {
             std::borrow::Cow::Borrowed(x) => h.leaf(ColData::i64(x.to_vec())),
             std::borrow::Cow::Owned(x) => h.leaf(ColData::u8(x.into_iter().map(|b| b as u8).collect())),
         },
-        Value::Prim(_) => h.leaf(ColData::f64(v.as_f64("to_flat").unwrap())),
-        Value::Unit(n) => h.unit(*n),
-        Value::Prod(fs) if fs.is_empty() => h.unit(0),
-        Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| to_flat(h, f)).collect(); h.prod(fs) }
-        Value::List(b, xs) => {
+        Value(Repr::Prim(_)) => h.leaf(ColData::f64(v.as_f64("to_flat").unwrap())),
+        Value(Repr::Unit(n)) => h.unit(*n),
+        Value(Repr::Prod(fs)) if fs.is_empty() => h.unit(0),
+        Value(Repr::Prod(fs)) => { let fs: Vec<V> = fs.iter().map(|f| to_flat(h, f)).collect(); h.prod(fs) }
+        Value(Repr::List(b, xs)) => {
             let e = to_flat(h, xs);
             h.list(BoundsIn::Ends(ColData::i64(b.to_vec().into_iter().map(|e| e as i64).collect()).into()), e)
         }
-        Value::Sum(tags, lanes) => {
+        Value(Repr::Sum(tags, lanes)) => {
             let n = v.len();
             let ls: Vec<V> = lanes.iter().map(|l| to_flat(h, l)).collect();
             let t = TagsIn::Column { tags: (0..n).map(|i| tags.tag_at(i) as u8).collect(), offs: (0..n).map(|i| tags.offset_at(i) as i64).collect() };
@@ -228,34 +228,34 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
 /// and a sum's tags and offsets are borrowed as read-only lanes, and only headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
 /// the one copy: corgi holds a float as its order key, the arena as the float.
 pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
-    use crate::Leaf;
+    use super::Leaf;
     use crate::flat::col::Lane;
     let words = |xs: &'a [usize]| -> &'a [i64] { bytemuck::cast_slice(xs) };
     match v {
-        Value::Prim(_) => match v.borrowed_leaf() {
+        Value(Repr::Prim(_)) => match v.borrowed_leaf() {
             Some(Leaf::I64(xs)) => h.leaf(Lane::I64(xs)),
             Some(Leaf::U8(xs)) => h.leaf(Lane::U8(xs)),
             Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| crate::f64_of_key(w)).collect())),
             None => to_flat(h, v),
         },
-        Value::Unit(n) => h.unit(*n),
-        Value::Prod(fs) if fs.is_empty() => h.unit(0),
-        Value::Prod(fs) => { let fs: Vec<V> = fs.iter().map(|f| view(h, f)).collect(); h.prod(fs) }
-        Value::List(b, xs) => {
+        Value(Repr::Unit(n)) => h.unit(*n),
+        Value(Repr::Prod(fs)) if fs.is_empty() => h.unit(0),
+        Value(Repr::Prod(fs)) => { let fs: Vec<V> = fs.iter().map(|f| view(h, f)).collect(); h.prod(fs) }
+        Value(Repr::List(b, xs)) => {
             let e = view(h, xs);
             match b {
-                crate::Bounds::Offsets(ends) => h.list(BoundsIn::Ends(Lane::I64(words(ends.as_slice())).into()), e),
-                crate::Bounds::Stride(k, rows) => h.list(BoundsIn::Stride { k: *k, rows: *rows }, e),
+                Bounds(Partition::Offsets(ends)) => h.list(BoundsIn::Ends(Lane::I64(words(ends.as_slice())).into()), e),
+                Bounds(Partition::Stride(k, rows)) => h.list(BoundsIn::Stride { k: *k, rows: *rows }, e),
             }
         }
-        Value::Sum(tags, lanes) => {
+        Value(Repr::Sum(tags, lanes)) => {
             let ls: Vec<V> = lanes.iter().map(|l| view(h, l)).collect();
             match tags.sum_columns() {
                 Some((t, o)) => h.sum_borrowed(Lane::U8(t), Lane::I64(words(o)), ls),
                 None => {
                     let n = v.len();
                     let t = match tags {
-                        crate::Tags::Const(tag, rows) => TagsIn::Const { tag: *tag, rows: *rows },
+                        Tags(Assignment::Const(tag, rows)) => TagsIn::Const { tag: *tag, rows: *rows },
                         _ => TagsIn::Column { tags: (0..n).map(|i| tags.tag_at(i) as u8).collect(), offs: (0..n).map(|i| tags.offset_at(i) as i64).collect() },
                     };
                     h.sum(t, ls)
@@ -319,21 +319,21 @@ impl Readout<'_> {
                 Kind::I64 => Value::i64(Vec::new()),
             },
             NodeKind::Leaf { col, kind } => self.leaf(h, col, kind),
-            NodeKind::Prod { n: 0, .. } => Value::Unit(rows),
+            NodeKind::Prod { n: 0, .. } => Value(Repr::Unit(rows)),
             NodeKind::Prod { start, n: k } => {
                 let kids: Vec<usize> = h.kids[start..start + k].to_vec();
-                Value::Prod(kids.into_iter().map(|kid| self.value(h, kid)).collect())
+                Value(Repr::Prod(kids.into_iter().map(|kid| self.value(h, kid)).collect()))
             }
             NodeKind::List { elems, ends } => {
                 let bounds = match h.col(ends) {
-                    ColRef::Affine(f) if f.a == f.b && f.a >= 0 => crate::Bounds::Stride(f.a as usize, f.len),
+                    ColRef::Affine(f) if f.a == f.b && f.a >= 0 => Bounds(Partition::Stride(f.a as usize, f.len)),
                     ColRef::I64(s) => match self.input.and_then(|i| input_ends(i, s.as_ptr() as usize, s.len())) {
                         Some(b) => b,
                         None => s.iter().map(|&e| e as usize).collect::<Vec<_>>().into(),
                     },
                     _ => h.ends(n).to_vec().into(),
                 };
-                Value::List(bounds, Box::new(self.value(h, elems)))
+                Value(Repr::List(bounds, Box::new(self.value(h, elems))))
             }
             NodeKind::Sum { start, n: k, in_order, .. } => {
                 // Lane `l` in corgi is its rows in row order; flat's offsets may name them in any
@@ -342,18 +342,18 @@ impl Readout<'_> {
                 if in_order {
                     // Each lane is already its rows in row order, so flat's offsets are corgi's:
                     // the tags and offsets go across at their storage, a constant tag as
-                    // `Tags::Const` with no column written.
+                    // `Assignment::Const` with no column written.
                     assert!(0 < k && k <= 256, "Value::sum: {k} variants, where 1 to 256 fit the u8 tag");
                     let rows = h.hdrs[n].rows;
                     let tags = match h.const_tag(n) {
-                        Some(t) if rows > 0 => crate::Tags::Const(t, rows),
+                        Some(t) if rows > 0 => Tags(Assignment::Const(t, rows)),
                         _ => {
                             let NodeKind::Sum { tags, offs, .. } = h.hdrs[n].kind else { unreachable!() };
                             let t = match h.col(tags) {
                                 ColRef::U8(s) => s.to_vec(),
                                 c => c.map_ints(|t| t as u8),
                             };
-                            crate::Tags::column(Prim::U8(std::sync::Arc::new(t)), h.col(offs).map_ints(|o| o as usize))
+                            crate::Tags::column(Prim(Storage::U8(std::sync::Arc::new(t))), h.col(offs).map_ints(|o| o as usize))
                         }
                     };
                     let lanes = lanes.into_iter().map(|lane| self.value(h, lane)).collect();
@@ -419,29 +419,29 @@ fn affine_value(f: crate::flat::col::Affine, kind: Kind) -> Value {
 /// The leaf of `v` whose buffer starts at address `at` and holds `len` elements, if any: a column
 /// the arena borrowed and handed back unchanged.
 fn input_leaf(v: &Value, at: usize, len: usize) -> Option<Value> {
-    use crate::Leaf;
+    use super::Leaf;
     match v {
-        Value::Prim(_) => match v.borrowed_leaf()? {
+        Value(Repr::Prim(_)) => match v.borrowed_leaf()? {
             Leaf::I64(xs) => (xs.as_ptr() as usize == at && xs.len() == len).then(|| v.clone()),
             Leaf::U8(xs) => (xs.as_ptr() as usize == at && xs.len() == len).then(|| v.clone()),
             Leaf::F64Keys(_) => None,
         },
-        Value::Unit(_) => None,
-        Value::Prod(fs) => fs.iter().find_map(|f| input_leaf(f, at, len)),
-        Value::List(_, xs) => input_leaf(xs, at, len),
-        Value::Sum(_, lanes) => lanes.iter().find_map(|l| input_leaf(l, at, len)),
+        Value(Repr::Unit(_)) => None,
+        Value(Repr::Prod(fs)) => fs.iter().find_map(|f| input_leaf(f, at, len)),
+        Value(Repr::List(_, xs)) => input_leaf(xs, at, len),
+        Value(Repr::Sum(_, lanes)) => lanes.iter().find_map(|l| input_leaf(l, at, len)),
     }
 }
 
 /// The row ends of a list in `v` whose buffer starts at address `at` and holds `len` ends.
 fn input_ends(v: &Value, at: usize, len: usize) -> Option<crate::Bounds> {
     match v {
-        Value::Prim(_) | Value::Unit(_) => None,
-        Value::Prod(fs) => fs.iter().find_map(|f| input_ends(f, at, len)),
-        Value::List(b, xs) => match b {
-            crate::Bounds::Offsets(e) if e.as_ptr() as usize == at && e.len() == len => Some(b.clone()),
+        Value(Repr::Prim(_)) | Value(Repr::Unit(_)) => None,
+        Value(Repr::Prod(fs)) => fs.iter().find_map(|f| input_ends(f, at, len)),
+        Value(Repr::List(b, xs)) => match b {
+            Bounds(Partition::Offsets(e)) if e.as_ptr() as usize == at && e.len() == len => Some(b.clone()),
             _ => input_ends(xs, at, len),
         },
-        Value::Sum(_, lanes) => lanes.iter().find_map(|l| input_ends(l, at, len)),
+        Value(Repr::Sum(_, lanes)) => lanes.iter().find_map(|l| input_ends(l, at, len)),
     }
 }

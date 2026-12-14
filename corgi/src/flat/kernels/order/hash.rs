@@ -117,7 +117,7 @@ fn row_hash_examples() {
         let out = h.hash_rows(x);
         h.ints(&out).into_owned()
     }
-    let list = |xs: Value| Value::List(Bounds::Stride(xs.len(), 1), Box::new(xs));
+    let list = |xs: Value| Value::list(Bounds::uniform_rows(xs.len(), 1), xs);
     assert_eq!(hashes(Value::i64(vec![0, 1, 2])), [0, 6238072747940578789, -2606959012126976886]);
     assert_eq!(hashes(list(Value::i64(vec![-1, 256]))), [-5193106994115025428]);
     for (bytes, expected) in [

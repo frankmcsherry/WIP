@@ -50,7 +50,7 @@ pub fn run(cfg: &Cfg) {
     let tags = parsed.iter().map(|p| p.is_none() as usize).collect();
     let addrs = parsed.iter().flatten().copied().collect();
     let bad = parsed.iter().filter(|p| p.is_none()).count();
-    let expected = Value::sum(tags, vec![Value::i64(addrs), Value::Unit(bad)]);
+    let expected = Value::sum(tags, vec![Value::i64(addrs), Value::unit(bad)]);
     let rust = || inputs.iter().map(|s| reference(s)).collect::<Vec<_>>();
     run_case(cfg, "ipv4_parse", "dotted quads, about 1 in 6 invalid", include_str!("../../algorithms/ipv4_parse.col"), bytes_col(&inputs), expected, rust);
 }

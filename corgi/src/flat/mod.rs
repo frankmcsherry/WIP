@@ -20,7 +20,7 @@ pub mod heap;
 pub mod kernels;
 pub mod eval;
 pub mod inspect;
-pub mod bridge;
+pub use crate::value::bridge;
 
 #[cfg(test)]
 mod tests;

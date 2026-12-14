@@ -78,7 +78,7 @@ fn lists(rng: &mut Rng, rows: usize, distinct: usize, len: usize, shared: usize,
         Leaf::Bytes => Value::u8(flat),
         Leaf::Words => Value::i64(flat.into_iter().map(|b| b as i64 * 1_000_003).collect()),
     };
-    Value::List(ends.into(), Box::new(vals))
+    Value::list(ends.into(), vals)
 }
 
 fn sorted(v: &Value) -> Value { gather(v, &sort_perm(v)) }
@@ -96,7 +96,7 @@ fn main() {
         let keys: Vec<i64> = (0..rows).map(|r| (r / group) as i64).collect();
         let distinct = if same { rows / group } else { rows };
         let text = lists(rng, rows, distinct, len, shared, ragged, leaf, |r, _| if same { r / group } else { r });
-        Value::Prod(vec![Value::i64(keys), text])
+        Value::prod(vec![Value::i64(keys), text])
     };
     for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
         for (same, sname) in [(true, "equal text in a key"), (false, "distinct text")] {
@@ -136,10 +136,10 @@ fn main() {
         // rows of 24 against rows of 24, by explicit pairs and by neighbours, under a stride and
         // under ragged bounds (one more row, empty, that no pair names).
         let a = lists(&mut rng, n, 1024, 24, 0, false, Leaf::Bytes, |_, rng| rng.below(1024));
-        let Value::List(_, vals) = &a else { unreachable!() };
+        let Some((_, vals)) = a.as_list() else { unreachable!() };
         let mut ends: Vec<usize> = (1..=n).map(|i| i * 24).collect();
         ends.push(n * 24);
-        let loose = Value::List(Bounds::Offsets(ends.into()), vals.clone());
+        let loose = Value::list(Bounds::offsets(ends), vals.clone());
         let (ia, ib): (Vec<usize>, Vec<usize>) = (0..n).map(|_| (rng.below(n), rng.below(n))).unzip();
         for (name, v) in [("fixed 24", &a), ("ragged bounds, rows of 24", &loose)] {
             let t = best(reps, n, || { black_box(compare_idx(black_box(v), black_box(v), &ia, &ib)); });
@@ -164,8 +164,8 @@ fn main() {
     if want("compare") {
         // row against row of two lists of the same text, one held as bytes and one as words.
         let a = lists(&mut rng, n, n, 24, 0, true, Leaf::Bytes, |r, _| r);
-        let Value::List(bounds, vals) = &a else { unreachable!() };
-        let wide = Value::List(bounds.clone(), Box::new(Value::i64(vals.as_i64("x").unwrap().to_vec())));
+        let Some((bounds, vals)) = a.as_list() else { unreachable!() };
+        let wide = Value::list(bounds.clone(), Value::i64(vals.as_i64("x").unwrap().to_vec()));
         let idx: Vec<usize> = (0..n).collect();
         for (name, b) in [("compare bytes with bytes", &a), ("compare bytes with words", &wide)] {
             let t = best(reps, n, || { black_box(compare_idx(black_box(&a), black_box(b), &idx, &idx)); });
@@ -178,7 +178,7 @@ fn main() {
         let hay = lists(&mut rng, n, 1024, 16, 0, false, Leaf::Words, |_, rng| rng.below(1024));
         let at: Vec<u8> = (0..n * 8).map(|_| rng.below(16) as u8).collect();
         for (name, vals) in [("words", Value::i64(at.iter().map(|&x| x as i64).collect())), ("bytes", Value::u8(at.clone()))] {
-            let input = Value::Prod(vec![Value::List(Bounds::Stride(8, n), Box::new(vals)), hay.clone()]);
+            let input = Value::prod(vec![Value::list(Bounds::uniform_rows(8, n), vals), hay.clone()]);
             let t = best(reps, n, || { black_box(p.run(black_box(input.clone()))); });
             println!("{:<52} {t:8.2} ns/row", format!("gather 8 positions a row, held as {name}"));
         }
@@ -194,8 +194,8 @@ fn main() {
             };
             for k in [2usize, 4, 16, 64] {
                 let mut side = || lists(&mut rng, n, 1024, k, 0, false, Leaf::Bytes, |_, rng| rng.below(1024));
-                let rows = Value::Prod(vec![Value::u8(mask.clone()), side(), side()]);
-                let input = Value::List(vec![n].into(), Box::new(rows));
+                let rows = Value::prod(vec![Value::u8(mask.clone()), side(), side()]);
+                let input = Value::list(vec![n].into(), rows);
                 let t = best(reps, n, || { black_box(p.run(black_box(input.clone()))); });
                 println!("{:<52} {t:8.2} ns/row", format!("select bytes, fixed {k}, {sname}"));
             }
@@ -217,16 +217,16 @@ fn main() {
         for k in [2usize, 4, 16, 64] {
             for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
                 let srcs: Vec<Value> = at.iter().map(|&rows| lists(&mut rng, rows, 1024, k, 0, false, leaf, |_, rng| rng.below(1024))).collect();
-                assert!(matches!(&srcs[0], Value::List(Bounds::Stride(..), _)));
+                assert_eq!(srcs[0].as_list().unwrap().0.strided(), Some(k));
                 let refs: Vec<&Value> = srcs.iter().collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });
                 println!("{:<52} {t:8.2} ns/row", format!("lanes  {lname}, fixed {k}"));
                 // the same rows under ragged bounds: one more row of another length in each source.
                 let ragged: Vec<Value> = srcs.iter().zip(at).map(|(s, rows)| {
-                    let Value::List(_, v) = s else { unreachable!() };
+                    let Some((_, v)) = s.as_list() else { unreachable!() };
                     let mut ends: Vec<usize> = (1..=rows).map(|i| i * k).collect();
                     ends.push(rows * k);
-                    Value::List(Bounds::Offsets(ends.into()), v.clone())
+                    Value::list(Bounds::offsets(ends), v.clone())
                 }).collect();
                 let refs: Vec<&Value> = ragged.iter().collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });

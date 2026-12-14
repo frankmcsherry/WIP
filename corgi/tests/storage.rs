@@ -1,14 +1,14 @@
 //! Check storage directly since value equality ignores integer widths.
 //! Byte leaves matter for memory use and for hosts that borrow text.
-use corgi::{Bounds, Leaf, Value};
+use corgi::{Bounds, View, Value};
 
 fn storage(v: &Value) -> String {
-    match v {
-        Value::Prim(_) => match v.borrowed_leaf().unwrap() {
-            Leaf::U8(_) => "byte", Leaf::I64(_) => "int", Leaf::F64Keys(_) => "float",
-        }.into(),
-        Value::Prod(fs) => format!("({})", fs.iter().map(storage).collect::<Vec<_>>().join(",")),
-        Value::List(_, xs) => format!("[{}]", storage(xs)),
+    match v.view() {
+        View::Int if v.borrowed_i64().is_some() => "int".into(),
+        View::Int => "byte".into(),
+        View::Float => "float".into(),
+        View::Prod(fs) => format!("({})", fs.iter().map(storage).collect::<Vec<_>>().join(",")),
+        View::List(_, xs) => format!("[{}]", storage(xs)),
         _ => panic!("unexpected result {v:?}"),
     }
 }
@@ -20,14 +20,14 @@ fn text(words: &[&str]) -> Value {
         bytes.extend_from_slice(w.as_bytes());
         ends.push(bytes.len());
     }
-    Value::List(Bounds::offsets(ends), Box::new(Value::u8(bytes)))
+    Value::list(Bounds::offsets(ends), Value::u8(bytes))
 }
 
 #[test]
 fn constants_keep_their_storage() {
     let ints = Value::i64(vec![1, 2, 3, 4]);
     let bytes = Value::u8(vec![1, 2, 3, 4]);
-    let pair = Value::Prod(vec![text(&["ab", "c", "", "dog"]), text(&["x", "yz", "w", ""])]);
+    let pair = Value::prod(vec![text(&["ab", "c", "", "dog"]), text(&["x", "yz", "w", ""])]);
     let cases = [
         ("1", &ints, "byte"),
         ("300", &ints, "int"),

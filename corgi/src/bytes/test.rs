@@ -14,29 +14,29 @@ fn round_trip(v: &Value) {
 /// One of each constructor, at each leaf width, including the empty cases.
 fn corpus() -> Vec<Value> {
     vec![
-        Value::Unit(0),
-        Value::Unit(7),
+        Value(Repr::Unit(0)),
+        Value(Repr::Unit(7)),
         Value::u8(vec![]),
         Value::u8(vec![1, 2, 3]),                       // an odd payload length, to exercise padding
         Value::f64(vec![1.5, -0.0, f64::NAN, 4.0, 5.0]),
         Value::i64(vec![-1, 0, 12345, i64::MIN]),
-        Value::Prod(vec![]),
-        Value::Prod(vec![Value::i64(vec![1, 2]), Value::u8(vec![3, 4])]),
-        Value::List(Bounds::offsets(vec![1, 1, 4]), Box::new(Value::f64(vec![9.0, 8.0, 7.0, 6.0]))),
-        Value::List(Bounds::Stride(2, 3), Box::new(Value::i64(vec![1, 2, 3, 4, 5, 6]))),
+        Value(Repr::Prod(vec![])),
+        Value(Repr::Prod(vec![Value::i64(vec![1, 2]), Value::u8(vec![3, 4])])),
+        Value(Repr::List(Bounds::offsets(vec![1, 1, 4]), Box::new(Value::f64(vec![9.0, 8.0, 7.0, 6.0])))),
+        Value(Repr::List(Bounds(Partition::Stride(2, 3)), Box::new(Value::i64(vec![1, 2, 3, 4, 5, 6])))),
         Value::sum(vec![0, 1, 0], vec![Value::i64(vec![10, 20]), Value::u8(vec![30])]),
         // a lane no row uses: an empty column of its shape, which must survive as such
         Value::sum(vec![0, 0], vec![Value::i64(vec![1, 2]), Value::f64(vec![])]),
         // the `Const` assignment: every row one tag, so neither witness column is on the wire
-        Value::sum_tagged(Tags::Const(1, 3), vec![Value::i64(vec![]), Value::u8(vec![4, 5, 6])]),
+        Value::sum_tagged(Tags(Assignment::Const(1, 3)), vec![Value::i64(vec![]), Value::u8(vec![4, 5, 6])]),
         // nesting: the recursion has to keep alignment across every level
-        Value::Prod(vec![
-            Value::List(Bounds::offsets(vec![2, 3]), Box::new(Value::Prod(vec![
+        Value(Repr::Prod(vec![
+            Value(Repr::List(Bounds::offsets(vec![2, 3]), Box::new(Value(Repr::Prod(vec![
                 Value::u8(vec![1, 2, 3]),
                 Value::i64(vec![4, 5, 6]),
-            ]))),
-            Value::Unit(2),
-        ]),
+            ]))))),
+            Value(Repr::Unit(2)),
+        ])),
     ]
 }
 
@@ -128,16 +128,16 @@ fn random_value(rng: &mut Rng, rows: usize, depth: usize) -> Value {
             1 => Value::f64((0..rows).map(|_| f64::from_bits(rng.next())).collect()),
             _ => Value::i64((0..rows).map(|_| rng.next() as i64).collect()),
         },
-        1 => Value::Unit(rows),
+        1 => Value(Repr::Unit(rows)),
         2 => {
             let fields = 1 + rng.below(3);
-            Value::Prod((0..fields).map(|_| random_value(rng, rows, depth - 1)).collect())
+            Value(Repr::Prod((0..fields).map(|_| random_value(rng, rows, depth - 1)).collect()))
         }
         3 => {
             // Lists: sometimes uniform (so `Stride` is exercised), sometimes ragged.
             let (bounds, total) = if rng.below(2) == 0 {
                 let stride = rng.below(3);
-                (Bounds::Stride(stride, rows), stride * rows)
+                (Bounds(Partition::Stride(stride, rows)), stride * rows)
             } else {
                 let mut ends = Vec::with_capacity(rows);
                 let mut acc = 0;
@@ -147,7 +147,7 @@ fn random_value(rng: &mut Rng, rows: usize, depth: usize) -> Value {
                 }
                 (Bounds::offsets(ends), acc)
             };
-            Value::List(bounds, Box::new(random_value(rng, total, depth - 1)))
+            Value(Repr::List(bounds, Box::new(random_value(rng, total, depth - 1))))
         }
         _ => {
             // Sums: pick a tag per row, count per lane; a lane no row picks is an empty column.
@@ -166,10 +166,10 @@ fn random_value(rng: &mut Rng, rows: usize, depth: usize) -> Value {
                 .map(|&n| random_value(rng, n, depth - 1))
                 .collect();
             Value::sum_tagged(
-                Tags::Column(
-                    Prim::U8(std::sync::Arc::new(tags.iter().map(|&t| t as u8).collect())),
+                Tags(Assignment::Column(
+                    Prim(Storage::U8(std::sync::Arc::new(tags.iter().map(|&t| t as u8).collect()))),
                     std::sync::Arc::new(offsets),
-                ),
+                )),
                 variants,
             )
         }
@@ -327,9 +327,9 @@ fn nesting_is_capped() {
     assert!(err.contains("nesting"), "unexpected error: {err}");
 
     // And the cap is generous rather than tight: a shape well inside it still decodes.
-    let mut deep = Value::Unit(3);
+    let mut deep = Value(Repr::Unit(3));
     for _ in 0..MAX_DEPTH / 2 {
-        deep = Value::Prod(vec![deep]);
+        deep = Value(Repr::Prod(vec![deep]));
     }
     round_trip(&deep);
 }
@@ -352,7 +352,7 @@ fn structurally_impossible_columns_are_refused() {
     // and the payload word carries the single u8 discriminant in its low byte.
     let bad_tag = patched(
         &Value::sum_tagged(
-            Tags::Column(Prim::U8(std::sync::Arc::new(vec![0])), std::sync::Arc::new(vec![0])),
+            Tags(Assignment::Column(Prim(Storage::U8(std::sync::Arc::new(vec![0]))), std::sync::Arc::new(vec![0]))),
             vec![Value::i64(vec![7])],
         ),
         4,
@@ -363,7 +363,7 @@ fn structurally_impossible_columns_are_refused() {
     // A sum whose carried offset points past the end of the lane it names.
     let bad_offset = patched(
         &Value::sum_tagged(
-            Tags::Column(Prim::U8(std::sync::Arc::new(vec![0])), std::sync::Arc::new(vec![0])),
+            Tags(Assignment::Column(Prim(Storage::U8(std::sync::Arc::new(vec![0]))), std::sync::Arc::new(vec![0]))),
             vec![Value::i64(vec![7])],
         ),
         6, // [Sum][form][bits][len][tags][n_offsets][offsets[0]]
@@ -372,24 +372,24 @@ fn structurally_impossible_columns_are_refused() {
     assert!(read_from(&bad_offset).is_err(), "an offset outside its lane must be refused");
 
     // A list whose partition reaches past its values. Words: [List][form][n][ends[0]]…
-    let over_reach = patched(&Value::List(Bounds::offsets(vec![2]), Box::new(Value::i64(vec![1, 2]))), 3, 10);
+    let over_reach = patched(&Value(Repr::List(Bounds::offsets(vec![2]), Box::new(Value::i64(vec![1, 2])))), 3, 10);
     assert!(read_from(&over_reach).is_err(), "bounds reaching past the values must be refused");
 
     // The `Stride` form of the same thing: three rows of two over a two-element leaf.
-    let over_stride = patched(&Value::List(Bounds::Stride(2, 1), Box::new(Value::i64(vec![1, 2]))), 3, 3);
+    let over_stride = patched(&Value(Repr::List(Bounds(Partition::Stride(2, 1)), Box::new(Value::i64(vec![1, 2])))), 3, 3);
     assert!(read_from(&over_stride).is_err(), "a stride reaching past the values must be refused");
 
     // A product whose fields disagree on length — `Value::len` reads field 0, so the column
     // would silently lie about how many rows it holds. Words:
     // [Prod][2] [Prim][64][2][payload×2] [Prim][64][2][payload×2], so field 1's count is word 9.
-    let ragged = patched(&Value::Prod(vec![Value::i64(vec![1, 2]), Value::i64(vec![3, 4])]), 9, 1);
+    let ragged = patched(&Value(Repr::Prod(vec![Value::i64(vec![1, 2]), Value::i64(vec![3, 4])])), 9, 1);
     assert!(read_from(&ragged).is_err(), "a product with ragged fields must be refused");
 
     // A sum discriminant at a width corgi cannot construct (`sum_opt` stores u8 and asserts
     // the arity fits it), which would otherwise let a tag column carry more than 256 lanes.
     let wide_tags = patched(
         &Value::sum_tagged(
-            Tags::Column(Prim::U8(std::sync::Arc::new(vec![0])), std::sync::Arc::new(vec![0])),
+            Tags(Assignment::Column(Prim(Storage::U8(std::sync::Arc::new(vec![0]))), std::sync::Arc::new(vec![0]))),
             vec![Value::i64(vec![7])],
         ),
         2,
@@ -410,30 +410,30 @@ fn declared_rows_sees_through_nesting() {
 
     // A one-row sum whose lane names a trillion rows.
     let hidden_in_a_lane = Value::sum_tagged(
-        Tags::Column(Prim::U8(std::sync::Arc::new(vec![0])), std::sync::Arc::new(vec![0])),
-        vec![Value::Unit(huge)],
+        Tags(Assignment::Column(Prim(Storage::U8(std::sync::Arc::new(vec![0]))), std::sync::Arc::new(vec![0]))),
+        vec![Value(Repr::Unit(huge))],
     );
     assert_eq!(hidden_in_a_lane.len(), 1);
     assert_eq!(declared_rows(&hidden_in_a_lane), huge as u64);
 
     // A one-row list whose values do.
-    let hidden_under_a_list = Value::List(Bounds::offsets(vec![huge]), Box::new(Value::Unit(huge)));
+    let hidden_under_a_list = Value(Repr::List(Bounds::offsets(vec![huge]), Box::new(Value(Repr::Unit(huge)))));
     assert_eq!(hidden_under_a_list.len(), 1);
     assert_eq!(declared_rows(&hidden_under_a_list), huge as u64);
 
     // A stride multiplies rather than storing, so its total is where the size hides.
-    let hidden_in_a_stride = Value::List(Bounds::Stride(huge, 2), Box::new(Value::Unit(2 * huge)));
+    let hidden_in_a_stride = Value(Repr::List(Bounds(Partition::Stride(huge, 2)), Box::new(Value(Repr::Unit(2 * huge)))));
     assert_eq!(hidden_in_a_stride.len(), 2);
     assert_eq!(declared_rows(&hidden_in_a_stride), 2 * huge as u64);
 
     // And it does not overflow on a stride that would.
-    let overflowing = Value::List(Bounds::Stride(usize::MAX, usize::MAX), Box::new(Value::Unit(0)));
+    let overflowing = Value(Repr::List(Bounds(Partition::Stride(usize::MAX, usize::MAX)), Box::new(Value(Repr::Unit(0)))));
     // (u64::MAX where `usize` is 64 bits; where it is 32 bits the product fits in a u64.)
     assert_eq!(declared_rows(&overflowing), (usize::MAX as u64).saturating_mul(usize::MAX as u64));
 
     // On ordinary columns it agrees with `len`.
     for v in corpus() {
-        if matches!(v, Value::List(..)) {
+        if matches!(v, Value(Repr::List(..))) {
             continue; // a list's values are legitimately longer than its rows
         }
         assert!(declared_rows(&v) >= v.len() as u64, "{v:?}");

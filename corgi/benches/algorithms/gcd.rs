@@ -20,7 +20,7 @@ pub fn run(cfg: &Cfg) {
             (v(), v())
         })
         .collect();
-    let input = Value::Prod(vec![Value::i64(pairs.iter().map(|p| p.0).collect()), Value::i64(pairs.iter().map(|p| p.1).collect())]);
+    let input = Value::prod(vec![Value::i64(pairs.iter().map(|p| p.0).collect()), Value::i64(pairs.iter().map(|p| p.1).collect())]);
     let expected = Value::i64(pairs.iter().map(|&(a, b)| gcd(a, b)).collect());
     let rust = || pairs.iter().map(|&(a, b)| gcd(a, b)).collect::<Vec<_>>();
     run_case(cfg, "gcd", "pairs below 2^32", include_str!("../../algorithms/gcd.col"), input, expected, rust);

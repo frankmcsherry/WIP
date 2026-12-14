@@ -47,7 +47,7 @@ pub fn run(cfg: &Cfg) {
             (rng.string(n1, b"abcde"), rng.string(n2, b"abcde"))
         })
         .collect();
-    let input = Value::Prod(vec![
+    let input = Value::prod(vec![
         bytes_col(&pairs.iter().map(|p| &p.0).collect::<Vec<_>>()),
         bytes_col(&pairs.iter().map(|p| &p.1).collect::<Vec<_>>()),
     ]);

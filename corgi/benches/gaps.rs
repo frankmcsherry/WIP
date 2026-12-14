@@ -152,16 +152,14 @@ fn leaf(n: usize) -> Value {
 /// one big `List<Int>` of a single `n`-wide row — per-row ops (reduce/sort/filter/group/scan) fold the
 /// whole column in one bulk pass.
 fn one_list(n: usize) -> Value {
-    Value::List(vec![n].into(), Box::new(Value::i64(scrambled(n))))
+    Value::list(vec![n].into(), Value::i64(scrambled(n)))
 }
 
 /// a SORTED big `List<Int>` (one `n`-wide row of `0..n`) — the equi-join feeds find/slices a haystack
 /// already in key order, so the measurement isolates the join primitives from a sort cost.
 fn sorted_list(n: usize) -> Value {
-    Value::List(
-        vec![n].into(),
-        Box::new(Value::i64((0..n as i64).collect())),
-    )
+    Value::list(
+        vec![n].into(), Value::i64((0..n as i64).collect()))
 }
 
 fn compile(src: &str) -> Graph<NumOp> {
@@ -193,7 +191,7 @@ fn words_text(m: usize, vocab: i64) -> (Value, Vec<u8>) {
         bytes.extend_from_slice(&word5(v % vocab));
     }
     (
-        Value::List(vec![bytes.len()].into(), Box::new(Value::u8(bytes.clone()))),
+        Value::list(vec![bytes.len()].into(), Value::u8(bytes.clone())),
         bytes,
     )
 }
@@ -211,7 +209,7 @@ fn csv_text(m: usize) -> (Value, Vec<u8>) {
         bytes.extend_from_slice((v % 100_000).to_string().as_bytes());
     }
     (
-        Value::List(vec![bytes.len()].into(), Box::new(Value::u8(bytes.clone()))),
+        Value::list(vec![bytes.len()].into(), Value::u8(bytes.clone())),
         bytes,
     )
 }
@@ -762,7 +760,7 @@ fn family_arrange(n: usize, reps: u32) {
         let mut total = 0;
         for &l in &lens { total += l; ends.push(total); }
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
-        let col = Value::List(Bounds::offsets(ends.clone()), Box::new(Value::i64(elems.clone())));
+        let col = Value::list(Bounds::offsets(ends.clone()), Value::i64(elems.clone()));
         let c = rust_t(reps, || {
             black_box(kernels::sort_perm(black_box(&col)));
         });
@@ -807,7 +805,7 @@ fn family_arrange(n: usize, reps: u32) {
         let mut total = 0;
         for &l in &lens { total += l; ends.push(total); }
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
-        let col = Value::List(Bounds::offsets(ends.clone()), Box::new(Value::i64(elems.clone())));
+        let col = Value::list(Bounds::offsets(ends.clone()), Value::i64(elems.clone()));
         let rows = n / 4;
         let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
@@ -875,9 +873,9 @@ fn bench_gather(
     (checked, plain): (&Graph<NumOp>, &Graph<NumOp>),
     arith: fn(i64) -> i64,
 ) {
-    let arg = Value::Prod(vec![
-        Value::List(vec![n].into(), Box::new(Value::i64(idx.to_vec()))),
-        Value::List(vec![n].into(), Box::new(Value::i64(hay.to_vec()))),
+    let arg = Value::prod(vec![
+        Value::list(vec![n].into(), Value::i64(idx.to_vec())),
+        Value::list(vec![n].into(), Value::i64(hay.to_vec())),
     ]);
     let cs = corgi_t(checked, &arg, reps);
     let cr = corgi_t(plain, &arg, reps);
@@ -962,9 +960,9 @@ fn family_chase(r: usize, d: usize, n: usize, reps: u32) {
         cur = b.add(NumOp::Core(Op::Gather), vec![pair]);
     }
     let g = b.finish(cur);
-    let arg = Value::Prod(vec![
-        Value::List(vec![r].into(), Box::new(Value::i64(start.clone()))),
-        Value::List(vec![n].into(), Box::new(Value::i64(h.clone()))),
+    let arg = Value::prod(vec![
+        Value::list(vec![r].into(), Value::i64(start.clone())),
+        Value::list(vec![n].into(), Value::i64(h.clone())),
     ]);
     let craw = corgi_raw_t(&g, &arg, reps);
     let csafe = corgi_t(&g, &arg, reps);

@@ -39,8 +39,8 @@ pub fn run(cfg: &Cfg) {
     let tags = found.iter().map(|f| f.is_none() as usize).collect();
     let values: Vec<&Vec<u8>> = found.iter().flatten().collect();
     let missing = found.iter().filter(|f| f.is_none()).count();
-    let expected = Value::sum(tags, vec![bytes_col(&values), Value::Unit(missing)]);
-    let input = Value::Prod(vec![
+    let expected = Value::sum(tags, vec![bytes_col(&values), Value::unit(missing)]);
+    let input = Value::prod(vec![
         bytes_col(&rows.iter().map(|r| &r.0).collect::<Vec<_>>()),
         bytes_col(&rows.iter().map(|r| &r.1).collect::<Vec<_>>()),
     ]);

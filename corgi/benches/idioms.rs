@@ -83,7 +83,7 @@ fn results(rows: usize, pct: i64, modulus: i64, rng: &mut Rng) -> (Vec<Result<i6
 
 /// a column of one row holding `inner` as a list.
 fn one_row(rows: usize, inner: Value) -> Value {
-    Value::List(Bounds::offsets(vec![rows]), Box::new(inner))
+    Value::list(Bounds::offsets(vec![rows]), inner)
 }
 
 /// `Vec<Vec<i64>>` rows of random length `0..=max`, and the same rows as a corgi list column.
@@ -99,7 +99,7 @@ fn lists(rows: usize, max: i64, rng: &mut Rng) -> (Vec<Vec<i64>>, Value) {
         flat.extend_from_slice(l);
         ends.push(flat.len());
     }
-    (ls, Value::List(Bounds::offsets(ends), Box::new(Value::i64(flat))))
+    (ls, Value::list(Bounds::offsets(ends), Value::i64(flat)))
 }
 
 fn report(case: &str, rows: usize, param: &str, rust: f64, corgi: f64, what: &str) {
@@ -161,7 +161,7 @@ fn shapes(rows: usize) {
             }
         }
     }
-    let input = Value::sum(t, vec![Value::f64(r), Value::Prod(vec![Value::f64(w), Value::f64(h)])]);
+    let input = Value::sum(t, vec![Value::f64(r), Value::prod(vec![Value::f64(w), Value::f64(h)])]);
     let p = corgi("input match (0 (r -> ((r, r) mul, 3.14159) mul), 1 ((w, h) -> (w, h) mul))");
     let rt = best(rows, || {
         black_box(black_box(&shapes).iter().map(|s| match *s { Shape::Circle(r) => r * r * 3.14159, Shape::Rect(w, h) => w * h }).collect::<Vec<f64>>());
@@ -192,7 +192,7 @@ fn field_sum(rows: usize) {
         .map(|_| Row { _a: rng.next(), _b: rng.next(), c: rng.next() % 1000, _d: rng.next(), _e: rng.next(), _f: rng.next(), _g: rng.next(), _h: rng.next() })
         .collect();
     let cols: Vec<Value> = (0..8).map(|k| Value::i64(data.iter().map(|r| if k == 2 { r.c } else { r._a }).collect())).collect();
-    let input = one_row(rows, Value::Prod(cols));
+    let input = one_row(rows, Value::prod(cols));
     let p = corgi("input map (r -> r.2) fold_add");
     let r = best(rows, || {
         black_box(black_box(&data).iter().map(|r| r.c).sum::<i64>());
@@ -213,7 +213,7 @@ fn sum_wide(rows: usize, pct: i64, param: &str) {
     let msgs: Vec<Msg> = t.iter().map(|&t| if t == 0 { Msg::Small(rng.next() % 1000) } else { Msg::Big([rng.next(); 7]) }).collect();
     let small: Vec<i64> = msgs.iter().filter_map(|m| if let Msg::Small(x) = m { Some(*x) } else { None }).collect();
     let big: Vec<Value> = (0..7).map(|k| Value::i64(msgs.iter().filter_map(|m| if let Msg::Big(a) = m { Some(a[k]) } else { None }).collect())).collect();
-    let input = Value::sum(t, vec![Value::i64(small), Value::Prod(big)]);
+    let input = Value::sum(t, vec![Value::i64(small), Value::prod(big)]);
     let p = corgi("input map_variant 0 (x -> (x, 1) add)");
     let mut v = msgs.clone();
     let r = best(rows, || {
@@ -274,7 +274,7 @@ fn sort_results(rows: usize) {
 fn distinct_pairs(rows: usize) {
     let mut rng = Rng(0x5eed);
     let pairs: Vec<(i64, i64)> = (0..rows).map(|_| (rng.next() % 1000, rng.next() % 1000)).collect();
-    let input = one_row(rows, Value::Prod(vec![Value::i64(pairs.iter().map(|p| p.0).collect()), Value::i64(pairs.iter().map(|p| p.1).collect())]));
+    let input = one_row(rows, Value::prod(vec![Value::i64(pairs.iter().map(|p| p.0).collect()), Value::i64(pairs.iter().map(|p| p.1).collect())]));
     let p = corgi("input dedup len");
     let r = best(rows, || {
         black_box(black_box(&pairs).iter().collect::<std::collections::HashSet<_>>().len());
@@ -290,7 +290,7 @@ fn find(rows: usize, sorted: bool, param: &str) {
     if sorted {
         needles.sort_unstable();
     }
-    let input = Value::Prod(vec![one_row(needles.len(), Value::i64(needles.clone())), one_row(rows, Value::i64(hay.clone()))]);
+    let input = Value::prod(vec![one_row(needles.len(), Value::i64(needles.clone())), one_row(rows, Value::i64(hay.clone()))]);
     let p = corgi("let (n, h) = input in (n, h) find");
     let n = needles.len();
     let r = best(n, || {
