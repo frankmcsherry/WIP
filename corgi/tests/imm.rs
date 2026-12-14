@@ -146,10 +146,10 @@ fn pairs_with_a_literal_become_immediates() {
 #[test]
 fn list_immediates_have_only_equality_and_inequality() {
     use corgi::{Builder, CmpOp, NumOp, Shape};
-    let input = Value::List(vec![1, 2, 2, 4].into(), Box::new(Value::int([1, 2, 1, 1])));
+    let input = Value::list(vec![1, 2, 2, 4].into(), Value::int([1, 2, 1, 1]));
     for ne in [false, true] {
         for (constant, equal) in [(vec![1], vec![1, 0, 0, 0]), (vec![], vec![0, 0, 1, 0])] {
-            let Value::Prim(c) = Value::i64(constant) else { unreachable!() };
+            let c = Value::i64(constant).primitive().unwrap().clone();
             let mut b = Builder::<NumOp>::default();
             let i = b.input();
             let out = b.add(CmpOp::ListImm(ne, c), vec![i]);
@@ -184,8 +184,8 @@ fn the_rewrite_keeps_every_answer() {
         bytes.extend(w.bytes());
         ends.push(bytes.len());
     }
-    let as_bytes = Value::List(corgi::Bounds::offsets(ends.clone()), Box::new(Value::u8(bytes.clone())));
-    let as_ints = Value::List(corgi::Bounds::offsets(ends), Box::new(Value::i64(bytes.iter().map(|&b| b as i64).collect())));
+    let as_bytes = Value::list(corgi::Bounds::offsets(ends.clone()), Value::u8(bytes.clone()));
+    let as_ints = Value::list(corgi::Bounds::offsets(ends), Value::i64(bytes.iter().map(|&b| b as i64).collect()));
     for src in ["(input, \"ab\") eq", "(input, \"ab\") ne", "(\"ab\", input) eq", "(input, \"\") eq", "(input, \"abc\") ne"] {
         for col in [&as_bytes, &as_ints] {
             assert_eq!(run(src, col.clone()), run_pair(src, col.clone()), "{src}");

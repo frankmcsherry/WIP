@@ -16,7 +16,7 @@ use crate::value::Value;
 /// a string literal as a `List<Int>` value (one list of its UTF-8 bytes, held as bytes). `"…"`
 /// lowers to `Op::Lit` of this, broadcasting it to the input's length like any constant.
 pub(crate) fn str_value(bytes: Vec<u8>) -> Value {
-    Value::List(vec![bytes.len()].into(), Box::new(Value::u8(bytes)))
+    Value::list(vec![bytes.len()].into(), Value::u8(bytes))
 }
 
 /// which op idents take a trailing numeric argument — i.e. where a number follows the name.

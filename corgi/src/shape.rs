@@ -27,13 +27,13 @@ pub(crate) const ONE_FIELD: &str = " (a one-field tuple: parentheses build a tup
 
 /// the structural shape of a concrete value.
 pub fn shape_of_value(v: &Value) -> Shape {
-    match v {
-        Value::Prim(p) if p.is_int() => Shape::Int,
-        Value::Prim(_) => Shape::Float,
-        Value::Prod(cols) => Shape::Prod(cols.iter().map(shape_of_value).collect()),
-        Value::Sum(_, variants) => Shape::Sum(variants.iter().map(shape_of_value).collect()),
-        Value::List(_, vals) => Shape::List(Box::new(shape_of_value(vals))),
-        Value::Unit(_) => Shape::Unit,
+    match v.view() {
+        crate::View::Int => Shape::Int,
+        crate::View::Float => Shape::Float,
+        crate::View::Prod(cols) => Shape::Prod(cols.iter().map(shape_of_value).collect()),
+        crate::View::Sum(_, variants) => Shape::Sum(variants.iter().map(shape_of_value).collect()),
+        crate::View::List(_, vals) => Shape::List(Box::new(shape_of_value(vals))),
+        crate::View::Unit => Shape::Unit,
     }
 }
 

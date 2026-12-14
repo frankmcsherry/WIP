@@ -43,13 +43,13 @@ fn patterns(next: &mut impl FnMut() -> u64) -> Vec<(&'static str, Bounds)> {
     vec![
         ("no rows", Bounds::offsets(vec![])),
         ("all empty", Bounds::offsets(vec![0; 5])),
-        ("all empty, stride", Bounds::Stride(0, 4)),
+        ("all empty, stride", Bounds::uniform_rows(0, 4)),
         ("one row", Bounds::offsets(ends(&one))),
         ("one row, long", Bounds::offsets(vec![37])),
         ("uniform, offsets", Bounds::offsets(ends(&[4; 7]))),
-        ("uniform, stride", Bounds::Stride(4, 7)),
+        ("uniform, stride", Bounds::uniform_rows(4, 7)),
         ("one each, offsets", Bounds::offsets(ends(&[1; 9]))),
-        ("one each, stride", Bounds::Stride(1, 9)),
+        ("one each, stride", Bounds::uniform_rows(1, 9)),
         ("longest first", Bounds::offsets(ends(&descending))),
         ("longest first, then empty rows", Bounds::offsets(ends(&[5, 3, 3, 1, 0, 0]))),
         ("uniform, then empty rows", Bounds::offsets(ends(&[4, 4, 4, 0, 0]))),
@@ -69,7 +69,7 @@ fn ints(next: &mut impl FnMut() -> u64, n: usize, m: u64) -> Vec<i64> {
 fn short_lists(next: &mut impl FnMut() -> u64, n: usize) -> Value {
     let lens: Vec<usize> = (0..n).map(|_| (next() % 4) as usize).collect();
     let total = lens.iter().sum();
-    Value::List(ends(&lens).into(), Box::new(Value::i64(ints(next, total, 100))))
+    Value::list(ends(&lens).into(), Value::i64(ints(next, total, 100)))
 }
 
 fn norm(v: Value) -> Value {
@@ -95,7 +95,7 @@ fn fold_graph(body: &Graph<NumOp>, scan: bool) -> Graph<NumOp> {
 /// the reference: per row, the body over one row at a time. The row's final state, and (for a
 /// scan) its outputs in order.
 fn per_row(body: &Graph<NumOp>, seed: &Value, list: &Value, scan: bool) -> Vec<(Value, Vec<Value>)> {
-    let Value::List(bounds, vals) = list else { panic!("the fold's list") };
+    let Some((bounds, vals)) = list.as_list() else { panic!("the fold's list") };
     let mut start = 0;
     bounds
         .to_vec()
@@ -105,7 +105,7 @@ fn per_row(body: &Graph<NumOp>, seed: &Value, list: &Value, scan: bool) -> Vec<(
             let mut acc = gather(seed, &[r]);
             let mut outs = Vec::new();
             for p in start..end {
-                let out = eval_graph(body, Value::Prod(vec![acc, gather(vals, &[p])]));
+                let out = eval_graph(body, Value::prod(vec![acc, gather(vals, &[p])]));
                 if scan {
                     let [state, o]: [Value; 2] = out.into_prod("scan body").unwrap().try_into().unwrap();
                     acc = state;
@@ -124,7 +124,7 @@ fn per_row(body: &Graph<NumOp>, seed: &Value, list: &Value, scan: bool) -> Vec<(
 /// per-row reference.
 fn check(what: &str, body_src: &str, scan: bool, seed: &Value, list: &Value) {
     let body = parse_ml(body_src).unwrap_or_else(|e| panic!("{body_src}: {e}"));
-    let out = eval_graph(&fold_graph(&body, scan), Value::Prod(vec![seed.clone(), list.clone()]));
+    let out = eval_graph(&fold_graph(&body, scan), Value::prod(vec![seed.clone(), list.clone()]));
     let expect = per_row(&body, seed, list, scan);
     let (state, outs) = if scan {
         let [s, o]: [Value; 2] = out.into_prod("FoldScan output").unwrap().try_into().unwrap();
@@ -137,12 +137,12 @@ fn check(what: &str, body_src: &str, scan: bool, seed: &Value, list: &Value) {
         assert_eq!(norm(gather(&state, &[r])), norm(acc), "{what}: row {r}'s state");
         if let Some(o) = &outs {
             let got = norm(gather(o, &[r]));
-            let Value::List(b, vals) = &got else { panic!("{what}: FoldScan output is a list") };
+            let Some((b, vals)) = got.as_list() else { panic!("{what}: FoldScan output is a list") };
             assert_eq!(b.to_vec(), vec![routs.len()], "{what}: row {r}'s output count");
             if !routs.is_empty() {
                 let srcs: Vec<&Value> = routs.iter().collect();
                 let want = gather_lanes(&srcs, &(0..routs.len()).collect::<Vec<_>>(), &vec![0; routs.len()]);
-                assert_eq!(**vals, norm(want), "{what}: row {r}'s outputs");
+                assert_eq!(*vals, norm(want), "{what}: row {r}'s outputs");
             }
         }
     }
@@ -154,10 +154,10 @@ fn fold_and_foldscan_match_a_per_row_reference() {
     let pats = patterns(&mut next);
     for (pattern, bounds) in pats {
         let n = bounds.to_vec().len();
-        let list = Value::List(bounds.clone(), Box::new(Value::i64(ints(&mut next, bounds.to_vec().last().copied().unwrap_or(0), 10))));
+        let list = Value::list(bounds.clone(), Value::i64(ints(&mut next, bounds.to_vec().last().copied().unwrap_or(0), 10)));
         let refs = |next: &mut dyn FnMut() -> u64| {
             let mut g = || next();
-            Value::Prod(vec![short_lists(&mut g, n), short_lists(&mut g, n)])
+            Value::prod(vec![short_lists(&mut g, n), short_lists(&mut g, n)])
         };
         // (state, seed, fold body, foldscan body): the scan body returns (state, output).
         let cases: Vec<(&str, Value, &str, &str)> = vec![
@@ -169,7 +169,7 @@ fn fold_and_foldscan_match_a_per_row_reference() {
             ),
             (
                 "a tuple",
-                Value::Prod(vec![Value::i64(ints(&mut next, n, 100)), Value::i64(ints(&mut next, n, 100))]),
+                Value::prod(vec![Value::i64(ints(&mut next, n, 100)), Value::i64(ints(&mut next, n, 100))]),
                 "let ((s, c), x) = input in (((s, 3) mul, x) add, (c, 1) add)",
                 "let ((s, c), x) = input in ((((s, 3) mul, x) add, (c, 1) add), s)",
             ),
@@ -209,13 +209,13 @@ fn fold_and_foldscan_match_a_per_row_reference() {
             ),
             (
                 "unit",
-                Value::Unit(n),
+                Value::unit(n),
                 "let (a, x) = input in a",
                 "let (a, x) = input in (a, x)",
             ),
             (
                 "a leaf, a list and a sum",
-                Value::Prod(vec![
+                Value::prod(vec![
                     Value::i64(ints(&mut next, n, 100)),
                     short_lists(&mut next, n),
                     two_lanes(&mut next, n, |g, k| Value::i64((0..k).map(|_| (g() % 100) as i64).collect())),
@@ -231,7 +231,7 @@ fn fold_and_foldscan_match_a_per_row_reference() {
             check(&format!("{pattern}, {state} (foldscan)"), scan, true, seed, &list);
         }
         // the elements themselves lists: each round gathers whole rows of the payload.
-        let nested = Value::List(bounds.clone(), Box::new(short_lists(&mut next, bounds.to_vec().last().copied().unwrap_or(0))));
+        let nested = Value::list(bounds.clone(), short_lists(&mut next, bounds.to_vec().last().copied().unwrap_or(0)));
         let seed = Value::i64(ints(&mut next, n, 100));
         check(&format!("{pattern}, list elements"), "let (a, x) = input in ((a, 3) mul, x fold_add) add", false, &seed, &nested);
         check(

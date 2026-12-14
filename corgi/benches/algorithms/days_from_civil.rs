@@ -21,13 +21,13 @@ pub fn run(cfg: &Cfg) {
     let mut rng = Rng::new(10);
     let dates: Vec<(i64, i64, i64)> =
         (0..cfg.rows).map(|_| (1900 + rng.below(201), 1 + rng.below(12), 1 + rng.below(28))).collect();
-    let input = Value::Prod(vec![
+    let input = Value::prod(vec![
         Value::i64(dates.iter().map(|d| d.0).collect()),
         Value::i64(dates.iter().map(|d| d.1).collect()),
         Value::i64(dates.iter().map(|d| d.2).collect()),
     ]);
     let days: Vec<i64> = dates.iter().map(|&(y, m, d)| days_from_civil(y, m, d)).collect();
-    let expected = Value::Prod(vec![
+    let expected = Value::prod(vec![
         Value::i64(days.clone()),
         Value::i64(days.iter().map(|&z| weekday(z)).collect()),
     ]);

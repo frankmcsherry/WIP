@@ -20,7 +20,7 @@ fn tuple_eta_uses_checked_arity_and_unit_fields() {
 fn unit_field_becomes_unit() {
     let g = compiled("input.1", &Shape::Prod(vec![Shape::Int, Shape::Unit]));
     assert!(matches!(g.nodes[g.output].kind, NodeKind::Op(NumOp::Core(Op::Unit))));
-    assert_eq!(eval_graph(&g, Value::Prod(vec![Value::i64(vec![7,8]), Value::Unit(2)])), Value::Unit(2));
+    assert_eq!(eval_graph(&g, Value::prod(vec![Value::i64(vec![7,8]), Value::unit(2)])), Value::unit(2));
 }
 
 #[test]

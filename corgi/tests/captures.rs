@@ -33,13 +33,13 @@ fn cap_list_of_a_list_agrees_with_gather() {
 /// read.
 #[test]
 fn a_miss_survives_gathering_lists_twice() {
-    let at = |n: i64| Value::List(vec![1].into(), Box::new(Value::i64(vec![n])));
+    let at = |n: i64| Value::list(vec![1].into(), Value::i64(vec![n]));
     // one row holding the lists [7] and [9]
-    let h = Value::List(vec![2].into(), Box::new(Value::List(vec![1, 2].into(), Box::new(Value::i64(vec![7, 9])))));
-    let input = Value::Prod(vec![at(1), at(1), h]);
+    let h = Value::list(vec![2].into(), Value::list(vec![1, 2].into(), Value::i64(vec![7, 9])));
+    let input = Value::prod(vec![at(1), at(1), h]);
     let routed = run("let (p, q, h) = input in (q, (p, h) gather) gather", input.clone());
     let copied = run("let (p, q, h) = input in (q, (p, h) gather clone) gather", input);
-    let empty = Value::List(vec![1].into(), Box::new(Value::List(vec![0].into(), Box::new(Value::i64(vec![])))));
+    let empty = Value::list(vec![1].into(), Value::list(vec![0].into(), Value::i64(vec![])));
     assert_eq!(routed, copied);
     assert_eq!(routed, empty);
 }

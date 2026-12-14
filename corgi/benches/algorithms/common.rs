@@ -71,7 +71,7 @@ fn list_col<B, T: AsRef<[B]>>(rows: &[T], values: impl FnOnce(&[T]) -> Value) ->
         end += r.as_ref().len();
         ends.push(end);
     }
-    Value::List(ends.into(), Box::new(values(rows)))
+    Value::list(ends.into(), values(rows))
 }
 
 /// the graph a `Program` runs for `src`: constants as immediates, dead nodes dropped.

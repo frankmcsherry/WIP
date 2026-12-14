@@ -55,7 +55,7 @@ fn list(lens: &[usize]) -> (Value, Vec<i64>) {
     let total: usize = lens.iter().sum();
     let vals: Vec<i64> = (0..total as u64).map(|x| (x.wrapping_mul(2654435761) % 1000) as i64).collect();
     let ends: Vec<usize> = lens.iter().scan(0, |e, &l| { *e += l; Some(*e) }).collect();
-    (Value::List(Bounds::offsets(ends), Box::new(Value::i64(vals.clone()))), vals)
+    (Value::list(Bounds::offsets(ends), Value::i64(vals.clone())), vals)
 }
 
 fn compile(src: &str) -> Program {
@@ -79,7 +79,7 @@ fn main() {
     for &(n, k) in shapes {
         let lens = vec![k; n];
         let (offsets, vals) = list(&lens);
-        let stride = Value::List(Bounds::Stride(k, n), Box::new(Value::i64(vals.clone())));
+        let stride = Value::list(Bounds::uniform_rows(k, n), Value::i64(vals.clone()));
         let e = n * k;
         let rust = best(e, batches, || {
             let v = black_box(&vals);
@@ -142,9 +142,9 @@ fn main() {
         let ps: Vec<(Vec<u8>, Vec<u8>)> = (0..pairs).map(|_| (string(), string())).collect();
         let column = |xs: Vec<&Vec<u8>>| {
             let ends: Vec<usize> = xs.iter().scan(0, |e, x| { *e += x.len(); Some(*e) }).collect();
-            Value::List(ends.into(), Box::new(Value::u8(xs.into_iter().flatten().copied().collect())))
+            Value::list(ends.into(), Value::u8(xs.into_iter().flatten().copied().collect()))
         };
-        let input = Value::Prod(vec![
+        let input = Value::prod(vec![
             column(ps.iter().map(|p| &p.0).collect()),
             column(ps.iter().map(|p| &p.1).collect()),
         ]);

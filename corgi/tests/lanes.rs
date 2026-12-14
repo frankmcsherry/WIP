@@ -27,7 +27,7 @@ fn sum(rows: usize, lanes: usize, prod: bool, rng: &mut Rng) -> (Value, Vec<(usi
     }
     let variants = cols
         .into_iter()
-        .map(|(a, b)| if prod { Value::Prod(vec![Value::i64(a), Value::i64(b)]) } else { Value::i64(a) })
+        .map(|(a, b)| if prod { Value::prod(vec![Value::i64(a), Value::i64(b)]) } else { Value::i64(a) })
         .collect();
     let rows_out = tags.iter().enumerate().map(|(r, &t)| (t, r as i64)).collect();
     (Value::sum(tags, variants), rows_out)
@@ -44,7 +44,7 @@ fn unwrap_reads_each_row_from_its_lane() {
                 let firsts: Vec<i64> = want.iter().map(|&(_, r)| r).collect();
                 let expect = if prod {
                     let seconds: Vec<i64> = want.iter().map(|&(t, r)| r * 10 + t as i64).collect();
-                    Value::Prod(vec![Value::i64(firsts), Value::i64(seconds)])
+                    Value::prod(vec![Value::i64(firsts), Value::i64(seconds)])
                 } else {
                     Value::i64(firsts)
                 };
@@ -67,11 +67,11 @@ fn unweave_counts_each_rows_elements_per_lane() {
             if rows > 0 {
                 ends.push(total);
             }
-            let input = Value::List(Bounds::offsets(ends.clone()), Box::new(inner));
+            let input = Value::list(Bounds::offsets(ends.clone()), inner);
             let got = run("input unweave", input);
             let mut expect = Vec::new();
             let tag_list: Vec<u8> = want.iter().map(|&(t, _)| t as u8).collect();
-            expect.push(Value::List(Bounds::offsets(ends.clone()), Box::new(Value::u8(tag_list))));
+            expect.push(Value::list(Bounds::offsets(ends.clone()), Value::u8(tag_list)));
             for l in 0..lanes {
                 let (mut lb, mut vals, mut start) = (Vec::new(), Vec::new(), 0);
                 for &end in &ends {
@@ -79,9 +79,9 @@ fn unweave_counts_each_rows_elements_per_lane() {
                     lb.push(vals.len());
                     start = end;
                 }
-                expect.push(Value::List(Bounds::offsets(lb), Box::new(Value::i64(vals))));
+                expect.push(Value::list(Bounds::offsets(lb), Value::i64(vals)));
             }
-            assert_eq!(got, Value::Prod(expect), "lanes {lanes}, rows {rows}");
+            assert_eq!(got, Value::prod(expect), "lanes {lanes}, rows {rows}");
         }
     }
 }

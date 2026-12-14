@@ -36,7 +36,7 @@
 //!   Unit  = 4, n
 //! ```
 
-use crate::value::{Bounds, Prim, Tags, Value};
+use crate::value::{Repr, Partition, Assignment, Storage, Bounds, Prim, Tags, Value};
 
 /// Round a byte count up to a whole number of 64-bit words.
 #[inline]
@@ -45,44 +45,44 @@ fn pad8(n: usize) -> usize { (n + 7) & !7 }
 /// The exact number of bytes [`write_to`] emits for `v` — always a multiple of 8.
 pub fn length_in_bytes(v: &Value) -> usize {
     match v {
-        Value::Prim(p) => 24 + pad8(prim_payload_len(p)),
-        Value::Prod(cols) => 16 + cols.iter().map(length_in_bytes).sum::<usize>(),
-        Value::Sum(tags, lanes) => {
+        Value(Repr::Prim(p)) => 24 + pad8(prim_payload_len(p)),
+        Value(Repr::Prod(cols)) => 16 + cols.iter().map(length_in_bytes).sum::<usize>(),
+        Value(Repr::Sum(tags, lanes)) => {
             8 + tags_len(tags)                          // the Sum word, then the assignment
                 + 8                                     // the lane count
                 + lanes.iter().map(length_in_bytes).sum::<usize>()
         }
-        Value::List(bounds, values) => 8 + bounds_len(bounds) + length_in_bytes(values),
-        Value::Unit(_) => 16,
+        Value(Repr::List(bounds, values)) => 8 + bounds_len(bounds) + length_in_bytes(values),
+        Value(Repr::Unit(_)) => 16,
     }
 }
 
 /// Serialize `v`. The byte count matches [`length_in_bytes`] exactly.
 pub fn write_to<W: std::io::Write>(v: &Value, writer: &mut W) -> std::io::Result<()> {
     match v {
-        Value::Prim(p) => {
+        Value(Repr::Prim(p)) => {
             word(writer, 0)?;
             write_prim(p, writer)
         }
-        Value::Prod(cols) => {
+        Value(Repr::Prod(cols)) => {
             word(writer, 1)?;
             word(writer, cols.len() as u64)?;
             for c in cols { write_to(c, writer)?; }
             Ok(())
         }
-        Value::Sum(tags, lanes) => {
+        Value(Repr::Sum(tags, lanes)) => {
             word(writer, 2)?;
             write_tags(tags, writer)?;
             word(writer, lanes.len() as u64)?;
             for lane in lanes { write_to(lane, writer)?; }
             Ok(())
         }
-        Value::List(bounds, values) => {
+        Value(Repr::List(bounds, values)) => {
             word(writer, 3)?;
             write_bounds(bounds, writer)?;
             write_to(values, writer)
         }
-        Value::Unit(n) => {
+        Value(Repr::Unit(n)) => {
             word(writer, 4)?;
             word(writer, *n as u64)
         }
@@ -171,22 +171,22 @@ pub(crate) const MAX_DEPTH: usize = 128;
 /// Cost is O(nodes), not O(rows) — it reads declarations, never payloads.
 pub fn declared_rows(v: &Value) -> u64 {
     match v {
-        Value::Prim(p) => prim_len(p) as u64,
-        Value::Prod(cols) => cols.iter().map(declared_rows).max().unwrap_or(0),
-        Value::Sum(tags, lanes) => (tags.len() as u64)
+        Value(Repr::Prim(p)) => prim_len(p) as u64,
+        Value(Repr::Prod(cols)) => cols.iter().map(declared_rows).max().unwrap_or(0),
+        Value(Repr::Sum(tags, lanes)) => (tags.len() as u64)
             .max(lanes.iter().map(declared_rows).max().unwrap_or(0)),
-        Value::List(bounds, values) => (bounds_rows(bounds) as u64)
+        Value(Repr::List(bounds, values)) => (bounds_rows(bounds) as u64)
             .max(bounds_total(bounds))
             .max(declared_rows(values)),
-        Value::Unit(n) => *n as u64,
+        Value(Repr::Unit(n)) => *n as u64,
     }
 }
 
 /// A partition's row count, without touching its values.
 fn bounds_rows(bounds: &Bounds) -> usize {
     match bounds {
-        Bounds::Offsets(v) => v.len(),
-        Bounds::Stride(_, rows) => *rows,
+        Bounds(Partition::Offsets(v)) => v.len(),
+        Bounds(Partition::Stride(_, rows)) => *rows,
     }
 }
 
@@ -194,8 +194,8 @@ fn bounds_rows(bounds: &Bounds) -> usize {
 /// reachable from outside on values the checks have not seen.
 fn bounds_total(bounds: &Bounds) -> u64 {
     match bounds {
-        Bounds::Offsets(v) => v.last().copied().unwrap_or(0) as u64,
-        Bounds::Stride(k, rows) => (*k as u64).saturating_mul(*rows as u64),
+        Bounds(Partition::Offsets(v)) => v.last().copied().unwrap_or(0) as u64,
+        Bounds(Partition::Stride(k, rows)) => (*k as u64).saturating_mul(*rows as u64),
     }
 }
 
@@ -203,9 +203,9 @@ fn bounds_total(bounds: &Bounds) -> u64 {
 /// reader of it.)
 fn prim_len(p: &Prim) -> usize {
     match p {
-        Prim::U8(v) => v.len(),
-        Prim::I64(v) => v.len(),
-        Prim::F64(v) => v.len(),
+        Prim(Storage::U8(v)) => v.len(),
+        Prim(Storage::I64(v)) => v.len(),
+        Prim(Storage::F64(v)) => v.len(),
     }
 }
 
@@ -223,9 +223,9 @@ fn word<W: std::io::Write>(writer: &mut W, x: u64) -> std::io::Result<()> {
 /// The stored size of a leaf's payload, before word padding.
 fn prim_payload_len(p: &Prim) -> usize {
     match p {
-        Prim::U8(v) => v.len(),
-        Prim::I64(v) => 8 * v.len(),
-        Prim::F64(v) => 8 * v.len(),
+        Prim(Storage::U8(v)) => v.len(),
+        Prim(Storage::I64(v)) => 8 * v.len(),
+        Prim(Storage::F64(v)) => 8 * v.len(),
     }
 }
 
@@ -234,9 +234,9 @@ fn prim_payload_len(p: &Prim) -> usize {
 /// with zeros to keep whatever follows word-aligned.
 fn write_prim<W: std::io::Write>(p: &Prim, writer: &mut W) -> std::io::Result<()> {
     let (storage, len) = match p {
-        Prim::U8(v) => (8u64, v.len()),
-        Prim::I64(v) => (64, v.len()),
-        Prim::F64(v) => (FLOAT, v.len()),
+        Prim(Storage::U8(v)) => (8u64, v.len()),
+        Prim(Storage::I64(v)) => (64, v.len()),
+        Prim(Storage::F64(v)) => (FLOAT, v.len()),
     };
     word(writer, storage)?;
     word(writer, len as u64)?;
@@ -244,9 +244,9 @@ fn write_prim<W: std::io::Write>(p: &Prim, writer: &mut W) -> std::io::Result<()
     // wide storages go out through a word-at-a-time loop over a reusable stack buffer. This is
     // still a linear scan of the column with no per-row allocation or dispatch.
     match p {
-        Prim::U8(v) => writer.write_all(v)?,
-        Prim::I64(v) => write_le(writer, v.iter().map(|&x| x.to_le_bytes()))?,
-        Prim::F64(v) => write_le(writer, v.iter().map(|&x| x.to_le_bytes()))?,
+        Prim(Storage::U8(v)) => writer.write_all(v)?,
+        Prim(Storage::I64(v)) => write_le(writer, v.iter().map(|&x| x.to_le_bytes()))?,
+        Prim(Storage::F64(v)) => write_le(writer, v.iter().map(|&x| x.to_le_bytes()))?,
     }
     let pad = pad8(prim_payload_len(p)) - prim_payload_len(p);
     if pad > 0 { writer.write_all(&[0u8; 8][..pad])?; }
@@ -270,8 +270,8 @@ fn write_le<W: std::io::Write, const N: usize, I: Iterator<Item = [u8; N]>>(writ
 /// The byte count of an encoded [`Bounds`], form word included.
 fn bounds_len(bounds: &Bounds) -> usize {
     match bounds {
-        Bounds::Offsets(v) => 16 + 8 * v.len(),
-        Bounds::Stride(..) => 24,
+        Bounds(Partition::Offsets(v)) => 16 + 8 * v.len(),
+        Bounds(Partition::Stride(..)) => 24,
     }
 }
 
@@ -280,13 +280,13 @@ fn bounds_len(bounds: &Bounds) -> usize {
 /// would throw that away at exactly the moment it costs the most.
 fn write_bounds<W: std::io::Write>(bounds: &Bounds, writer: &mut W) -> std::io::Result<()> {
     match bounds {
-        Bounds::Offsets(v) => {
+        Bounds(Partition::Offsets(v)) => {
             word(writer, 0)?;
             word(writer, v.len() as u64)?;
             for &e in v.iter() { word(writer, e as u64)?; }
             Ok(())
         }
-        Bounds::Stride(k, rows) => {
+        Bounds(Partition::Stride(k, rows)) => {
             word(writer, 1)?;
             word(writer, *k as u64)?;
             word(writer, *rows as u64)
@@ -380,7 +380,7 @@ const MIN_VALUE_BYTES: usize = 16;
 
 fn read_value(r: &mut Reader) -> Result<Value, String> {
     match r.word()? {
-        0 => Ok(Value::Prim(read_prim(r)?)),
+        0 => Ok(Value(Repr::Prim(read_prim(r)?))),
         1 => {
             let n = r.count(MIN_VALUE_BYTES, "product fields")?;
             let mut cols = Vec::with_capacity(n);
@@ -395,7 +395,7 @@ fn read_value(r: &mut Reader) -> Result<Value, String> {
                     return Err(format!("corgi::bytes: product field {bad} has {} rows, field 0 has {rows}", cols[bad].len()));
                 }
             }
-            Ok(Value::Prod(cols))
+            Ok(Value(Repr::Prod(cols)))
         }
         2 => {
             let tags = read_tags(r)?;
@@ -406,15 +406,15 @@ fn read_value(r: &mut Reader) -> Result<Value, String> {
                 lanes.push(r.nested(read_value)?);
             }
             check_sum(&tags, &lanes)?;
-            Ok(Value::Sum(tags, lanes))
+            Ok(Value(Repr::Sum(tags, lanes)))
         }
         3 => {
             let bounds = read_bounds(r)?;
             let values = r.nested(read_value)?;
             check_list(&bounds, &values)?;
-            Ok(Value::List(bounds, Box::new(values)))
+            Ok(Value(Repr::List(bounds, Box::new(values))))
         }
-        4 => Ok(Value::Unit(r.word()? as usize)),
+        4 => Ok(Value(Repr::Unit(r.word()? as usize))),
         other => Err(format!("corgi::bytes: bad value tag {other}")),
     }
 }
@@ -450,7 +450,7 @@ fn read_tags(r: &mut Reader) -> Result<Tags, String> {
     match r.word()? {
         0 => {
             let tags = read_prim(r)?;
-            if !matches!(tags, Prim::U8(_)) {
+            if !matches!(tags, Prim(Storage::U8(_))) {
                 // `Value::sum` stores the discriminant as a u8 and asserts the arity fits it; a
                 // wider discriminant off the wire would be a shape corgi cannot construct.
                 return Err("corgi::bytes: sum discriminant must be a u8 leaf".into());
@@ -460,12 +460,12 @@ fn read_tags(r: &mut Reader) -> Result<Tags, String> {
             if offsets.len() != tags.len() {
                 return Err(format!("corgi::bytes: {} sum offsets for {} tags", offsets.len(), tags.len()));
             }
-            Ok(Tags::Column(tags, std::sync::Arc::new(offsets)))
+            Ok(Tags(Assignment::Column(tags, std::sync::Arc::new(offsets))))
         }
         1 => {
             let tag = r.word()? as usize;
             let rows = r.word()? as usize;
-            Ok(Tags::Const(tag, rows))
+            Ok(Tags(Assignment::Const(tag, rows)))
         }
         other => Err(format!("corgi::bytes: bad sum tag form {other}")),
     }
@@ -473,14 +473,14 @@ fn read_tags(r: &mut Reader) -> Result<Tags, String> {
 
 fn write_tags<W: std::io::Write>(tags: &Tags, writer: &mut W) -> std::io::Result<()> {
     match tags {
-        Tags::Column(t, offsets) => {
+        Tags(Assignment::Column(t, offsets)) => {
             word(writer, 0)?;
             write_prim(t, writer)?;
             word(writer, offsets.len() as u64)?;
             for &o in offsets.iter() { word(writer, o as u64)?; }
             Ok(())
         }
-        Tags::Const(tag, rows) => {
+        Tags(Assignment::Const(tag, rows)) => {
             word(writer, 1)?;
             word(writer, *tag as u64)?;
             word(writer, *rows as u64)
@@ -492,8 +492,8 @@ fn write_tags<W: std::io::Write>(tags: &Tags, writer: &mut W) -> std::io::Result
 fn tags_len(tags: &Tags) -> usize {
     match tags {
         // form, then the discriminant leaf (bits, len, payload), then the offsets (count, words).
-        Tags::Column(t, offsets) => 8 + 16 + pad8(prim_payload_len(t)) + 8 + 8 * offsets.len(),
-        Tags::Const(..) => 24, // form, tag, rows — whatever the row count
+        Tags(Assignment::Column(t, offsets)) => 8 + 16 + pad8(prim_payload_len(t)) + 8 + 8 * offsets.len(),
+        Tags(Assignment::Const(..)) => 24, // form, tag, rows — whatever the row count
     }
 }
 
@@ -502,7 +502,7 @@ fn tags_len(tags: &Tags) -> usize {
 fn check_list(bounds: &Bounds, values: &Value) -> Result<(), String> {
     let rows = values.len();
     match bounds {
-        Bounds::Offsets(ends) => {
+        Bounds(Partition::Offsets(ends)) => {
             let mut prev = 0;
             for (i, &e) in ends.iter().enumerate() {
                 if e < prev {
@@ -514,7 +514,7 @@ fn check_list(bounds: &Bounds, values: &Value) -> Result<(), String> {
                 return Err(format!("corgi::bytes: list bounds reach {prev} over {rows} values"));
             }
         }
-        Bounds::Stride(k, n) => {
+        Bounds(Partition::Stride(k, n)) => {
             let total = k.checked_mul(*n).ok_or_else(|| format!("corgi::bytes: list stride {k} x {n} rows overflows"))?;
             if total > rows {
                 return Err(format!("corgi::bytes: list stride {k} x {n} rows reaches {total} over {rows} values"));
@@ -539,9 +539,9 @@ fn read_prim(r: &mut Reader) -> Result<Prim, String> {
     };
     let bytes = r.payload(payload)?;
     Ok(match storage {
-        8 => Prim::U8(Arc::new(bytes.to_vec())),
-        64 => Prim::I64(Arc::new(read_le(bytes, i64::from_le_bytes))),
-        _ => Prim::F64(Arc::new(read_le(bytes, u64::from_le_bytes))),
+        8 => Prim(Storage::U8(Arc::new(bytes.to_vec()))),
+        64 => Prim(Storage::I64(Arc::new(read_le(bytes, i64::from_le_bytes)))),
+        _ => Prim(Storage::F64(Arc::new(read_le(bytes, u64::from_le_bytes)))),
     })
 }
 
@@ -562,11 +562,12 @@ fn read_bounds(r: &mut Reader) -> Result<Bounds, String> {
         1 => {
             let stride = r.word()? as usize;
             let rows = r.word()? as usize;
-            Ok(Bounds::Stride(stride, rows))
+            Ok(Bounds(Partition::Stride(stride, rows)))
         }
         other => Err(format!("corgi::bytes: bad bounds form {other}")),
     }
 }
 
 #[cfg(test)]
+#[path = "bytes/test.rs"]
 mod test;

@@ -20,7 +20,7 @@ fn strings(rows: &[&str]) -> Value {
         bytes.extend_from_slice(r.as_bytes());
         ends.push(bytes.len());
     }
-    Value::List(ends.into(), Box::new(Value::u8(bytes)))
+    Value::list(ends.into(), Value::u8(bytes))
 }
 
 #[test]

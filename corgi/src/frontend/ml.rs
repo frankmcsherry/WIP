@@ -101,9 +101,8 @@ use super::{resolve, retired, str_value, takes_num};
 use crate::graph::{Builder, Graph, Node, NodeKind};
 use crate::ops::{CmpOp, NumOp, Op, Pattern, Pred};
 use crate::shape::Shape;
-use crate::value::{Prim, Scalar, Value};
+use crate::value::{Scalar, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 // ----- tokens ------------------------------------------------------------
 
@@ -999,7 +998,7 @@ impl<'a> P<'a> {
             Some(Tok::Num(n)) => {
                 Const::Leaf(Scalar::Int(i64::try_from(n).map_err(|_| format!("{n} does not fit in an Int (an i64)"))?))
             }
-            Some(Tok::Lit(Value::Prim(p))) => Const::Leaf(Scalar::of(&p, 0)),
+            Some(Tok::Lit(v)) if v.primitive().is_some() => Const::Leaf(Scalar::of(v.primitive().unwrap(), 0)),
             Some(Tok::Str(bytes)) => Const::List(bytes.into_iter().map(|b| Const::Leaf(Scalar::Int(b as i64))).collect()),
             Some(Tok::LParen) => Const::Tuple(self.constants(Tok::RParen)?),
             Some(Tok::LBracket) => Const::List(self.constants(Tok::RBracket)?),
@@ -1138,12 +1137,12 @@ fn column(cs: &[&Const], shape: &Shape) -> Value {
             Scalar::Int(x) => x,
             Scalar::Float(_) => unreachable!("an Int constant"),
         })),
-        Shape::Float => Value::Prim(Prim::F64(Arc::new(cs.iter().map(|c| match leaf(c) {
-            Scalar::Float(k) => k,
+        Shape::Float => Value::f64(cs.iter().map(|c| match leaf(c) {
+            Scalar::Float(k) => crate::f64_of_key(k),
             Scalar::Int(_) => unreachable!("a Float constant"),
-        }).collect()))),
-        Shape::Unit => Value::Unit(cs.len()),
-        Shape::Prod(fields) => Value::Prod(
+        }).collect()),
+        Shape::Unit => Value::unit(cs.len()),
+        Shape::Prod(fields) => Value::product(cs.len(),
             fields
                 .iter()
                 .enumerate()
@@ -1163,7 +1162,7 @@ fn column(cs: &[&Const], shape: &Shape) -> Value {
                 items.extend(xs);
                 ends.push(items.len());
             }
-            Value::List(ends.into(), Box::new(column(&items, elem)))
+            Value::list(ends.into(), column(&items, elem))
         }
         Shape::Sum(_) => unreachable!("no constant is a sum"),
     }

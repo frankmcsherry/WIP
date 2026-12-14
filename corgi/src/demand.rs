@@ -63,23 +63,26 @@ impl Demand {
     /// are retained. Leaves keep their buffers. A shape mismatch is an error.
     pub fn project(&self, value: crate::Value) -> Result<crate::Value, String> {
         use crate::Value;
-        match (self, value) {
-            (Demand::All, value) => Ok(value),
-            (Demand::None, value) => Ok(Value::Unit(value.len())),
-            (Demand::Prod(needs), Value::Prod(fields)) if needs.len() == fields.len() => {
-                let rows = fields.first().map_or(0, Value::len);
+        let rows = value.len();
+        match self {
+            Demand::All => Ok(value),
+            Demand::None => Ok(Value::unit(rows)),
+            Demand::Prod(needs) if value.fields().is_some_and(|f| f.len() == needs.len()) => {
+                let fields = value.into_prod("demand")?;
                 let kept = needs.iter().zip(fields).filter(|(need, _)| **need != Demand::None)
                     .map(|(need, value)| need.project(value)).collect::<Result<Vec<_>, _>>()?;
-                Ok(if kept.is_empty() { Value::Unit(rows) } else { Value::Prod(kept) })
+                Ok(Value::product(rows, kept))
             }
-            (Demand::List(need), Value::List(bounds, values)) => {
-                Ok(Value::List(bounds, Box::new(need.project(*values)?)))
+            Demand::List(need) => {
+                let (bounds, values) = value.into_list("demand")?;
+                Ok(Value::list(bounds, need.project(values)?))
             }
-            (Demand::Sum(needs), Value::Sum(tags, lanes)) if needs.len() == lanes.len() => {
+            Demand::Sum(needs) if matches!(value.view(), crate::View::Sum(_, lanes) if lanes.len() == needs.len()) => {
+                let (tags, lanes) = value.into_sum("demand")?;
                 let lanes = needs.iter().zip(lanes).map(|(need, value)| need.project(value)).collect::<Result<_, _>>()?;
-                Ok(Value::Sum(tags, lanes))
+                Ok(Value::sum_tagged(tags, lanes))
             }
-            (need, value) => Err(format!("demand {need:?} does not match shape {}", crate::shape_of_value(&value))),
+            need => Err(format!("demand {need:?} does not match shape {}", crate::shape_of_value(&value))),
         }
     }
 

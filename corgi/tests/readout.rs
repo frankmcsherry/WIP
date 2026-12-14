@@ -11,8 +11,8 @@ fn buffer(v: &Value) -> *const i64 {
 
 #[test]
 fn into_corgi_moves_computed_columns_and_shares_unchanged_inputs() {
-    let input = Value::Prod(vec![Value::i64(vec![1, 2, 3]), Value::i64(vec![10, 20, 30])]);
-    let Value::Prod(fields) = &input else { unreachable!() };
+    let input = Value::prod(vec![Value::i64(vec![1, 2, 3]), Value::i64(vec![10, 20, 30])]);
+    let Some(fields) = input.fields() else { unreachable!() };
     let unchanged = buffer(&fields[1]);
 
     let mut h = Heap::new();
@@ -26,8 +26,8 @@ fn into_corgi_moves_computed_columns_and_shares_unchanged_inputs() {
     let out = h.prod([sum, kept]);
 
     let value = bridge::into_corgi(h, &input, out);
-    assert_eq!(value, Value::Prod(vec![Value::i64(vec![11, 22, 33]), Value::i64(vec![10, 20, 30])]));
-    let Value::Prod(fields) = &value else { panic!("a product expected") };
+    assert_eq!(value, Value::prod(vec![Value::i64(vec![11, 22, 33]), Value::i64(vec![10, 20, 30])]));
+    let Some(fields) = value.fields() else { panic!("a product expected") };
     assert_eq!(buffer(&fields[0]), computed, "the column the arena computed was copied, not moved");
     assert_eq!(buffer(&fields[1]), unchanged, "the unchanged input column was copied, not shared");
 }

@@ -514,14 +514,14 @@ mod eval_tests {
         let text = |rows: &[&str]| {
             let (mut ends, mut bytes) = (Vec::new(), Vec::new());
             for r in rows { bytes.extend_from_slice(r.as_bytes()); ends.push(bytes.len()); }
-            Value::List(ends.into(), Box::new(Value::u8(bytes)))
+            Value::list(ends.into(), Value::u8(bytes))
         };
         let values = vec![
             Value::i64(vec![3, -1, 7]),
             Value::f64(vec![1.5, -0.0, f64::NAN]),
             text(&["ab", "", "abc"]),
-            Value::Prod(vec![Value::i64(vec![1, 2]), text(&["x", "yz"])]),
-            Value::List(Bounds::Stride(2, 3), Box::new(Value::i64(vec![1, 2, 3, 4, 5, 6]))),
+            Value::prod(vec![Value::i64(vec![1, 2]), text(&["x", "yz"])]),
+            Value::list(Bounds::uniform_rows(2, 3), Value::i64(vec![1, 2, 3, 4, 5, 6])),
             Value::sum(vec![1, 0, 1], vec![Value::i64(vec![9]), text(&["p", "q"])]),
             Value::sum(vec![0, 0], vec![Value::i64(vec![4, 5]), Value::i64(Vec::new())]),
         ];
@@ -2501,7 +2501,7 @@ fn a_list_literal_compare_translates() {
     let g = crate::optimize(&crate::parse_ml("(input, [1, 2]) eq").unwrap());
     assert!(g.nodes().any(|n| matches!(n, NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(..)), _))));
     let prog = crate::flat::bridge::translate(&g).unwrap();
-    let input = Value::List(vec![2, 2, 4, 6].into(), Box::new(Value::i64(vec![1, 2, 1, 2, 2, 1])));
+    let input = Value::list(vec![2, 2, 4, 6].into(), Value::i64(vec![1, 2, 1, 2, 2, 1]));
     let mut h = Heap::new();
     let x = crate::flat::bridge::view(&mut h, &input);
     let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
@@ -2525,8 +2525,8 @@ fn float_results_survive_both_readback_paths() {
     use crate::Value;
     let specials = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN, -f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
     let (a, b): (Vec<f64>, Vec<f64>) = specials.iter().flat_map(|&x| specials.iter().map(move |&y| (x, y))).unzip();
-    let pairs = Value::Prod(vec![Value::f64(a.clone()), Value::f64(b)]);
-    let lists = Value::List(vec![3, 6, 9, 12, 15, 18, 21, 24, 27].into(), Box::new(Value::f64(a[..27].to_vec())));
+    let pairs = Value::prod(vec![Value::f64(a.clone()), Value::f64(b)]);
+    let lists = Value::list(vec![3, 6, 9, 12, 15, 18, 21, 24, 27].into(), Value::f64(a[..27].to_vec()));
     for (src, input) in [
         ("let (x, y) = input in (x, y) add", &pairs), ("let (x, y) = input in (x, y) sub", &pairs),
         ("let (x, y) = input in (x, y) mul", &pairs), ("let (x, y) = input in (x, y) div", &pairs),
@@ -2554,9 +2554,9 @@ fn ranges_and_limits_at_the_edges_of_i64() {
         let mut ends = Vec::new();
         let mut xs = Vec::new();
         for r in rows { xs.extend_from_slice(r); ends.push(xs.len()); }
-        Value::List(ends.into(), Box::new(Value::i64(xs)))
+        Value::list(ends.into(), Value::i64(xs))
     };
-    let triple = |lo: &[i64], hi: &[i64], l: Value| Value::Prod(vec![Value::i64(lo.to_vec()), Value::i64(hi.to_vec()), l]);
+    let triple = |lo: &[i64], hi: &[i64], l: Value| Value::prod(vec![Value::i64(lo.to_vec()), Value::i64(hi.to_vec()), l]);
     let gr = "((input.0, input.1) range, input.2) gather";
     let cases: Vec<(String, Value)> = vec![
         (gr.into(), triple(&[0, max - 2, -3, 5], &[1, max, 2, 3], lists(&[&[1, 2], &[3, 4], &[5], &[6]]))),
@@ -2632,7 +2632,7 @@ mod typing {
         use crate::{Builder, NumOp, CmpOp, Op, Value};
         let mut b = Builder::<NumOp>::default();
         let x = b.input();
-        let Value::Prim(bytes) = Value::u8(vec![1, 2]) else { unreachable!() };
+        let bytes = Value::u8(vec![1, 2]).primitive().unwrap().clone();
         let eq = b.add(CmpOp::ListImm(false, bytes), vec![x]);
         b.tuple(vec![]);
         let list = C::List(Box::new(C::Int));
@@ -2685,8 +2685,8 @@ fn graph_returns_tags_alongside_the_sum_that_uses_them() {
     let tags = b.add(Op::Field(0), vec![split]);
     let both = b.tuple(vec![tags, sums]);
     let graph = b.finish(both);
-    let input = Value::List(vec![2].into(), Box::new(Value::i64(vec![0, 1])));
-    let list = |xs| Value::List(vec![2].into(), Box::new(xs));
+    let input = Value::list(vec![2].into(), Value::i64(vec![0, 1]));
+    let list = |xs| Value::list(vec![2].into(), xs);
     let sums = Value::sum(vec![0, 1], vec![Value::i64(vec![0]), Value::i64(vec![1])]);
-    assert_eq!(crate::eval_graph(&graph, input), Value::Prod(vec![list(Value::u8(vec![0, 1])), list(sums)]));
+    assert_eq!(crate::eval_graph(&graph, input), Value::prod(vec![list(Value::u8(vec![0, 1])), list(sums)]));
 }

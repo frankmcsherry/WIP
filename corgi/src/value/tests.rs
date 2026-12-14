@@ -21,7 +21,7 @@ fn integers_are_equal_across_storages() {
 /// and either is the value `Value::i64` of the same integers is.
 #[test]
 fn int_picks_the_narrowest_storage() {
-    let bytes = |v: &Value| matches!(v, Value::Prim(Prim::U8(_)));
+    let bytes = |v: &Value| matches!(v, Value(Repr::Prim(Prim(Storage::U8(_)))));
     for (xs, narrow) in [(vec![0, 7, 255], true), (vec![], true), (vec![0, 256, 3], false), (vec![-1, 3], false)] {
         let v = Value::int(xs.clone());
         assert_eq!(bytes(&v), narrow, "{xs:?}");
@@ -32,9 +32,9 @@ fn int_picks_the_narrowest_storage() {
 /// Cloning a list should share its partition, which can be as large as its payload.
 #[test]
 fn cloning_a_list_shares_its_partition() {
-    let list = Value::List(Bounds::offsets(vec![1, 3, 6]), Box::new(Value::i64(vec![0; 6])));
+    let list = Value(Repr::List(Bounds::offsets(vec![1, 3, 6]), Box::new(Value::i64(vec![0; 6]))));
     let copy = list.clone();
-    let (Value::List(Bounds::Offsets(a), _), Value::List(Bounds::Offsets(b), _)) = (&list, &copy)
+    let (Value(Repr::List(Bounds(Partition::Offsets(a)), _)), Value(Repr::List(Bounds(Partition::Offsets(b)), _))) = (&list, &copy)
     else {
         panic!("expected two offset-partitioned lists")
     };
@@ -46,7 +46,7 @@ fn cloning_a_list_shares_its_partition() {
 #[test]
 fn equality_is_by_partition_not_buffer() {
     assert_eq!(Bounds::offsets(vec![1, 3, 6]), Bounds::offsets(vec![1, 3, 6]));
-    assert_eq!(Bounds::offsets(vec![2, 4, 6]), Bounds::Stride(2, 3));
+    assert_eq!(Bounds::offsets(vec![2, 4, 6]), Bounds(Partition::Stride(2, 3)));
     assert_ne!(Bounds::offsets(vec![1, 3, 6]), Bounds::offsets(vec![1, 3, 5]));
 }
 
@@ -55,8 +55,8 @@ fn equality_is_by_partition_not_buffer() {
 /// becoming a `Stride`, and it is the state a `Fail` column that has not failed stays in.
 #[test]
 fn one_tag_throughout_costs_no_columns() {
-    let t = Tags::from_tags(vec![2, 2, 2, 2], 3);
-    assert!(matches!(t, Tags::Const(2, 4)));
+    let t = Tags::from_tags(vec![2, 2, 2, 2], &mut [0; 3]);
+    assert!(matches!(t, Tags(Assignment::Const(2, 4))));
     // ...and every row still reads back the same as the column form would answer.
     assert_eq!(t.tags_iter().collect::<Vec<_>>(), vec![2, 2, 2, 2]);
     assert_eq!((0..4).map(|i| t.offset_at(i)).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
@@ -67,8 +67,8 @@ fn one_tag_throughout_costs_no_columns() {
 #[test]
 fn const_and_column_assignments_agree() {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let konst = Tags::Const(1, 3);
-    let column = Tags::Column(Prim::U8(Arc::new(vec![1, 1, 1])), Arc::new(vec![0, 1, 2]));
+    let konst = Tags(Assignment::Const(1, 3));
+    let column = Tags(Assignment::Column(Prim(Storage::U8(Arc::new(vec![1, 1, 1]))), Arc::new(vec![0, 1, 2])));
     assert_eq!(konst, column);
     let h = |t: &Tags| {
         let mut s = DefaultHasher::new();
@@ -77,5 +77,38 @@ fn const_and_column_assignments_agree() {
     };
     assert_eq!(h(&konst), h(&column));
     // a mixed assignment is not equal to either.
-    assert_ne!(konst, Tags::from_tags(vec![1, 0, 1], 2));
+    assert_ne!(konst, Tags::from_tags(vec![1, 0, 1], &mut [0; 2]));
+}
+
+#[test]
+fn checked_construction_and_defaults() {
+    use std::panic::catch_unwind;
+    assert!(catch_unwind(|| Value::prod(vec![])).is_err());
+    assert!(catch_unwind(|| Value::product(1, vec![Value::unit(2)])).is_err());
+    assert!(catch_unwind(|| Value::list(vec![2, 1].into(), Value::unit(1))).is_err());
+    assert!(catch_unwind(|| Value::list(vec![1].into(), Value::unit(2))).is_err());
+    assert!(catch_unwind(|| Value::sum(vec![1], vec![Value::unit(1)])).is_err());
+    assert!(catch_unwind(|| Value::sum(vec![0], vec![Value::unit(0)])).is_err());
+    assert_eq!(Value::product(7, vec![]), Value::unit(7));
+    let s = Shape::Sum(vec![Shape::Prod(vec![Shape::Int, Shape::Float]), Shape::List(Box::new(Shape::Unit))]);
+    let v = Value::default_row(&s);
+    assert_eq!(shape_of_value(&v), s);
+    let View::Sum(tags, lanes) = v.view() else { unreachable!() };
+    assert_eq!((tags.tag_at(0), tags.offset_at(0)), (0, 0));
+    let fields = lanes[0].fields().unwrap();
+    assert_eq!(fields[0].int_at(0), 0);
+    assert_eq!(fields[1].float_at(0).to_bits(), 0);
+    assert!(lanes[1].is_empty());
+}
+
+/// Legacy empty product literals have no stored count. A literal still fills to its anchor.
+#[test]
+fn legacy_empty_product_literal() {
+    use crate::{Builder, NumOp, Op};
+    let mut b = Builder::<NumOp>::default();
+    let input = b.input();
+    let literal = Value(Repr::Prod(vec![Value(Repr::Prod(vec![])), Value::int([7])]));
+    let node = b.add(Op::Lit(literal), vec![input]);
+    assert_eq!(crate::eval_graph(&b.finish(node), Value::unit(2)),
+               Value::prod(vec![Value::unit(2), Value::int([7, 7])]));
 }

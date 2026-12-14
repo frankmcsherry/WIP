@@ -327,8 +327,8 @@ pub fn immediates(g: Graph<NumOp>) -> Graph<NumOp> {
         // a list of leaves, one row: `eq` and `ne` take it as a constant list
         if let NumOp::Cmp(CmpOp::Rel(p @ (Pred::Eq | Pred::Ne))) = op {
             let list = |i: usize| match &built[pair.inputs[i]].kind {
-                NodeKind::Op(NumOp::Core(Op::Lit(Value::List(b, vals)))) if b.len() == 1 && b.end(0) == vals.len() => {
-                    match &**vals { Value::Prim(c) => Some(c.clone()), _ => None }
+                NodeKind::Op(NumOp::Core(Op::Lit(v))) if v.len() == 1 => {
+                    v.as_list()?.1.primitive().cloned()
                 }
                 _ => None,
             };
@@ -338,7 +338,7 @@ pub fn immediates(g: Graph<NumOp>) -> Graph<NumOp> {
             }
         }
         let literal = |i: usize| match &built[pair.inputs[i]].kind {
-            NodeKind::Op(NumOp::Core(Op::Lit(Value::Prim(p)))) if p.len() == 1 => Some(Scalar::of(p, 0)),
+            NodeKind::Op(NumOp::Core(Op::Lit(v))) if v.len() == 1 => v.primitive().map(|p| Scalar::of(p, 0)),
             _ => None,
         };
         let (x, c, left) = match (literal(1), literal(0)) {
@@ -410,10 +410,10 @@ fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<
         let left = &built[pair.inputs[0]];
         let right = &built[pair.inputs[1]];
         let literal = |node: &Node<NumOp>| match &node.kind {
-            NodeKind::Op(NumOp::Core(Op::Lit(value @ Value::Prim(p)))) if p.len() == 1 => Some(value.clone()),
+            NodeKind::Op(NumOp::Core(Op::Lit(value))) if value.len() == 1 && value.primitive().is_some() => Some(value.clone()),
             _ => None,
         };
-        let folded = run_scalar(op, Value::Prod(vec![literal(left)?, literal(right)?]))?;
+        let folded = run_scalar(op, Value::prod(vec![literal(left)?, literal(right)?]))?;
         return Some(Node { kind: NodeKind::Op(NumOp::Core(Op::Lit(folded))), inputs: left.inputs.clone() });
     }
     match op {
@@ -422,8 +422,8 @@ fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<
         | NumOp::Cmp(CmpOp::RelImm(..) | CmpOp::MinImm(..) | CmpOp::MaxImm(..)) => {}
         _ => return None,
     }
-    let NodeKind::Op(NumOp::Core(Op::Lit(value @ Value::Prim(p)))) = &built[input].kind else { return None };
-    if p.len() != 1 { return None; }
+    let NodeKind::Op(NumOp::Core(Op::Lit(value))) = &built[input].kind else { return None };
+    if value.len() != 1 || value.primitive().is_none() { return None; }
     let folded = run_scalar(op, value.clone())?;
     Some(Node { kind: NodeKind::Op(NumOp::Core(Op::Lit(folded))), inputs: built[input].inputs.clone() })
 }

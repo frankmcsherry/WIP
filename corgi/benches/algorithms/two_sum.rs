@@ -20,7 +20,7 @@ pub fn run(cfg: &Cfg) {
     let rows: Vec<(Vec<i64>, i64)> = (0..cfg.list_rows())
         .map(|_| ((0..cfg.list_len(&mut rng, 33)).map(|_| rng.below(500)).collect(), rng.below(1000)))
         .collect();
-    let input = Value::Prod(vec![
+    let input = Value::prod(vec![
         int_lists(&rows.iter().map(|r| &r.0[..]).collect::<Vec<_>>()),
         Value::i64(rows.iter().map(|r| r.1).collect()),
     ]);

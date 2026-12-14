@@ -31,7 +31,7 @@ pub fn run(cfg: &Cfg) {
             (rng.string(n, b"abc"), rng.string(m, b"abc"))
         })
         .collect();
-    let input = Value::Prod(vec![
+    let input = Value::prod(vec![
         bytes_col(&pairs.iter().map(|p| &p.0).collect::<Vec<_>>()),
         bytes_col(&pairs.iter().map(|p| &p.1).collect::<Vec<_>>()),
     ]);
@@ -65,7 +65,7 @@ pub fn run(cfg: &Cfg) {
         }
         ends.push(words.len());
     }
-    let expected = Value::List(Bounds::offsets(ends), Box::new(Value::Prod(vec![bytes_col(&words), Value::i64(counts)])));
+    let expected = Value::list(Bounds::offsets(ends), Value::prod(vec![bytes_col(&words), Value::i64(counts)]));
     let rust = || texts.iter().map(|t| word_topk(t)).collect::<Vec<_>>();
     run_case(cfg, "word_topk", "0-12 words of 1-3 letters over 3 letters", include_str!("../../algorithms/word_topk.col"), input, expected, rust);
 }
