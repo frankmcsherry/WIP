@@ -17,6 +17,7 @@ use crate::flat::col::{key, ColData, ColRef, Kind};
 use crate::flat::heap::path::Path;
 use crate::flat::kernels::rows::Red;
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
+use crate::Run;
 use sort::{Prune, Ties};
 
 /// The sign bit. An integer's order word is its bits with the sign bit flipped, so that unsigned
@@ -61,17 +62,6 @@ pub enum OrderOp {
     /// `(keys, values)` → each row's `(key, total)` per distinct key (corgi's `scatter_<op>`).
     Scatter(Red),
     Hash,
-}
-
-/// A run in a survey of two sorted values (see [`Heap::survey`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Run {
-    /// Rows `lo .. hi` of the first side, all below the second side's next row.
-    A(usize, usize),
-    /// Rows `lo .. hi` of the second side, all below the first side's next row.
-    B(usize, usize),
-    /// Rows of both sides, all equal.
-    Both(usize, usize, usize, usize),
 }
 
 impl<'a> Heap<'a> {

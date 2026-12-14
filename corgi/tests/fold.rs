@@ -6,17 +6,7 @@
 
 use corgi::{eval_graph, parse_ml, Bounds, Builder, Graph, NumOp, Op, Value};
 
-fn gather(v: &Value, rows: &[usize]) -> Value {
-    gather_lanes(&[v], &vec![0; rows.len()], rows)
-}
-
-fn gather_lanes(srcs: &[&Value], tags: &[usize], rows: &[usize]) -> Value {
-    use corgi::flat::{bridge::{to_corgi, view}, heap::Heap};
-    let mut h = Heap::new();
-    let sources: Vec<_> = srcs.iter().map(|v| view(&mut h, v)).collect();
-    let out = h.gather(&sources.iter().collect::<Vec<_>>(), tags, rows);
-    to_corgi(&mut h, &out)
-}
+use corgi::rows::{gather, gather_lanes};
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
     let mut s = seed | 1;
@@ -140,7 +130,7 @@ fn check(what: &str, body_src: &str, scan: bool, seed: &Value, list: &Value) {
             let Some((b, vals)) = got.as_list() else { panic!("{what}: FoldScan output is a list") };
             assert_eq!(b.to_vec(), vec![routs.len()], "{what}: row {r}'s output count");
             if !routs.is_empty() {
-                let srcs: Vec<&Value> = routs.iter().collect();
+                let srcs: Vec<_> = routs.iter().map(Some).collect();
                 let want = gather_lanes(&srcs, &(0..routs.len()).collect::<Vec<_>>(), &vec![0; routs.len()]);
                 assert_eq!(*vals, norm(want), "{what}: row {r}'s outputs");
             }
