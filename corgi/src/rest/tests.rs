@@ -245,6 +245,24 @@ fn exact_formula_records_and_float_identity() {
 }
 
 #[test]
+fn list_checks_survive_wraparound() {
+    // Every wrapping difference fits i64, but the middle end is negative.
+    let mut h = Heap::new();
+    let elems = h.unit(0);
+    let ends = ColData::i64(vec![i64::MAX, -2, 0]);
+    let list = h.list(BoundsIn::Ends(ends.into()), elems);
+    assert_eq!(write(&mut h, &list, LIMITS).unwrap_err(), INVALID);
+
+    // Either a length or an intermediate prefix exceeds i64, yet the
+    // final wrapping sum is zero and would fit the empty child.
+    for lengths in [[1, u64::MAX, 0], [i64::MAX as u64, i64::MAX as u64, 2]] {
+        let [a, b, c] = lengths;
+        let image = frame(&[3, 2, 1, 1, 0, a, b, c]);
+        assert_eq!(ValidatedValue::from_words(image, LIMITS).unwrap_err(), OVERFLOW);
+    }
+}
+
+#[test]
 fn writer_rejects_incomplete_lists_and_invalid_sums() {
     let mut h = Heap::new();
     for ends in [vec![1, 1], vec![3, 2]] {
