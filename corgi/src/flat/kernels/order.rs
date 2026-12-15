@@ -322,10 +322,10 @@ impl<'a> Heap<'a> {
 /// Every needle's `(lo, hi)` in its row of the haystack, relative to the row: whole groups of a
 /// row's needles share its span; the rest wait in a batch that takes needles from many rows.
 ///
-/// A row with at least a group of needles, in order, and at least one needle per [`MERGE_RATIO`]
-/// haystack rows is merged into it instead: one walk that gallops from each needle's range to the
-/// next, so dense needles read the haystack about once. Checking the order costs one pass over the
-/// row's needles.
+/// A long haystack row whose needles are in order and nearly as many as its rows (see
+/// [`merged`]) is merged into instead: one walk that gallops from each needle's range to the next,
+/// so the needles read the haystack about once. Checking the order costs one pass over the row's
+/// needles.
 fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i64>, Vec<i64>) {
     let (mut lo, mut hi) = (vec![0i64; nv.len()], vec![0i64; nv.len()]);
     let mut batch = Batch { len: 0, k: [0; 16], x: [0; 16], start: [0; 16], span: [0; 16] };
@@ -335,7 +335,7 @@ fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i6
         if s < e {
             let row = &hv[s..e];
             let xs = &nv[a..z];
-            if xs.len() >= 16 && row.len() <= MERGE_RATIO * xs.len() && xs.windows(2).all(|w| w[0].word() <= w[1].word()) {
+            if merged(row.len(), xs.len()) && xs.windows(2).all(|w| w[0].word() <= w[1].word()) {
                 merge(row, xs, &mut lo[a..z], &mut hi[a..z]);
                 a = z;
                 continue;
@@ -363,13 +363,21 @@ impl Word for i64 { #[inline] fn word(self) -> u64 { self as u64 ^ SIGN } }
 impl Word for u8 { #[inline] fn word(self) -> u64 { self as u64 } }
 impl Word for f64 { #[inline] fn word(self) -> u64 { key(self) } }
 
-/// A row's needles in order, at least one per this many haystack rows: merged rather than searched.
-/// A tuned constant, not a bound. On a haystack of 2^24 integers (`find-bench`, 2026-12-14) the
-/// merge took 3.9 ns per needle at one needle per row and 7.2 at one per two, against 10.8 for the
-/// search. At one per four the search was as fast on hits and faster on misses (9.1 against 10.8),
-/// and from one per eight it won outright (10.1 against 14.3), as each needle's gallop is a chain
-/// of dependent probes.
-const MERGE_RATIO: usize = 2;
+/// Whether a haystack row of `n` positions with `k` needles in order is merged rather than searched:
+/// at least [`MERGE_MIN_ROWS`] positions, and needles for at least nine in ten of them.
+///
+/// Tuned, not a bound. A merge costs about the same per needle at every haystack length but grows
+/// as needles thin out, since each needle's gallop over the rows it skips is a chain of dependent
+/// probes; the batched search costs more per needle as the haystack grows past the caches.
+/// Measured on 2^22 haystack positions split into rows, unique keys with random gaps, needles a
+/// random subset of the keys, under mimalloc (2026-12-14), ns per needle, search against merge:
+/// with needles for every position, 3.9 against 3.9 at rows of 2^10, 5.0 against 3.9 at 2^15 and
+/// 9.3 against 4.0 at 2^22; with needles for half the positions, the search won at every length up
+/// to 2^18 (5.6 against 9.3 there). Below 2^15 positions the merge never won by more than 10%.
+fn merged(n: usize, k: usize) -> bool { n >= MERGE_MIN_ROWS && 10 * k >= 9 * n }
+
+/// The shortest haystack row [`merged`] merges into.
+const MERGE_MIN_ROWS: usize = 1 << 15;
 
 /// The needles `xs` of one row, in order, merged into its haystack `row`: each needle's range starts
 /// where the last one's ended, its start and end found by galloping, so a needle a few positions on

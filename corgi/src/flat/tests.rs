@@ -1923,7 +1923,7 @@ fn find_merges_sorted_dense_needles() {
     let mut r = 0x2545_f491_4f6c_dd1du64;
     let mut next = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
     // (haystack length, needles) per row.
-    let rows = [(500usize, 300usize), (32, 16), (5000, 15), (0, 20), (30, 40), (2000, 17), (100_000, 300), (64, 40)];
+    let rows = [(500usize, 300usize), (32, 16), (5000, 15), (0, 20), (2000, 17), (100_000, 300), (40_000, 38_000), (70_000, 70_000), (33_000, 20_000)];
     for shuffle in [false, true] {
         let mut h = Heap::new();
         let (mut hv, mut he, mut nv, mut ne) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());

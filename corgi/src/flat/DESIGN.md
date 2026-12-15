@@ -96,8 +96,9 @@ What it saves is latency: a chain of dependent probes into memory far larger tha
 Find of leaves (integers, bytes and floats, by their order words) follows it.
 Each row's needles are searched from the root of its haystack row, sixteen at a time, each halving a select rather than a branch; needles left over from short rows share a batch across rows, each lane with its own span.
 Needles in sorted order search faster still, as neighbouring needles take nearly the same path and share cache lines, but find does not sort them.
-A row whose needles are already in order, at least sixteen of them and at least one per two haystack rows (`MERGE_RATIO`), is merged instead: dense needles then read the haystack about once.
-The merge wins only that close: each needle's gallop is a chain of dependent probes, and from one needle per four haystack rows the independent searches were as fast or faster.
+A haystack row of at least 2^15 positions whose needles are already in order and cover at least nine in ten of its positions is merged instead (`merged`): the needles then read the haystack about once.
+The merge wins only there: each needle's gallop over the positions it skips is a chain of dependent probes, so it slows as needles thin out, while the searches slow only as the haystack outgrows the caches.
+Evenly spaced needles flatter the merge; the tuning used random gaps.
 
 What supports the rule (December 5, `findbench`, `surveybench`, and the plain Rust in `~/Projects/flat-gaps-2026-12-05/fixes/`):
 - A galloping merge of sorted needles into a haystack of 2^26 integers took 290 to 480 ns per needle with 2^14 to 2^16 needles, the needles already sorted; batched searches from the root took 50 to 70.
