@@ -290,8 +290,9 @@ impl<'a> Heap<'a> {
     }
 
     /// `find` when both sides are lists of leaves at one storage (`i64`, bytes or floats), neither
-    /// routed: each row's needles, unsorted, searched in its haystack row by batches of independent
-    /// binary searches, so that a batch's loads are in flight together. `None` for anything else.
+    /// routed: each row's needles searched in its haystack row by batches of independent binary
+    /// searches, so that a batch's loads are in flight together, or merged into it when they are
+    /// sorted and dense (see [`find_rows`]). `None` for anything else.
     fn find_leaves(&self, nd: &V, hs: &V) -> Option<(Vec<i64>, Vec<i64>)> {
         let NodeKind::List { elems: ne, .. } = self.hdrs[nd.0].kind else { return None };
         let NodeKind::List { elems: he, .. } = self.hdrs[hs.0].kind else { return None };
@@ -320,6 +321,11 @@ impl<'a> Heap<'a> {
 
 /// Every needle's `(lo, hi)` in its row of the haystack, relative to the row: whole groups of a
 /// row's needles share its span; the rest wait in a batch that takes needles from many rows.
+///
+/// A row with at least a group of needles, in order, and at least one needle per [`MERGE_RATIO`]
+/// haystack rows is merged into it instead: one walk that gallops from each needle's range to the
+/// next, so dense needles read the haystack about once. Checking the order costs one pass over the
+/// row's needles.
 fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i64>, Vec<i64>) {
     let (mut lo, mut hi) = (vec![0i64; nv.len()], vec![0i64; nv.len()]);
     let mut batch = Batch { len: 0, k: [0; 16], x: [0; 16], start: [0; 16], span: [0; 16] };
@@ -328,6 +334,12 @@ fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i6
         let (s, e) = (hends.start(r), hends.end(r));
         if s < e {
             let row = &hv[s..e];
+            let xs = &nv[a..z];
+            if xs.len() >= 16 && row.len() <= MERGE_RATIO * xs.len() && xs.windows(2).all(|w| w[0].word() <= w[1].word()) {
+                merge(row, xs, &mut lo[a..z], &mut hi[a..z]);
+                a = z;
+                continue;
+            }
             let mut k = a;
             while k + 16 <= z {
                 group(row, &nv[k..k + 16], &mut lo[k..k + 16], &mut hi[k..k + 16]);
@@ -350,6 +362,30 @@ trait Word: Copy { fn word(self) -> u64; }
 impl Word for i64 { #[inline] fn word(self) -> u64 { self as u64 ^ SIGN } }
 impl Word for u8 { #[inline] fn word(self) -> u64 { self as u64 } }
 impl Word for f64 { #[inline] fn word(self) -> u64 { key(self) } }
+
+/// A row's needles in order, at least one per this many haystack rows: merged rather than searched.
+/// A tuned constant, not a bound. On a haystack of 2^24 integers (`find-bench`, 2026-12-14) the
+/// merge took 3.9 ns per needle at one needle per row and 7.2 at one per two, against 10.8 for the
+/// search. At one per four the search was as fast on hits and faster on misses (9.1 against 10.8),
+/// and from one per eight it won outright (10.1 against 14.3), as each needle's gallop is a chain
+/// of dependent probes.
+const MERGE_RATIO: usize = 2;
+
+/// The needles `xs` of one row, in order, merged into its haystack `row`: each needle's range starts
+/// where the last one's ended, its start and end found by galloping, so a needle a few positions on
+/// costs a few probes. Equal needles share one range.
+fn merge<T: Word>(row: &[T], xs: &[T], lo: &mut [i64], hi: &mut [i64]) {
+    let (mut p, mut i) = (0, 0);
+    while i < xs.len() {
+        let x = xs[i].word();
+        survey::gallop(&mut p, row.len(), |j| row[j].word() < x);
+        let mut q = p;
+        survey::gallop(&mut q, row.len(), |j| row[j].word() <= x);
+        let mut j = i;
+        while j < xs.len() && xs[j].word() == x { (lo[j], hi[j]) = (p as i64, q as i64); j += 1; }
+        (p, i) = (q, j);
+    }
+}
 
 /// Sixteen needles of one row searched together in its haystack `row` (not empty): the same
 /// halvings for every lane, each a select.

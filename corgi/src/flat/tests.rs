@@ -1913,6 +1913,54 @@ fn find_floats_by_their_keys() {
     }
 }
 
+/// Find of integers whose needles are in order and dense, which merges them into the haystack, and
+/// the same needles shuffled, which searches: each needle's range against a plain model, with
+/// repeated needles, misses before, between and after the haystack's keys, runs in the haystack,
+/// and rows of several sizes, among them rows that search and rows that merge in one call.
+#[test]
+fn find_merges_sorted_dense_needles() {
+    use crate::flat::heap::NodeKind;
+    let mut r = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
+    // (haystack length, needles) per row.
+    let rows = [(500usize, 300usize), (32, 16), (5000, 15), (0, 20), (30, 40), (2000, 17), (100_000, 300), (64, 40)];
+    for shuffle in [false, true] {
+        let mut h = Heap::new();
+        let (mut hv, mut he, mut nv, mut ne) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for &(hay_len, needles) in &rows {
+            // Keys spaced by three with runs; needles from the keys, one below and one above.
+            let mut row: Vec<i64> = (0..hay_len).map(|_| 3 * (next() % (hay_len as u64 / 2 + 1)) as i64).collect();
+            row.sort();
+            hv.extend(&row);
+            he.push(hv.len());
+            let mut xs: Vec<i64> = (0..needles).map(|_| 3 * (next() % (hay_len as u64 / 2 + 3)) as i64 + [0, 0, 1, -1][next() as usize % 4] - 3).collect();
+            xs.sort();
+            if shuffle { for i in (1..xs.len()).rev() { xs.swap(i, next() as usize % (i + 1)); } }
+            nv.extend(xs);
+            ne.push(nv.len());
+        }
+        let (want_lo, want_hi): (Vec<i64>, Vec<i64>) = {
+            let (mut lo, mut hi, mut a, mut s) = (Vec::new(), Vec::new(), 0, 0);
+            for (&z, &e) in ne.iter().zip(&he) {
+                let row = &hv[s..e];
+                for &x in &nv[a..z] {
+                    lo.push(row.partition_point(|&y| y < x) as i64);
+                    hi.push(row.partition_point(|&y| y <= x) as i64);
+                }
+                (a, s) = (z, e);
+            }
+            (lo, hi)
+        };
+        let (n, y) = (h.leaf(ColData::i64(nv)), h.leaf(ColData::i64(hv)));
+        let (nl, yl) = (h.list_with(ne, n), h.list_with(he, y));
+        let p = h.prod([nl, yl]);
+        let out = h.find(p);
+        let NodeKind::List { elems, .. } = h.hdrs[out.id()].kind else { panic!() };
+        let (lo, hi) = h.unpair(V(elems));
+        assert_eq!((&*h.ints(&lo), &*h.ints(&hi)), (&want_lo[..], &want_hi[..]), "shuffled {shuffle}");
+    }
+}
+
 /// Scan writes over a list's elements when the list and its elements are held alone, and leaves a
 /// list held elsewhere as it was; empty rows, floats and `all` (bytes) too.
 #[test]
