@@ -306,7 +306,7 @@ pub fn cancel_isos(g: Graph<NumOp>) -> Graph<NumOp> {
     })
 }
 
-/// constant operands become immediates: a binary op whose input is a pair with a one-row leaf
+/// Scalar constants become immediates: a binary op whose input is a pair with a one-row leaf
 /// literal in it runs as one op carrying the constant (`ArithOp::BinImm`, `ArithOp::BitsImm`,
 /// `CmpOp::RelImm`, `CmpOp::MinImm`/`MaxImm`) on the other side, so `(x, 4) add` builds no column
 /// of 4s. Exact, because the immediate kernels share the pair kernels' lane bodies. A literal on
@@ -323,19 +323,6 @@ pub fn immediates(g: Graph<NumOp>) -> Graph<NumOp> {
         let pair = &built[*inputs.first()?];
         if !matches!(pair.kind, NodeKind::Tuple) || pair.inputs.len() != 2 {
             return None;
-        }
-        // a list of leaves, one row: `eq` and `ne` take it as a constant list
-        if let NumOp::Cmp(CmpOp::Rel(p @ (Pred::Eq | Pred::Ne))) = op {
-            let list = |i: usize| match &built[pair.inputs[i]].kind {
-                NodeKind::Op(NumOp::Core(Op::Lit(v))) if v.len() == 1 => {
-                    v.as_list()?.1.primitive().cloned()
-                }
-                _ => None,
-            };
-            let found = list(1).map(|c| (pair.inputs[0], c)).or_else(|| list(0).map(|c| (pair.inputs[1], c)));
-            if let Some((x, c)) = found {
-                return Some(Rewrite::Replace(Node { kind: NodeKind::Op(NumOp::Cmp(CmpOp::ListImm(*p == Pred::Ne, c))), inputs: vec![x] }));
-            }
         }
         let literal = |i: usize| match &built[pair.inputs[i]].kind {
             NodeKind::Op(NumOp::Core(Op::Lit(v))) if v.len() == 1 => v.primitive().map(|p| Scalar::of(p, 0)),

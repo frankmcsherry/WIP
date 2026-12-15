@@ -1,6 +1,6 @@
 //! Translate graphs and move values between the public representation and flat arenas.
 
-use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Scalar, Shape, TextOp};
+use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Scalar, Shape, TextOp};
 use crate::flat::col::{f64_of_key, ColData, ColRef, Kind, Store};
 use crate::value::{Value, Prim, Storage, Repr, Partition, Assignment, Bounds, Tags};
 use crate::flat::eval::{Builder, Op, Program};
@@ -10,34 +10,18 @@ use crate::flat::kernels::wise::Bin;
 
 // ---- translation ---------------------------------------------------------------------------
 
-/// A corgi graph as a flat program.
-pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
-    translate_nodes(g).map(|(program, _)| program)
-}
-
-/// Also return the step that produces each source node, in increasing order.
-pub(crate) fn translate_nodes(g: &Graph<NumOp>) -> Result<(Program, Vec<usize>), String> {
+/// Each node emits one step in graph order, so edges and the output keep their indices.
+/// Closed bodies translate into their own programs.
+pub fn translate(g: &Graph<NumOp>) -> Program {
     let mut b = Builder::default();
-    // Each corgi node's flat node: one corgi op may take several flat ones.
-    let mut at: Vec<usize> = Vec::with_capacity(g.node_count());
     for node in g.nodes() {
-        let n = match node {
+        match node {
             NodeRef::Input => b.input(),
-            NodeRef::Tuple(xs) => b.tuple(&xs.iter().map(|&x| at[x]).collect::<Vec<_>>()),
-            // `xs eq c` with `c` a constant list of leaves (corgi's optimizer makes it from
-            // `(xs, [..]) eq`): the list as a literal, which every row routes to, compared.
-            NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(ne, c)), x) => {
-                let elems = Value(Repr::Prim(c.clone()));
-                let list = Value(Repr::List(vec![elems.len()].into(), Box::new(elems)));
-                let lit = b.op(Op::Lit(const_of(&list, 0)), at[x]);
-                let pair = b.tuple(&[at[x], lit]);
-                b.op(WiseOp::Cmp(if *ne { Pred::Ne } else { Pred::Eq }), pair)
-            }
-            NodeRef::Op(op, x) => { let o = op_of(op)?; b.op(o, at[x]) }
+            NodeRef::Tuple(xs) => b.tuple(xs),
+            NodeRef::Op(op, x) => b.op(op_of(op), x),
         };
-        at.push(n);
     }
-    Ok((b.finish(at[g.output()]), at))
+    b.finish(g.output())
 }
 
 pub fn bin(b: &BinOp) -> Bin {
@@ -106,8 +90,8 @@ fn stored_shape(v: &Value) -> FShape {
     }
 }
 
-pub fn op_of(op: &NumOp) -> Result<Op, String> {
-    Ok(match op {
+pub fn op_of(op: &NumOp) -> Op {
+    match op {
         NumOp::Core(c) => match c {
             COp::Field(i) => Op::Field(*i),
             COp::Lit(v) => Op::Lit(const_of(v, 0)),
@@ -136,10 +120,10 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Pattern(p) => Op::Check(p.clone()),
             COp::Clone => Op::Clone,
             COp::Len => ShapeOp::Len.into(),
-            COp::MapList(g) => Op::Map(translate(g)?),
-            COp::Fold(g) => Op::Fold(translate(g)?),
-            COp::FoldScan(g) => Op::FoldScan(translate(g)?),
-            COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| translate(g).map(|p| (*k, p))).collect::<Result<_, _>>()?),
+            COp::MapList(g) => Op::Map(translate(g)),
+            COp::Fold(g) => Op::Fold(translate(g)),
+            COp::FoldScan(g) => Op::FoldScan(translate(g)),
+            COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| (*k, translate(g))).collect()),
         },
         NumOp::Arith(a) => match a {
             ArithOp::Bin(b) => WiseOp::Bin(bin(b)).into(),
@@ -165,14 +149,13 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             CmpOp::SortLimit(k) => OrderOp::SortLimit(*k).into(),
             CmpOp::Adjacent => OrderOp::Adjacent.into(),
             CmpOp::Find => OrderOp::Find.into(),
-            other => return Err(format!("{other:?}")),
         },
         NumOp::Text(t) => match t {
             TextOp::Split(d) => RowsOp::Split(*d).into(),
             TextOp::ParseInt => RowsOp::ParseInt.into(),
         },
         NumOp::Host(k) => Op::Call(k.clone()),
-    })
+    }
 }
 
 

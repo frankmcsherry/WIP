@@ -3,7 +3,7 @@
 //! are words over it), SortLimit, Adjacent and Find. Flat implements structural ordering
 //! in its order kernels, comparing integer leaves by value across storage widths.
 
-use crate::value::{Prim, Scalar};
+use crate::value::Scalar;
 
 /// A relational predicate for [`CmpOp::Rel`], read from the sign of a three-way comparison.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -35,9 +35,6 @@ pub enum CmpOp {
     Rel(Pred), // (X, X) -> Int mask   compare row by row in structural order: leaves lane-wise by
                // value, lists/products/sums as `sort` orders them. The mask is 0/1, held as bytes.
     RelImm(Pred, Scalar), // X -> Int mask   `x pred c`, `c` a constant of x's kind
-    ListImm(bool, Prim), // List<X> -> Int mask   `xs eq c` (false) or `xs ne c` (true), c a list of leaves
-               // of xs's kind (a string literal, say): each row's length against c's, and only the
-               // rows whose length agrees read their elements, against c's
     Min,       // (X, X) -> X   lane-wise minimum, by value
     Max,       // (X, X) -> X   lane-wise maximum
     MinImm(Scalar), // X -> X   lane-wise min with a constant, in place

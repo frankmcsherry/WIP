@@ -38,7 +38,7 @@ pub struct Graph<O> {
 /// calls. It is not part of the graph's value: graphs compare and hash by their nodes alone, and a
 /// clone starts without it, since the passes that rewrite a graph start from a clone or rebuild it.
 #[derive(Default)]
-pub(crate) struct FlatCache(std::sync::OnceLock<Result<crate::flat::eval::Program, String>>);
+pub(crate) struct FlatCache(std::sync::OnceLock<crate::flat::eval::Program>);
 
 impl Clone for FlatCache {
     fn clone(&self) -> Self { FlatCache::default() }
@@ -56,8 +56,8 @@ impl std::fmt::Debug for FlatCache {
 
 impl Graph<NumOp> {
     /// The graph as a flat program, translated on first use.
-    pub(crate) fn program(&self) -> Result<&crate::flat::eval::Program, String> {
-        self.flat.0.get_or_init(|| crate::flat::bridge::translate(self)).as_ref().map_err(|op| format!("no flat translation for {op}"))
+    pub(crate) fn program(&self) -> &crate::flat::eval::Program {
+        self.flat.0.get_or_init(|| crate::flat::bridge::translate(self))
     }
 }
 
@@ -125,14 +125,12 @@ pub fn shape_of(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
 /// frames and their nodes do not appear in the enclosing graph's result.
 pub fn node_shapes(graph: &Graph<NumOp>, input: &Shape) -> Result<Vec<Shape>, String> {
     use crate::flat::{bridge, eval::Eval, heap::Heap};
-    let (program, at) = bridge::translate_nodes(graph)?;
-    let mut shapes = Vec::with_capacity(at.len());
+    let program = graph.program();
+    let mut shapes = Vec::with_capacity(graph.node_count());
     let mut heap = Heap::new();
     let arg = heap.empty(&bridge::flat_shape(input));
-    Eval::default().run_steps(&mut heap, &program, arg, |step, h, value| {
-        if at.get(shapes.len()) == Some(&step) {
-            shapes.push(bridge::corgi_shape(&h.shape(value)));
-        }
+    Eval::default().run_steps(&mut heap, program, arg, |h, value| {
+        shapes.push(bridge::corgi_shape(&h.shape(value)));
     }).map_err(|e| e.0)?;
     debug_assert_eq!(shapes.len(), graph.node_count());
     Ok(shapes)

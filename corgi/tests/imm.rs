@@ -1,4 +1,4 @@
-//! Constant operands run as immediates: `Program` rewrites a binary op on a pair holding a literal,
+//! Scalar constants run as immediates: `Program` rewrites a binary op on a pair holding a literal,
 //! `(x, c) op`, into one op that carries `c` (`corgi::immediates`). These check every arithmetic
 //! and word op, the six comparisons and lane min/max against the same program evaluated as parsed
 //! (pair and literal column, no rewrite), on random columns of each storage (Int as bytes, Int as
@@ -16,7 +16,7 @@ impl Rng {
     }
 }
 
-/// through `Program`, which rewrites pairs with a literal into immediates.
+/// through `Program`, which rewrites pairs with a scalar literal into immediates.
 fn run(src: &str, input: Value) -> Value {
     Program::compile_ml(src).unwrap_or_else(|e| panic!("{src}: {e}")).run(input)
 }
@@ -119,7 +119,7 @@ fn comparisons_and_min_max_with_a_constant_match_the_pair_form() {
 }
 
 #[test]
-fn pairs_with_a_literal_become_immediates() {
+fn pairs_with_a_scalar_literal_become_immediates() {
     // a literal on the right, any op with an immediate form
     for src in ["(input, 4) add", "(input, 4) sub", "(input, 4) rem", "(input, 4) div", "(input, 4) lt", "(input, 4) max", "(input, 4) sub_b64"] {
         assert_eq!(nodes_after(src), 2, "{src}");
@@ -132,32 +132,26 @@ fn pairs_with_a_literal_become_immediates() {
     ] {
         assert_eq!(nodes_after(src), 2, "{src}");
     }
-    // a list literal, for eq and ne, on either side
-    for src in ["(input, \"ab\") eq", "(\"ab\", input) ne"] {
-        assert_eq!(nodes_after(src), 2, "{src}");
-    }
-    // stays a pair: no literal, a list literal ordered
-    for src in ["(input, input) add", "(input, \"ab\") lt"] {
+    // No literal, or a list comparison, keeps the pair.
+    for src in ["(input, input) add", "(input, \"ab\") lt", "(input, \"ab\") eq", "(\"ab\", input) ne"] {
         assert!(nodes_after(src) > 2, "{src}");
     }
     // (that it reaches into bodies is a unit test in optimize.rs, where bodies can be read)
 }
 
 #[test]
-fn list_immediates_have_only_equality_and_inequality() {
-    use corgi::{Builder, CmpOp, NumOp, Shape};
+fn list_comparisons_with_a_literal_on_either_side() {
+    use corgi::Shape;
     let input = Value::list(vec![1, 2, 2, 4].into(), Value::int([1, 2, 1, 1]));
-    for ne in [false, true] {
-        for (constant, equal) in [(vec![1], vec![1, 0, 0, 0]), (vec![], vec![0, 0, 1, 0])] {
-            let c = Value::i64(constant).primitive().unwrap().clone();
-            let mut b = Builder::<NumOp>::default();
-            let i = b.input();
-            let out = b.add(CmpOp::ListImm(ne, c), vec![i]);
-            let p = Program::from_graph(b.finish(out));
-            assert_eq!(p.shape(&Shape::List(Box::new(Shape::Int))), Ok(Shape::Int));
-            assert!(p.shape(&Shape::List(Box::new(Shape::Float))).is_err());
-            let expected = Value::u8(equal.into_iter().map(|eq| eq ^ ne as u8).collect());
-            assert_eq!(p.run(input.clone()), expected);
+    for (literal, equal) in [("[1]", [1, 0, 0, 0]), ("[] : List(int)", [0, 0, 1, 0])] {
+        for (word, flip) in [("eq", 0), ("ne", 1)] {
+            let expected = Value::u8(equal.map(|bit| bit ^ flip).to_vec());
+            for src in [format!("(input, {literal}) {word}"), format!("({literal}, input) {word}")] {
+                let p = Program::compile_ml(&src).unwrap();
+                assert_eq!(p.shape(&Shape::List(Box::new(Shape::Int))), Ok(Shape::Int), "{src}");
+                assert!(p.shape(&Shape::List(Box::new(Shape::Float))).is_err(), "{src}");
+                assert_eq!(p.run(input.clone()), expected, "{src}");
+            }
         }
     }
 }
