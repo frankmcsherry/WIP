@@ -112,8 +112,8 @@ impl<'a> Heap<'a> {
     /// The positions past `limit` hold that segment's other rows in no particular order.
     fn sort_limited(&mut self, n: usize, ends: &Ends, emit: bool, limit: Option<usize>) -> (Vec<usize>, Vec<bool>, Option<V>) {
         let m = ends.total();
-        // Rows already in order move nothing: one pass over the leading leaf says so, and the
-        // sorted rows are the node itself.
+        // Rows already in order move nothing: a read of the leading leaf says so, and the sorted
+        // rows are the node itself.
         if let Some(starts) = self.rows_in_order(n, ends) {
             let sorted = emit.then(|| self.handle(n));
             return ((0..m).collect(), starts, sorted);
@@ -146,7 +146,8 @@ impl<'a> Heap<'a> {
     /// Order is read from the leading leaf: the node itself, or a product's first field down to a
     /// leaf. A leaf must not descend, and equal neighbours form a run. Below a product of more than
     /// one field the leading leaf must strictly ascend, since later fields could reorder equal
-    /// leading values; every row is then its own run. One pass, stopping at the first failure.
+    /// leading values; every row is then its own run. The check is one read, stopping at the first
+    /// failure; a leaf with runs is read once more to find them.
     fn rows_in_order(&self, n: usize, ends: &Ends) -> Option<Vec<bool>> {
         let (mut x, mut strict) = (n, false);
         let col = loop {
@@ -389,11 +390,13 @@ fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i6
 /// [`Heap::rows_in_order`] on one column `w`, by order words: each segment of `ends` must not descend
 /// (with `strict`, must ascend). Where each run of equal words starts, or `None` at the first failure.
 /// The check reads only, so input that fails late costs one read of the column; the runs are
-/// written after it passes.
+/// written after it passes, in a second read, needed only for a leaf with a segment of more than one
+/// row (otherwise every row starts a run).
 fn in_order<T: Word>(w: &[T], ends: &Ends, strict: bool) -> Option<Vec<bool>> {
-    let mut a = 0;
+    let (mut a, mut long) = (0, false);
     for z in ends.iter() {
-        if z > a {
+        if z > a + 1 {
+            long = true;
             let ws = &w[a..z];
             let ok = if strict { ws.windows(2).all(|p| p[0].word() < p[1].word()) } else { ws.windows(2).all(|p| p[0].word() <= p[1].word()) };
             if !ok { return None; }
@@ -401,7 +404,7 @@ fn in_order<T: Word>(w: &[T], ends: &Ends, strict: bool) -> Option<Vec<bool>> {
         a = a.max(z);
     }
     let mut starts = vec![true; ends.total()];
-    if !strict {
+    if !strict && long {
         let mut a = 0;
         for z in ends.iter() {
             for q in a + 1..z.max(a + 1) { starts[q] = w[q - 1].word() != w[q].word(); }
