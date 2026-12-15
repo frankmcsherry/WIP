@@ -8,9 +8,9 @@ impl HostKernel for Repeat {
     fn name(&self) -> &str { "repeat" }
     fn input(&self) -> &Shape { &self.input }
     fn output(&self) -> &Shape { &self.output }
-    fn eval(&self, input: Value) -> Value {
-        let fs = input.into_prod("repeat").unwrap();
-        let (xs_, ks_) = (fs[0].as_i64("repeat").unwrap(), fs[1].as_i64("repeat").unwrap());
+    fn eval(&self, h: &mut Heap<'_>, input: Handle) -> Handle {
+        let (a,b) = h.unpair(input);
+        let (xs_, ks_) = (h.ints(&a), h.ints(&b));
         let (mut x, mut i, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for r in 0..xs_.len() {
             for k in 0..ks_[r] {
@@ -19,7 +19,11 @@ impl HostKernel for Repeat {
             }
             ends.push(x.len());
         }
-        Value::list(ends.into(), Value::prod(vec![Value::i64(x), Value::i64(i)]))
+        h.release(a);
+        h.release(b);
+        let pair = [h.i64(x), h.i64(i)];
+        let elems = h.prod(pair);
+        h.list_from_ends(ends, elems).unwrap()
     }
 }
 fn repeat() -> HostOp {
@@ -58,7 +62,7 @@ fn shapes_with_empty_products_are_type_errors() {
         fn name(&self) -> &str { "k" }
         fn input(&self) -> &Shape { &self.0 }
         fn output(&self) -> &Shape { &self.1 }
-        fn eval(&self, x: Value) -> Value { x }
+        fn eval(&self, _: &mut Heap<'_>, x: Handle) -> Handle { x }
     }
     let p = Shape::Int;
     let empty = Shape::Prod(vec![]);

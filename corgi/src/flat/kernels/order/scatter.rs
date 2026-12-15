@@ -24,7 +24,7 @@ struct Groups { of: Vec<usize>, first: Vec<usize>, ends: Vec<usize> }
 
 impl<'a> Heap<'a> {
     /// `(keys, values)` to each row's `(key, total)` pairs (see the module).
-    pub fn scatter(&mut self, x: V, r: Red) -> V {
+    pub(crate) fn scatter(&mut self, x: V, r: Red) -> V {
         let (ks, vs) = self.unpair(x);
         let (ke, ve) = (self.elems_of(ks.0), self.elems_of(vs.0));
         let ends = self.ends(ks.0).to_vec();

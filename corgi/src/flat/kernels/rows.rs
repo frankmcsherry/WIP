@@ -21,7 +21,7 @@ pub enum RowsOp {
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_rows(&self, op: &RowsOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+    pub(crate) fn check_rows(&self, op: &RowsOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
         use crate::flat::heap::TypeError as E;
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
@@ -40,7 +40,7 @@ impl<'a> Heap<'a> {
 
 impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
-    pub fn apply_rows(&mut self, op: &RowsOp, x: V) -> V {
+    pub(crate) fn apply_rows(&mut self, op: &RowsOp, x: V) -> V {
         match op {
             RowsOp::Reduce(r) => self.reduce(x, *r),
             RowsOp::Scan(r) => self.scan(x, *r),
@@ -60,7 +60,7 @@ impl<'a> Heap<'a> {
     /// Each row's fold. An empty row gives 0 for `add`, 1 for `mul`, 0 for `min` and `max`
     /// (as corgi does), 1 for `all` and 0 for `any`. `all` and `any` give a mask. The monoid is
     /// matched once, and each arm's loop is its own.
-    pub fn reduce(&mut self, x: V, r: Red) -> V {
+    pub(crate) fn reduce(&mut self, x: V, r: Red) -> V {
         let e = self.elems_leaf(&x);
         let ends = self.ends(x.0);
         let out = if self.is_float(&e) {
@@ -89,7 +89,7 @@ impl<'a> Heap<'a> {
 
     /// Each row's inclusive prefix fold, as a list with the same row ends. The monoid is matched
     /// once; `all` and `any` scan the elements as 0 and 1 by `min` and `max`.
-    pub fn scan(&mut self, x: V, r: Red) -> V {
+    pub(crate) fn scan(&mut self, x: V, r: Red) -> V {
         if self.scan_in_place(&x, r) { return x; }
         let e = self.elems_leaf(&x);
         let ends = self.ends(x.0);
@@ -163,7 +163,7 @@ impl<'a> Heap<'a> {
 
     /// Each row of bytes split at `d`, which is dropped: a list of pieces per row. Adjacent
     /// delimiters and delimiters at either end give empty pieces, and an empty row one empty piece.
-    pub fn split(&mut self, x: V, d: u8) -> V {
+    pub(crate) fn split(&mut self, x: V, d: u8) -> V {
         let e = self.elems_leaf(&x);
         let ends = self.ends(x.0);
         // One pass at the elements' storage: elements other than the delimiter copy straight
@@ -183,7 +183,7 @@ impl<'a> Heap<'a> {
     /// Each row of bytes read as a non-negative decimal: lane 0 holds the value, lane 1 (unit) the
     /// rows that are empty, hold a non-digit, or overflow. While every row parses the tags are
     /// one constant.
-    pub fn parse_int(&mut self, x: V) -> V {
+    pub(crate) fn parse_int(&mut self, x: V) -> V {
         let e = self.elems_leaf(&x);
         let (mut tags, mut oks, mut offs) = (Vec::new(), Vec::new(), Vec::new());
         let mut errs = 0;
@@ -212,7 +212,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Per row the integers `lo .. hi`, empty when `lo >= hi`.
-    pub fn range(&mut self, x: V) -> V {
+    pub(crate) fn range(&mut self, x: V) -> V {
         let (lo, hi) = self.unpair(x);
         // Both bounds read at their storage, with no widened copy.
         let (xs, ends) = with_int_slice!(self.int_col(&lo), |l| with_int_slice!(self.int_col(&hi), |h| {
@@ -231,7 +231,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Per row the integers `0 .. n`: the counts read at their storage, with no column of zeros.
-    pub fn iota(&mut self, x: V) -> V {
+    pub(crate) fn iota(&mut self, x: V) -> V {
         let (xs, ends) = with_int_slice!(self.int_col(&x), |n| {
             let (mut ends, mut xs) = (Vec::with_capacity(n.len()), Vec::new());
             for &k in n {

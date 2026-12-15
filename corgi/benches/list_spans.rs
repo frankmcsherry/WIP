@@ -9,14 +9,7 @@
 //! `lanes`. `LANES_RUN=1` makes `lanes` take single rows from alternating sources.
 
 use corgi::rows::{gather, gather_lanes, group_bounds, sort_rows, survey};
-use corgi::flat::{bridge::view, heap::Heap};
-
-fn compare_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
-    let mut h = Heap::new();
-    let (a, b) = (view(&mut h, a), view(&mut h, b));
-    h.signs(a.id(), b.id(), ia, ib)
-}
-
+use corgi::rows::equal_idx;
 use corgi::{Bounds, Value};
 use std::hint::black_box;
 use std::time::Instant;
@@ -126,8 +119,8 @@ fn main() {
         let loose = Value::list(Bounds::offsets(ends), vals.clone());
         let (ia, ib): (Vec<usize>, Vec<usize>) = (0..n).map(|_| (rng.below(n), rng.below(n))).unzip();
         for (name, v) in [("fixed 24", &a), ("ragged bounds, rows of 24", &loose)] {
-            let t = best(reps, n, || { black_box(compare_idx(black_box(v), black_box(v), &ia, &ib)); });
-            println!("{:<52} {t:8.2} ns/row", format!("compare pairs, {name}"));
+            let t = best(reps, n, || { black_box(equal_idx(black_box(v), black_box(v), &ia, &ib)); });
+            println!("{:<52} {t:8.2} ns/row", format!("equality pairs, {name}"));
             let t = best(reps, n, || { black_box(group_bounds(black_box(v))); });
             println!("{:<52} {t:8.2} ns/row", format!("group bounds, {name}"));
         }
@@ -137,9 +130,7 @@ fn main() {
             for len in [8, 64] {
                 let v = lists(&mut rng, n, 1024, len, 0, false, leaf, |_, rng| rng.below(1024));
                 let t = best(reps, n, || {
-                    let mut h = corgi::flat::heap::Heap::new();
-                    let x = corgi::flat::bridge::view(&mut h, black_box(&v));
-                    black_box(h.hash_rows(x));
+                    black_box(corgi::rows::hash(black_box(&v)));
                 });
                 println!("{:<52} {t:8.2} ns/row", format!("hash   {lname}, rows of {len}"));
             }
@@ -151,8 +142,8 @@ fn main() {
         let Some((bounds, vals)) = a.as_list() else { unreachable!() };
         let wide = Value::list(bounds.clone(), Value::i64(vals.as_i64("x").unwrap().to_vec()));
         let idx: Vec<usize> = (0..n).collect();
-        for (name, b) in [("compare bytes with bytes", &a), ("compare bytes with words", &wide)] {
-            let t = best(reps, n, || { black_box(compare_idx(black_box(&a), black_box(b), &idx, &idx)); });
+        for (name, b) in [("equality bytes with bytes", &a), ("equality bytes with words", &wide)] {
+            let t = best(reps, n, || { black_box(equal_idx(black_box(&a), black_box(b), &idx, &idx)); });
             println!("{name:<52} {t:8.2} ns/row");
         }
     }

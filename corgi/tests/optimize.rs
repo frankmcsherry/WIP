@@ -196,8 +196,8 @@ fn scalar_folding_keeps_float_payload_bits() {
             for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div] {
                 let mut b = Builder::<NumOp>::default();
                 let input = b.input();
-                let a = b.add(Op::Lit(Value::f64(vec![f64::from_bits(left)])), vec![input]);
-                let c = b.add(Op::Lit(Value::f64(vec![f64::from_bits(right)])), vec![input]);
+                let a = b.add(fixture_lit(Value::f64(vec![f64::from_bits(left)])), vec![input]);
+                let c = b.add(fixture_lit(Value::f64(vec![f64::from_bits(right)])), vec![input]);
                 let pair = b.tuple(vec![a, c]);
                 let out = b.add(ArithOp::Bin(op), vec![pair]);
                 let graph = b.finish(out);
@@ -251,14 +251,14 @@ fn empty_product_literals_fill_at_their_anchor() {
     use corgi::{eval_graph, shape_of, Shape};
     let mut b = Builder::<NumOp>::default();
     let input = b.input();
-    let empty = b.add(Op::Lit(Value::product(0, vec![])), vec![input]);
+    let empty = b.add(fixture_lit(Value::product(0, vec![])), vec![input]);
     let graph = b.finish(empty);
     assert_eq!(shape_of(&graph, &Shape::Int), Ok(Shape::Unit));
     assert_eq!(eval_graph(&graph, Value::i64(vec![1, 2, 3])), Value::unit(3));
     assert_eq!(eval_graph(&optimize(&graph), Value::i64(vec![])), Value::unit(0));
     let mut b = Builder::<NumOp>::default();
     let input = b.input();
-    let literal = b.add(Op::Lit(Value::prod(vec![Value::product(1, vec![]), Value::i64(vec![7])])), vec![input]);
+    let literal = b.add(fixture_lit(Value::prod(vec![Value::product(1, vec![]), Value::i64(vec![7])])), vec![input]);
     assert_eq!(eval_graph(&b.finish(literal), Value::unit(2)), Value::prod(vec![Value::unit(2), Value::i64(vec![7, 7])]));
     // Values supplied as data still have their original shape and zero rows.
     assert_eq!(Value::product(0, vec![]).len(), 0);
@@ -277,4 +277,9 @@ fn compiled_graphs_are_canonical() {
     let spelled = corgi::compile(spelled, &corgi::Shape::Int).unwrap();
     assert_eq!(composed.graph(), spelled.graph());
     assert_eq!(corgi::compile(composed.graph().clone(), &corgi::Shape::Int).unwrap().graph(), composed.graph());
+}
+
+fn fixture_lit(value: corgi::Value) -> corgi::Op<corgi::NumOp> {
+    let limits = corgi::Limits { input_bytes: 1<<24, nodes: 10000, rows: 1<<20, loaded_bytes: 1<<25, depth: 128 };
+    corgi::Op::Lit(std::sync::Arc::new(corgi::ValidatedValue::from_value(&value, limits).unwrap()))
 }

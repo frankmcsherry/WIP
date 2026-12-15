@@ -3,28 +3,23 @@
 //! Each operation borrows its inputs' columns in one heap, writing only headers.
 //! Any resulting value comes back through the bridge once, at the end.
 
-use crate::flat::{bridge, col::Affine, heap::{Ends, Heap, Lens, V}};
+use crate::flat::{bridge, heap::{Heap, Lens, V}};
 use crate::{Run, Value};
 
 /// Stable structural order within each segment, and the starts of equal runs in that order.
 /// The permutation maps sorted positions to input rows.
 /// Each nonempty segment starts a new run, even across a tie.
 /// Pass nondecreasing exclusive ends finishing at `v.len()`, or an empty slice for one segment.
+// Transitional Value entry point, removed in PR 3.
 pub fn sort_rows(v: &Value, ends: &[i64]) -> (Vec<usize>, Vec<bool>) {
-    let segments = if ends.is_empty() {
-        Ends::Affine(Affine::stride(v.len(), 1))
-    } else {
-        assert!(ends[0] >= 0 && ends.windows(2).all(|w| w[0] <= w[1]));
-        assert_eq!(ends.last().copied(), Some(v.len() as i64));
-        Ends::Col(ends)
-    };
     let mut h = Heap::new();
     let x = bridge::view(&mut h, v);
-    h.sort_rows(&x, segments)
+    h.sort_segments(&x, ends)
 }
 
 /// Exclusive ends of the maximal runs of equal neighbouring rows in `keys` (sorted, or grouped so
 /// that equal rows are adjacent): the last is `keys.len()`, and empty for no rows.
+// Transitional Value entry point, removed in PR 3.
 pub fn group_bounds(keys: &Value) -> Vec<usize> {
     let mut h = Heap::new();
     let x = bridge::view(&mut h, keys);
@@ -34,6 +29,7 @@ pub fn group_bounds(keys: &Value) -> Vec<usize> {
 /// How two columns, each in structural order, interleave: maximal runs of one side below the
 /// other's next row, and classes of rows equal on both sides, maximal on both.
 /// Each [`Run`] holds ranges in one or both inputs.
+// Transitional Value entry point, removed in PR 3.
 pub fn survey(a: &Value, b: &Value) -> Vec<Run> {
     let mut h = Heap::new();
     let x = bridge::view(&mut h, a);
@@ -42,6 +38,7 @@ pub fn survey(a: &Value, b: &Value) -> Vec<Run> {
 }
 
 /// Rows `idx` of `v`, in order.
+// Transitional Value entry point, removed in PR 3.
 pub fn gather(v: &Value, idx: &[usize]) -> Value {
     let mut h = Heap::new();
     let x = bridge::view(&mut h, v);
@@ -54,16 +51,13 @@ pub fn gather(v: &Value, idx: &[usize]) -> Value {
 /// Span `i` starts at `starts[i]` in `srcs[tags[i]]` and must fit in that source.
 /// Supply at least one source, all of one shape, and either one length for all spans
 /// or a length per span.
+// Transitional Value entry point, removed in PR 3.
 pub fn gather_spans(srcs: &[Value], tags: &[usize], starts: &[usize], lengths: &[usize]) -> Value {
     let lens = match lengths {
         [len] => Lens::All(*len),
         _ => Lens::Each(lengths),
     };
     let witness = srcs.first().expect("gather_spans: no source");
-    for (i, (&tag, &start)) in tags.iter().zip(starts).enumerate() {
-        let end = start.checked_add(lens.at(i)).expect("span end overflow");
-        assert!(end <= srcs[tag].len(), "span exceeds source");
-    }
     let mut h = Heap::new();
     let out = if let [src] = srcs {
         let x = bridge::view(&mut h, src);
@@ -82,6 +76,7 @@ pub fn gather_spans(srcs: &[Value], tags: &[usize], starts: &[usize], lengths: &
 
 /// Row `i` of the result is row `offs[i]` of `srcs[tags[i]]`, all sources one shape.
 /// At least one source must be present, and no tag may name a missing source.
+// Transitional Value entry point, removed in PR 3.
 pub fn gather_lanes(srcs: &[Option<&Value>], tags: &[usize], offs: &[usize]) -> Value {
     let witness = srcs.iter().flatten().next().copied().expect("gather_lanes: no source present");
     let mut h = Heap::new();
@@ -97,6 +92,7 @@ pub fn gather_lanes(srcs: &[Option<&Value>], tags: &[usize], offs: &[usize]) -> 
 
 /// For each `k`, zero when row `ia[k]` of `a` equals row `ib[k]` of `b` (same shape), and nonzero
 /// otherwise.
+// Transitional Value entry point, removed in PR 3.
 pub fn equal_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
     let mut h = Heap::new();
     let x = bridge::view(&mut h, a);
@@ -106,9 +102,9 @@ pub fn equal_idx(a: &Value, b: &Value, ia: &[usize], ib: &[usize]) -> Vec<i8> {
 
 /// One hash per row of `v`.
 /// Equal rows have equal hashes.
+// Transitional Value entry point, removed in PR 3.
 pub fn hash(v: &Value) -> Vec<u64> {
     let mut h = Heap::new();
     let x = bridge::view(&mut h, v);
-    let out = h.hash_rows(x);
-    h.ints(&out).iter().map(|&w| w as u64).collect()
+    h.row_hashes(&x)
 }

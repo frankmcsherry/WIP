@@ -110,6 +110,7 @@ impl<O: OpLike> Graph<O> {
 /// Evaluate the graph on one argument, with the flat evaluator: the argument's columns are borrowed
 /// into an arena (floats are copied, as corgi holds them as order keys), the graph's flat program
 /// runs, and the result is read back out as a `Value`. A shape error panics; [`shape_of`] reports it.
+// Transitional Value entry point, removed in PR 3.
 pub fn eval_graph(g: &Graph<NumOp>, arg: Value) -> Value {
     crate::flat::run(g, &arg).unwrap_or_else(|e| panic!("eval_graph: {e}"))
 }

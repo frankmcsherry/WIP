@@ -101,13 +101,16 @@ fn checked_construction_and_defaults() {
     assert!(lanes[1].is_empty());
 }
 
-/// Legacy empty product literals have no stored count. A literal still fills to its anchor.
+/// A counted unit in a literal fills to its anchor.
 #[test]
-fn legacy_empty_product_literal() {
+fn counted_unit_literal() {
     use crate::{Builder, NumOp, Op};
     let mut b = Builder::<NumOp>::default();
     let input = b.input();
-    let literal = Value(Repr::Prod(vec![Value(Repr::Prod(vec![])), Value::int([7])]));
+    let mut h = crate::Heap::new();
+    let fields = [h.unit(1), h.u8(vec![7])];
+    let v = h.prod(fields);
+    let literal = crate::rest::literal(&mut h, v).unwrap();
     let node = b.add(Op::Lit(literal), vec![input]);
     assert_eq!(crate::eval_graph(&b.finish(node), Value::unit(2)),
                Value::prod(vec![Value::unit(2), Value::int([7, 7])]));

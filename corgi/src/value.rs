@@ -288,17 +288,6 @@ pub enum Scalar {
     Float(u64),
 }
 
-impl Scalar {
-    /// row `i` of a leaf, as a constant.
-    pub(crate) fn of(p: &Prim, i: usize) -> Scalar {
-        match p {
-            Prim(Storage::U8(v)) => Scalar::Int(v[i] as i64),
-            Prim(Storage::I64(v)) => Scalar::Int(v[i]),
-            Prim(Storage::F64(v)) => Scalar::Float(v[i]),
-        }
-    }
-}
-
 /// a leaf column: one storage per variant, each a naturally aligned `Vec` behind an `Arc` (leaves
 /// are write-once read-many, so a leaf clone shares the buffer). U8 and I64 both hold
 /// integers at different widths. F64 holds floats as total-order keys. The macro lists the
@@ -657,6 +646,7 @@ impl Value {
 }
 
 /// human-readable rendering used by tests and demos.
+// Transitional Value entry point, removed in PR 3.
 pub fn show(v: &Value) -> String {
     match v {
         Value(Repr::Prim(p)) => p.show(),

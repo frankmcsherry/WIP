@@ -26,6 +26,7 @@ pub enum Shape {
 pub(crate) const ONE_FIELD: &str = " (a one-field tuple: parentheses build a tuple, so `(e)` is not `e`)";
 
 /// the structural shape of a concrete value.
+// Transitional Value entry point, removed in PR 3.
 pub fn shape_of_value(v: &Value) -> Shape {
     match v.view() {
         crate::View::Int => Shape::Int,

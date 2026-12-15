@@ -113,7 +113,7 @@ impl<'a> Heap<'a> {
     /// The shape rule of each op: what its operand must be, read from the headers in place, so it
     /// costs a few reads whatever the rows. Checked before the kernel runs, the kernel's own reads
     /// cannot then fail.
-    pub fn check_wise(&self, op: &WiseOp, x: &V) -> Result<(), TypeError> {
+    pub(crate) fn check_wise(&self, op: &WiseOp, x: &V) -> Result<(), TypeError> {
         let s = self.sh(x);
         let floats_allow = |op: Bin| matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Min | Bin::Max);
         let err = |what: &str| TypeError::expected(&format!("{op:?}"), what, s);
@@ -150,7 +150,7 @@ impl<'a> Heap<'a> {
 
 impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
-    pub fn apply_wise(&mut self, op: &WiseOp, x: V) -> V {
+    pub(crate) fn apply_wise(&mut self, op: &WiseOp, x: V) -> V {
         match op {
             WiseOp::Bin(op) => { let (a, b) = self.unpair(x); self.bin(a, b, *op) }
             WiseOp::BinK(op, k, left) => self.bin_k(x, *op, *k, *left),
@@ -171,7 +171,7 @@ impl<'a> Heap<'a> {
 
     /// `f(x)` for each element of an `i64` leaf: in place when the leaf is unique, else into a
     /// new column.
-    pub fn map_i64(&mut self, v: V, f: impl Fn(i64) -> i64) -> V {
+    pub(crate) fn map_i64(&mut self, v: V, f: impl Fn(i64) -> i64) -> V {
         if let Some(xs) = self.leaf_i64s_mut(&v) {
             for x in xs.iter_mut() { *x = f(*x); }
             return v;
@@ -183,7 +183,7 @@ impl<'a> Heap<'a> {
 
     /// `f(x, y)` element by element over two `i64` leaves of one length: into `x` in place when
     /// it is unique and not the same column as `y`, else into a new column.
-    pub fn zip_i64(&mut self, x: V, y: V, f: impl Fn(i64, i64) -> i64) -> V {
+    pub(crate) fn zip_i64(&mut self, x: V, y: V, f: impl Fn(i64, i64) -> i64) -> V {
         let (cx, cy) = (self.leaf_col(&x), self.leaf_col(&y));
         if cx != NONE && cx != cy && self.leaf_i64s_mut(&x).is_some() {
             // Lift x's slot out of the vector, so y's column can be read while x's is written.
@@ -204,7 +204,7 @@ impl<'a> Heap<'a> {
     }
 
     /// `op` element by element over two leaves of one length.
-    pub fn bin(&mut self, a: V, b: V, op: Bin) -> V {
+    pub(crate) fn bin(&mut self, a: V, b: V, op: Bin) -> V {
         if self.is_float(&a) {
             let out: Vec<f64> = with_float_op!(op, f => self.floats(&a).iter().zip(self.floats(&b)).map(|(&x, &y)| f(x, y)).collect());
             self.release(a);
@@ -241,7 +241,7 @@ impl<'a> Heap<'a> {
     }
 
     /// `op` with a constant: `x op k`, or `k op x` when `left`.
-    pub fn bin_k(&mut self, a: V, op: Bin, k: Scalar, left: bool) -> V {
+    pub(crate) fn bin_k(&mut self, a: V, op: Bin, k: Scalar, left: bool) -> V {
         match k {
             Scalar::Float(k) => {
                 let k = f64_of_key(k);
@@ -304,7 +304,7 @@ impl<'a> Heap<'a> {
         self.leaf(ColData::i64(out))
     }
 
-    pub fn neg(&mut self, a: V) -> V {
+    pub(crate) fn neg(&mut self, a: V) -> V {
         if self.is_float(&a) {
             let out: Vec<f64> = self.floats(&a).iter().map(|&x| canon(-x)).collect();
             self.release(a);
@@ -316,13 +316,13 @@ impl<'a> Heap<'a> {
         self.leaf(ColData::i64(out))
     }
 
-    pub fn to_float(&mut self, a: V) -> V {
+    pub(crate) fn to_float(&mut self, a: V) -> V {
         let out: Vec<f64> = self.ints(&a).iter().map(|&x| x as f64).collect();
         self.release(a);
         self.leaf(ColData::f64(out))
     }
 
-    pub fn shift(&mut self, a: V, s: ShiftOp, n: u32) -> V {
+    pub(crate) fn shift(&mut self, a: V, s: ShiftOp, n: u32) -> V {
         let f = move |x: i64| -> i64 {
             let w = x as u64;
             (match s {
@@ -339,7 +339,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Rows compared with a constant: a mask of 0 and 1.
-    pub fn cmp_k(&mut self, a: V, p: Pred, k: Scalar) -> V {
+    pub(crate) fn cmp_k(&mut self, a: V, p: Pred, k: Scalar) -> V {
         let out: Vec<u8> = match k {
             Scalar::Int(k) => with_int_slice!(self.int_col(&a), |xs| with_pred!(p, t => xs.iter().map(|&x| t(i64::from(x).cmp(&k)) as u8).collect())),
             // The immediate is already in the order used for comparisons.
@@ -350,7 +350,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Two values compared row by row, in structural order: a mask of 0 and 1.
-    pub fn cmp(&mut self, a: V, b: V, p: Pred) -> V {
+    pub(crate) fn cmp(&mut self, a: V, b: V, p: Pred) -> V {
         // Two leaves: one loop over the pairs of elements.
         if matches!(self.hdrs[a.id()].kind, NodeKind::Leaf { .. }) && matches!(self.hdrs[b.id()].kind, NodeKind::Leaf { .. }) {
             let out: Vec<u8> = if self.is_float(&a) {
@@ -374,7 +374,7 @@ impl<'a> Heap<'a> {
 
     /// Per-row blend: row `i` is `then[i]` where `mask[i]` is set, else `other[i]`. Leaves blend
     /// element by element; other shapes gather from the two sources by the mask.
-    pub fn select(&mut self, mask: V, then: V, other: V) -> V {
+    pub(crate) fn select(&mut self, mask: V, then: V, other: V) -> V {
         // Two leaves at one storage: a branch-free blend written into whichever side is held
         // only here, as a conditional move would.
         if let (NodeKind::Leaf { kind: kt, .. }, NodeKind::Leaf { kind: ko, .. }) = (self.hdrs[then.id()].kind, self.hdrs[other.id()].kind) {
@@ -539,7 +539,7 @@ impl<'a> Heap<'a> {
     /// leaf at its own storage, never widened whole. A row that does not exist (a miss, from a
     /// route or past a node's rows) reads as the default of the node's type: zero, the empty
     /// list, a sum's first lane at its default.
-    pub fn signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
+    pub(crate) fn signs(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
         self.compare_pairs::<false>(a, b, ia, ib)
     }
 

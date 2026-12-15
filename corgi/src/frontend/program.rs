@@ -38,6 +38,7 @@ impl Program {
 
     /// Run once and report each flat op's call count and exclusive time.
     #[cfg(feature = "profile")]
+    // Transitional Value entry point, removed in PR 3.
     pub fn profile(&self, input: &Value) -> Vec<(String, u64, std::time::Duration)> {
         let mut heap = crate::flat::heap::Heap::new();
         let x = crate::flat::bridge::view(&mut heap, input);
@@ -47,6 +48,7 @@ impl Program {
     }
 
     /// run the program to its value.
+    // Transitional Value entry point, removed in PR 3.
     pub fn run(&self, input: Value) -> Value {
         eval_graph(&self.graph, input)
     }

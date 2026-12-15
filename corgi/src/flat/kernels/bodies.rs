@@ -1,6 +1,6 @@
 //! Family 6: kernels that run a program body, given as a closure. `map` runs it once on a list's
 //! whole element column, a `match` once per lane of a sum, and `fold` and `foldscan` once per
-//! round: the round engine, [`Heap::fold_core`].
+//! round: the round engine, `Heap::fold_core`.
 
 use crate::flat::heap::path::Path;
 use crate::flat::heap::{Heap, Lens, NodeKind, MISS, V};
@@ -9,7 +9,7 @@ use crate::flat::heap::TypeError;
 impl<'a> Heap<'a> {
     /// The shape rule of an op with a body, on its operand; the body's own rules are checked
     /// when it runs (on zero rows too).
-    pub fn check_body(&self, op: &crate::flat::eval::Op, x: &V) -> Result<(), TypeError> {
+    pub(crate) fn check_body(&self, op: &crate::flat::eval::Op, x: &V) -> Result<(), TypeError> {
         use crate::flat::eval::Op;
         let s = self.sh(x);
         match op {
@@ -30,7 +30,7 @@ impl<'a> Heap<'a> {
     /// A list with `f` applied to its elements, consuming the list. `f` runs once, on the whole
     /// element column. A unique list is rewritten in place (its bounds stay where they are); a
     /// shared one gets a new header, sharing its row ends.
-    pub fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
+    pub(crate) fn map_elems(&mut self, v: V, f: impl FnOnce(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
         self.flat(&v);
         let NodeKind::List { ends, elems } = self.hdrs[v.0].kind else { panic!("map_elems of a non-list") };
         if self.hdrs[v.0].refs == 1 {
@@ -49,7 +49,7 @@ impl<'a> Heap<'a> {
     /// A sum with `f` applied to the lanes in `arms` (lane `arms[i]` gets `f(i, lane)`); the
     /// tags and the other lanes are kept. A sum held alone is rewritten in place; a shared one
     /// gets a new header, sharing its tags.
-    pub fn map_lanes(&mut self, x: V, arms: &[usize], mut f: impl FnMut(&mut Self, usize, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
+    pub(crate) fn map_lanes(&mut self, x: V, arms: &[usize], mut f: impl FnMut(&mut Self, usize, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
         self.flat(&x);
         let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("match on a non-sum") };
         if self.hdrs[x.0].refs == 1 {
@@ -76,13 +76,13 @@ impl<'a> Heap<'a> {
     /// `body` once on `(state, element t)` for every row that has an element `t`. Rows run longest
     /// first, so the running rows are always a prefix; the rows that finish after a round are cut
     /// from its end. `seed` gives each row's starting state; a row with no elements keeps it.
-    pub fn fold_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
+    pub(crate) fn fold_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
         Ok(self.fold_core(seed, list, false, body)?.0)
     }
 
     /// The fold that also emits: the body maps `(state, element)` to `(state, output)`, and the
     /// result is each row's final state and the list of its outputs (corgi's `FoldScan`).
-    pub fn fold_scan_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
+    pub(crate) fn fold_scan_rows(&mut self, seed: V, list: V, body: impl FnMut(&mut Self, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
         let (state, outs) = self.fold_core(seed, list, true, body)?;
         let outs = outs.expect("a scan emits its outputs");
         Ok(self.prod([state, outs]))

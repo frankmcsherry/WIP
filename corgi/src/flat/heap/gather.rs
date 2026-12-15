@@ -39,6 +39,10 @@ impl<'a> Heap<'a> {
     pub fn gather_spans(&mut self, srcs: &[&V], tags: &[usize], starts: &[usize], lens: Lens) -> V {
         assert_eq!(tags.len(), starts.len());
         lens.check(starts.len());
+        for (i, (&tag, &start)) in tags.iter().zip(starts).enumerate() {
+            let end = start.checked_add(lens.at(i)).expect("span end overflow");
+            assert!(end <= self.rows(srcs[tag]), "span exceeds source");
+        }
         V(per_source(srcs.len(), 0, |i| srcs[i].0, |ids| self.gather_runs(ids, tags, starts, lens)))
     }
 
@@ -49,7 +53,7 @@ impl<'a> Heap<'a> {
 
     /// [`Heap::gather`] as a copy, never a route: for a caller that will read every row it
     /// gathers, such as a fold's state, where a route would only be resolved at once.
-    pub fn gather_copy(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
+    pub(crate) fn gather_copy(&mut self, srcs: &[&V], tags: &[usize], offs: &[usize]) -> V {
         // The sources' header indices.
         V(per_source(srcs.len(), 0, |i| srcs[i].0, |ids| self.gather_runs(ids, tags, offs, Lens::All(1))))
     }
@@ -255,7 +259,7 @@ impl<'a> Heap<'a> {
     /// The first `n` rows of `v`, consuming it. In place where `v` is held alone, down to its
     /// leaves (a vector shortened, a header's row count lowered); a shared part, or a sum, is
     /// gathered instead.
-    pub fn prefix(&mut self, v: V, n: usize) -> V {
+    pub(crate) fn prefix(&mut self, v: V, n: usize) -> V {
         self.flat(&v);
         let id = v.0;
         if self.hdrs[id].rows == n { return v; }

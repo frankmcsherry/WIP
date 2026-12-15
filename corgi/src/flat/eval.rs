@@ -42,7 +42,7 @@ pub enum Op {
     /// On a sum: a body for each listed lane; the other lanes are kept.
     MapSum(Vec<(usize, Program)>),
     /// A host kernel supplied from outside flat (DDIR's `call`).
-    /// Its operand leaves the arena as a `Value` and its result comes back.
+    /// The kernel consumes its operand and returns a handle in the same arena.
     Call(HostOp),
     /// An ascription: the value is passed on unchanged if its shape fits the pattern, and is a
     /// shape error otherwise.
@@ -264,10 +264,7 @@ impl Eval {
                 let output = crate::flat::bridge::flat_shape(k.output());
                 // Typed from the declared output, without calling the kernel.
                 if rows == 0 { h.release(x); return Ok(h.empty(&output)); }
-                // The operand as a `Value` the kernel owns, and its result back in the arena.
-                let input = crate::flat::bridge::to_corgi(h, &x);
-                h.release(x);
-                let out = crate::flat::bridge::to_flat(h, &k.eval(input));
+                let out = k.eval(h, x);
                 assert!(h.sh(&out).is_type(&output), "{}: declared output {}, returned {}", k.name(), k.output(), h.sh(&out));
                 assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", k.name(), h.rows(&out));
                 out

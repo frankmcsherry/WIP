@@ -250,7 +250,13 @@ pub(crate) fn rewrite_demand(
                         project(&mut b, field_node, &fields[field], &ds[field], need)?
                     }
                     NumOp::Core(Op::Unit) => (b.add(Op::Unit, vec![root]), need.clone()),
-                    NumOp::Core(Op::Lit(value)) => (b.add(Op::Lit(need.project(value)?), vec![root]), need.clone()),
+                    NumOp::Core(Op::Lit(value)) => {
+                        let mut h = crate::Heap::new();
+                        let v = value.import(&mut h);
+                        let out = h.project(need, v)?;
+                        let lit = crate::rest::literal(&mut h, out)?;
+                        (b.add(Op::Lit(lit), vec![root]), need.clone())
+                    }
                     NumOp::Core(Op::Enlist) => {
                         let (value, d) = project(&mut b, source, shape, have, &need.clone().list_element())?;
                         (b.add(Op::Enlist, vec![value]), Demand::List(Box::new(d)))

@@ -6,9 +6,9 @@
 //!
 //! An integer column is stored as `i64`, as `u8`, or affine. The ways to read one, by how much of
 //! it a kernel reads:
-//! - [`with_int_slice!`](crate::flat::col::with_int_slice): every element, as a slice at the column's own storage, in a loop
+//! - `with_int_slice!`: every element, as a slice at the column's own storage, in a loop
 //!   compiled per storage (an affine column is written out first).
-//! - [`with_ints!`](crate::flat::col::with_ints): elements at rows the kernel names, through a reader compiled per storage.
+//! - `with_ints!`: elements at rows the kernel names, through a reader compiled per storage.
 //! - [`ColRef::map_ints`]: every element through a function, collected.
 //! - [`ColRef::int`]: one element, matching the storage on each call.
 //! - `Heap::ints`: every element as `i64`, borrowed or widened into a copy.

@@ -1,4 +1,4 @@
-//! Inspection, for tests and the harness: a value as plain vectors ([`Plain`]), and a row as text.
+//! Inspection for tests: a value as plain vectors ([`Plain`]), and a row as text.
 
 use crate::flat::col::{ColRef, Kind};
 use crate::flat::heap::{Heap, NodeKind, MISS, NONE, V};
@@ -55,7 +55,7 @@ impl Plain {
 impl<'a> Heap<'a> {
     /// The whole value as plain vectors, for comparing results. A route is read by reading its
     /// whole base and picking from it, so `flat_all` first when the base may be large.
-    pub fn plain(&self, v: &V) -> Plain { self.plain_of(v.0) }
+    pub(crate) fn plain(&self, v: &V) -> Plain { self.plain_of(v.0) }
 
     fn plain_of(&self, n: usize) -> Plain {
         let h = self.hdrs[n];
@@ -89,7 +89,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Row `i` of `v`, as text.
-    pub fn show_row(&self, v: &V, i: usize) -> String {
+    pub(crate) fn show_row(&self, v: &V, i: usize) -> String {
         let mut s = String::new();
         self.show_node(v.0, i, &mut s);
         s

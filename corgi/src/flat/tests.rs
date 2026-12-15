@@ -403,34 +403,37 @@ mod eval_tests {
     use crate::flat::kernels::{rows::RowsOp, shape::ShapeOp, wise::{Bin, WiseOp}};
 
     /// A host kernel for the tests: its declared shapes and its function on columns.
-    struct K { name: &'static str, input: crate::Shape, output: crate::Shape, f: fn(crate::Value) -> crate::Value }
+    struct K { name: &'static str, input: crate::Shape, output: crate::Shape, f: fn(&mut Heap<'_>, crate::Handle) -> crate::Handle }
     impl crate::HostKernel for K {
         fn name(&self) -> &str { self.name }
         fn input(&self) -> &crate::Shape { &self.input }
         fn output(&self) -> &crate::Shape { &self.output }
-        fn eval(&self, x: crate::Value) -> crate::Value { (self.f)(x) }
+        fn eval(&self, h: &mut Heap<'_>, x: crate::Handle) -> crate::Handle { (self.f)(h, x) }
     }
 
     /// Host kernels for the tests: a float function, an integer one, and one over a pair.
     fn sqrt() -> K {
-        K { name: "f64:sqrt", input: crate::Shape::Float, output: crate::Shape::Float, f: |x| {
-            let mut xs = x.as_f64("sqrt").unwrap();
-            for f in xs.iter_mut() { *f = f.sqrt(); }
-            crate::Value::f64(xs)
+        K { name: "f64:sqrt", input: crate::Shape::Float, output: crate::Shape::Float, f: |h, x| {
+            let out = h.floats(&x).iter().map(|v| v.sqrt()).collect();
+            h.release(x);
+            h.f64(out)
         } }
     }
     fn bit_length() -> K {
-        K { name: "bit_length", input: crate::Shape::Int, output: crate::Shape::Int, f: |x| {
-            crate::Value::i64(x.as_i64("bit_length").unwrap().iter().map(|&v| 64 - (v as u64).leading_zeros() as i64).collect())
+        K { name: "bit_length", input: crate::Shape::Int, output: crate::Shape::Int, f: |h, x| {
+            let out = h.ints(&x).iter().map(|&v| 64 - (v as u64).leading_zeros() as i64).collect();
+            h.release(x);
+            h.i64(out)
         } }
     }
     fn pow() -> K {
         let f = crate::Shape::Float;
-        K { name: "f64:pow", input: crate::Shape::Prod(vec![f.clone(), f.clone()]), output: f, f: |x| {
-            let fs = x.into_prod("pow").unwrap();
-            let (mut a, b) = (fs[0].as_f64("pow").unwrap(), fs[1].as_f64("pow").unwrap());
-            for (a, b) in a.iter_mut().zip(&b) { *a = a.powf(*b); }
-            crate::Value::f64(a)
+        K { name: "f64:pow", input: crate::Shape::Prod(vec![f.clone(), f.clone()]), output: f, f: |h, x| {
+            let (a, b) = h.unpair(x);
+            let out = h.floats(&a).iter().zip(h.floats(&b)).map(|(a,b)| a.powf(*b)).collect();
+            h.release(a);
+            h.release(b);
+            h.f64(out)
         } }
     }
 
@@ -470,11 +473,16 @@ mod eval_tests {
     /// Each row's length of the list in the pair's first field.
     fn lens() -> K {
         let i = crate::Shape::Int;
-        K { name: "lens", input: crate::Shape::Prod(vec![crate::Shape::List(Box::new(i.clone())), i.clone()]), output: i, f: |x| {
-            let (bounds, _) = x.fields().unwrap()[0].as_list().unwrap();
-            let ends = bounds.to_vec();
-            let starts = std::iter::once(0).chain(ends.iter().copied());
-            crate::Value::i64(ends.iter().zip(starts).map(|(e, s)| (e - s) as i64).collect())
+        K { name: "lens", input: crate::Shape::Prod(vec![crate::Shape::List(Box::new(i.clone())), i.clone()]), output: i, f: |h, x| {
+            let (list, other) = h.unpair(x);
+            let (part, elems) = h.split_list(list);
+            h.release(other);
+            h.release(elems);
+            h.i64(match part {
+                crate::Partition::Stride(k, n) => vec![k as i64; n],
+                crate::Partition::Ends(ends) => ends.iter().zip(std::iter::once(0).chain(ends.iter().copied()))
+                    .map(|(e, s)| (e - s) as i64).collect(),
+            })
         } }
     }
 
@@ -488,7 +496,7 @@ mod eval_tests {
         use std::sync::Arc;
         let mut b = Builder::default();
         let i = b.input();
-        let c = b.op(Op::Call(HostOp(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_| panic!("called") }))), i);
+        let c = b.op(Op::Call(HostOp(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_, _| panic!("called") }))), i);
         let p = b.finish(c);
         assert_eq!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::I64)).unwrap(), Shape::Leaf(Kind::F64));
         assert!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::F64)).is_err());

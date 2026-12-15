@@ -11,13 +11,6 @@ pub use ml::{parse_ml, parse_ml_in, Scope};
 pub use program::Program;
 
 use crate::ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pred, Red, ShiftOp, TextOp};
-use crate::value::Value;
-
-/// a string literal as a `List<Int>` value (one list of its UTF-8 bytes, held as bytes). `"…"`
-/// lowers to `Op::Lit` of this, broadcasting it to the input's length like any constant.
-pub(crate) fn str_value(bytes: Vec<u8>) -> Value {
-    Value::list(vec![bytes.len()].into(), Value::u8(bytes))
-}
 
 /// which op idents take a trailing numeric argument — i.e. where a number follows the name.
 /// (`branch` also takes one but is parsed specially: its count may be an enum name; `and` takes
