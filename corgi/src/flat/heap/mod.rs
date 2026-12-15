@@ -428,8 +428,14 @@ impl<'a> Heap<'a> {
                 (rows, self.push_col(Slot::Local(ColData::u8(tags))), self.push_col(Slot::Local(ColData::i64(offs))))
             }
         };
+        self.finish_sum(rows, tags, offs, lanes, false)
+    }
+
+    /// Only the validated loader can supply the occurrence-order guarantee.
+    pub(crate) fn finish_sum(&mut self, rows: usize, tags: usize, offs: usize,
+        lanes: impl IntoIterator<Item = V>, validated: bool) -> V {
         let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
-        let in_order = self.in_row_order(tags, offs, rows, start, n);
+        let in_order = validated || self.in_row_order(tags, offs, rows, start, n);
         V(self.push(rows, NodeKind::Sum { tags, offs, start, n, in_order }))
     }
 
@@ -438,9 +444,7 @@ impl<'a> Heap<'a> {
     pub fn sum_borrowed(&mut self, tags: Lane<'a>, offs: Lane<'a>, lanes: impl IntoIterator<Item = V>) -> V {
         let rows = tags.len();
         let (tags, offs) = (self.push_col(Slot::Borrowed(tags)), self.push_col(Slot::Borrowed(offs)));
-        let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
-        let in_order = self.in_row_order(tags, offs, rows, start, n);
-        V(self.push(rows, NodeKind::Sum { tags, offs, start, n, in_order }))
+        self.finish_sum(rows, tags, offs, lanes, false)
     }
 
     /// A sum over `lanes` (moved in) with the rows of sum `like`: its tags are shared, not copied.
@@ -735,6 +739,19 @@ impl<'a> Heap<'a> {
         let (t, o) = (self.col(tags).map_ints(|t| t as usize), self.col(offs).map_ints(|o| o as usize));
         debug_assert!(t.len() == rows && o.len() == rows);
         (t, o)
+    }
+
+    /// Each lane's offsets in row order, grouped by lane in one pass.
+    /// The consumer takes ownership of each gathered handle as it becomes available.
+    pub(crate) fn ordered_lanes(&mut self, lanes: &[usize], tags: &[usize], offs: &[usize], mut consume: impl FnMut(&mut Self, V)) {
+        let by = crate::flat::kernels::by_lane(tags.len(), lanes.len(), |i| tags[i], |i| offs[i], false);
+        for (l, &lane) in lanes.iter().enumerate() {
+            let at = by.lane(l);
+            let src = self.handle(lane);
+            let g = self.gather_copy(&[&src], &vec![0; at.len()], at);
+            self.release(src);
+            consume(self, g);
+        }
     }
 
     // ---- clearing ------------------------------------------------------------------------------

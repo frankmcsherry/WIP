@@ -324,18 +324,12 @@ impl Readout<'_> {
                     return Value::sum_tagged(tags, lanes);
                 }
                 let (tags, offs) = h.tag_columns(n);
-                // Each lane's offsets in row order, grouped by lane in one pass.
-                let by = crate::flat::kernels::by_lane(tags.len(), k, |i| tags[i], |i| offs[i], false);
-                let lanes = lanes.into_iter().enumerate().map(|(l, lane)| {
-                    let at = by.lane(l);
-                    let src = h.handle(lane);
-                    let g = h.gather_copy(&[&src], &vec![0; at.len()], at);
-                    h.release(src);
-                    let out = self.value(h, g.id());
+                let mut ordered = Vec::with_capacity(k);
+                h.ordered_lanes(&lanes, &tags, &offs, |h, g| {
+                    ordered.push(self.value(h, g.id()));
                     h.release(g);
-                    out
-                }).collect();
-                Value::sum(tags, lanes)
+                });
+                Value::sum(tags, ordered)
             }
             NodeKind::Select { .. } => unreachable!("resolved by flat_all"),
         }
