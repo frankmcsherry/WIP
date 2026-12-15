@@ -97,11 +97,11 @@
 //!       type Text = List(int) in let x : Text = input in x  -- an erased shape alias
 //!       struct Hand = { id: int, bid: int } in input map (h : Hand -> h.bid)  -- `.1`, by name
 
-use super::{resolve, retired, str_value, takes_num};
+use super::{resolve, retired, takes_num};
 use crate::graph::{Builder, Graph, Node, NodeKind};
 use crate::ops::{CmpOp, NumOp, Op, Pattern, Pred};
 use crate::shape::Shape;
-use crate::value::{Scalar, Value};
+use crate::{Heap, Handle, Scalar, rest::{Literal, literal}};
 use std::collections::HashMap;
 
 // ----- tokens ------------------------------------------------------------
@@ -123,7 +123,7 @@ enum Tok {
     RBrace, // }
     Ident(String),
     Num(u64),   // a non-negative integer: an op's parameter (`chunk 3`, `branch 2`), or an Int
-    Lit(Value), // a constant no parameter can be: a negative Int (`-3`) or a Float (`0.7`)
+    Lit(Scalar), // a constant no parameter can be: a negative Int (`-3`) or a Float (`0.7`)
     Str(Vec<u8>),
 }
 
@@ -273,10 +273,10 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                 }
                 if float {
                     let x: f64 = text.parse().map_err(|_| format!("{}: '{text}' is not a float", at()))?;
-                    Tok::Lit(Value::f64(vec![x]))
+                    Tok::Lit(Scalar::Float(crate::flat::col::key(x)))
                 } else if text.starts_with('-') {
                     let n: i64 = text.parse().map_err(|_| format!("{}: '{text}' does not fit in an Int (an i64)", at()))?;
-                    Tok::Lit(Value::int([n]))
+                    Tok::Lit(Scalar::Int(n))
                 } else {
                     let n: u64 = text.parse().map_err(|_| format!("{}: '{text}' does not fit in an Int (an i64)", at()))?;
                     Tok::Num(n)
@@ -334,7 +334,7 @@ enum Const {
 
 enum E {
     Var(String, String), // the name, and its source position for errors
-    Lit(Value),          // a typed constant or a string, filled to the length of its scope's input
+    Lit(Literal),          // a typed constant or a string, filled to the length of its scope's input
     Tuple(Vec<E>),
     Let(Pat, Box<E>, Box<E>),
     Pipe(Box<E>, Apply),
@@ -960,16 +960,20 @@ impl<'a> P<'a> {
             }
             Some(Tok::Lit(_)) => {
                 let Some(Tok::Lit(v)) = self.bump() else { unreachable!() };
-                Ok(E::Lit(v))
+                Ok(E::Lit(scalar(v)))
             }
             Some(Tok::Str(_)) => {
                 let Some(Tok::Str(bytes)) = self.bump() else { unreachable!() };
-                Ok(E::Lit(str_value(bytes)))
+                let mut h = Heap::new();
+                let n = bytes.len();
+                let data = h.u8(bytes);
+                let list = h.list_stride(n, 1, data)?;
+                Ok(E::Lit(literal(&mut h, list)?))
             }
             Some(&Tok::Num(n)) => {
                 self.bump();
                 let n = i64::try_from(n).map_err(|_| format!("{n} does not fit in an Int (an i64)"))?;
-                Ok(E::Lit(Value::int([n])))
+                Ok(E::Lit(scalar(Scalar::Int(n))))
             }
             // a list literal: one constant list, built here
             Some(Tok::LBracket) => {
@@ -978,7 +982,9 @@ impl<'a> P<'a> {
                 let shape = p.whole().ok_or_else(|| {
                     format!("the list literal's shape {p} has a hole: an empty list takes its shape from the elements beside it, or from an ascription, as in [] : List(int)")
                 })?;
-                Ok(E::Lit(column(&[&list], &shape)))
+                let mut h = Heap::new();
+                let v = column(&mut h, &[&list], &shape);
+                Ok(E::Lit(literal(&mut h, v)?))
             }
             other => Err(format!("expected an expression, found {other:?}")),
         }
@@ -998,7 +1004,7 @@ impl<'a> P<'a> {
             Some(Tok::Num(n)) => {
                 Const::Leaf(Scalar::Int(i64::try_from(n).map_err(|_| format!("{n} does not fit in an Int (an i64)"))?))
             }
-            Some(Tok::Lit(v)) if v.primitive().is_some() => Const::Leaf(Scalar::of(v.primitive().unwrap(), 0)),
+            Some(Tok::Lit(v)) => Const::Leaf(v),
             Some(Tok::Str(bytes)) => Const::List(bytes.into_iter().map(|b| Const::Leaf(Scalar::Int(b as i64))).collect()),
             Some(Tok::LParen) => Const::Tuple(self.constants(Tok::RParen)?),
             Some(Tok::LBracket) => Const::List(self.constants(Tok::RBracket)?),
@@ -1125,25 +1131,39 @@ impl Const {
     }
 }
 
-/// the column of the constants `cs`, each of the whole shape `shape`. An Int column is held as
-/// [`Value::int`] holds it, as an Int literal is, so `[97, 98]` is the value `"ab"` is.
-fn column(cs: &[&Const], shape: &Shape) -> Value {
+fn scalar(x: Scalar) -> Literal {
+    let mut h = Heap::new();
+    let v = match x {
+        Scalar::Int(n) if u8::try_from(n).is_ok() => h.u8(vec![n as u8]),
+        Scalar::Int(n) => h.i64(vec![n]),
+        Scalar::Float(k) => h.f64(vec![crate::flat::col::f64_of_key(k)]),
+    };
+    literal(&mut h, v).expect("one scalar fits the literal format")
+}
+
+/// Store fitting integer columns as bytes, so [97, 98] and "ab" agree.
+fn column(h: &mut Heap, cs: &[&Const], shape: &Shape) -> Handle {
     let leaf = |c: &&Const| match c.bare() {
         Const::Leaf(x) => *x,
         _ => unreachable!("a constant of a leaf shape is a leaf"),
     };
     match shape {
-        Shape::Int => Value::int(cs.iter().map(|c| match leaf(c) {
-            Scalar::Int(x) => x,
-            Scalar::Float(_) => unreachable!("an Int constant"),
-        })),
-        Shape::Float => Value::f64(cs.iter().map(|c| match leaf(c) {
+        Shape::Int => {
+            let xs: Vec<_> = cs.iter().map(|c| match leaf(c) {
+                Scalar::Int(x) => x,
+                Scalar::Float(_) => unreachable!("an Int constant"),
+            }).collect();
+            if xs.iter().all(|&x| u8::try_from(x).is_ok()) {
+                h.u8(xs.into_iter().map(|x| x as u8).collect())
+            } else { h.i64(xs) }
+        }
+        Shape::Float => h.f64(cs.iter().map(|c| match leaf(c) {
             Scalar::Float(k) => crate::flat::col::f64_of_key(k),
             Scalar::Int(_) => unreachable!("a Float constant"),
         }).collect()),
-        Shape::Unit => Value::unit(cs.len()),
-        Shape::Prod(fields) => Value::product(cs.len(),
-            fields
+        Shape::Unit => h.unit(cs.len()),
+        Shape::Prod(fields) => {
+            let children: Vec<_> = fields
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
@@ -1151,10 +1171,11 @@ fn column(cs: &[&Const], shape: &Shape) -> Value {
                         Const::Tuple(fs) => &fs[i],
                         _ => unreachable!("a constant of a product shape is a tuple"),
                     }).collect();
-                    column(&field, s)
+                    column(h, &field, s)
                 })
-                .collect(),
-        ),
+                .collect();
+            if children.is_empty() { h.unit(cs.len()) } else { h.prod(children) }
+        }
         Shape::List(elem) => {
             let (mut items, mut ends) = (Vec::new(), Vec::with_capacity(cs.len()));
             for c in cs {
@@ -1162,7 +1183,8 @@ fn column(cs: &[&Const], shape: &Shape) -> Value {
                 items.extend(xs);
                 ends.push(items.len());
             }
-            Value::list(ends.into(), column(&items, elem))
+            let elems = column(h, &items, elem);
+            h.list_with(ends, elems)
         }
         Shape::Sum(_) => unreachable!("no constant is a sum"),
     }
@@ -1296,7 +1318,7 @@ fn try_word(b: &mut Builder<NumOp>, mut x: usize, name: &str, arg: Option<u64>, 
         b.add(op, vec![pair])
     }
     fn lit(b: &mut Builder<NumOp>, n: i64, like: usize) -> usize {
-        b.add(Op::Lit(Value::int([n])), vec![like])
+        b.add(Op::Lit(scalar(Scalar::Int(n))), vec![like])
     }
     // `i` outside `0 .. n`
     fn outside(b: &mut Builder<NumOp>, i: usize, n: usize) -> usize {

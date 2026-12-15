@@ -185,8 +185,10 @@ impl HostKernel for Double {
     fn name(&self) -> &str { "double" }
     fn input(&self) -> &Shape { &Shape::Int }
     fn output(&self) -> &Shape { &Shape::Int }
-    fn eval(&self, x: Value) -> Value {
-        Value::i64(x.as_i64("double").unwrap().iter().map(|x| 2 * x).collect())
+    fn eval(&self, h: &mut corgi::Heap<'_>, x: corgi::Handle) -> corgi::Handle {
+        let doubled = h.ints(&x).iter().map(|x| 2 * x).collect();
+        h.release(x);
+        h.i64(doubled)
     }
 }
 

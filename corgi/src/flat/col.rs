@@ -6,9 +6,9 @@
 //!
 //! An integer column is stored as `i64`, as `u8`, or affine. The ways to read one, by how much of
 //! it a kernel reads:
-//! - [`with_int_slice!`](crate::flat::col::with_int_slice): every element, as a slice at the column's own storage, in a loop
+//! - `with_int_slice!`: every element, as a slice at the column's own storage, in a loop
 //!   compiled per storage (an affine column is written out first).
-//! - [`with_ints!`](crate::flat::col::with_ints): elements at rows the kernel names, through a reader compiled per storage.
+//! - `with_ints!`: elements at rows the kernel names, through a reader compiled per storage.
 //! - [`ColRef::map_ints`]: every element through a function, collected.
 //! - [`ColRef::int`]: one element, matching the storage on each call.
 //! - `Heap::ints`: every element as `i64`, borrowed or widened into a copy.
@@ -16,7 +16,6 @@
 //! The order kernels read order words, which cover floats too, through `with_words!`
 //! (`kernels/order.rs`).
 
-use std::ops::Range;
 use std::sync::Arc;
 
 /// The element type of a column. This is storage, not meaning: whether a `u8` column holds
@@ -90,11 +89,8 @@ pub enum ColRef<'s> {
 pub trait Elem: bytemuck::Pod + Default {
     const KIND: Kind;
     fn store(v: Vec<Self>) -> Store;
-    fn of_store(s: &Store) -> Option<&[Self]>;
     fn of_store_mut(s: &mut Store) -> Option<&mut [Self]>;
     fn lane(s: &[Self]) -> Lane<'_>;
-    fn of_lane<'b>(l: &'b Lane) -> Option<&'b [Self]>;
-    fn col_ref(s: &[Self]) -> ColRef<'_>;
     fn of_ref(r: ColRef<'_>) -> Option<&[Self]>;
 }
 
@@ -103,11 +99,8 @@ macro_rules! elems {
         impl Elem for $t {
             const KIND: Kind = Kind::$V;
             fn store(v: Vec<Self>) -> Store { Store::$V(v) }
-            fn of_store(s: &Store) -> Option<&[Self]> { if let Store::$V(v) = s { Some(v) } else { None } }
             fn of_store_mut(s: &mut Store) -> Option<&mut [Self]> { if let Store::$V(v) = s { Some(v) } else { None } }
             fn lane(s: &[Self]) -> Lane<'_> { Lane::$V(s) }
-            fn of_lane<'b>(l: &'b Lane) -> Option<&'b [Self]> { if let Lane::$V(s) = l { Some(s) } else { None } }
-            fn col_ref(s: &[Self]) -> ColRef<'_> { ColRef::$V(s) }
             fn of_ref(r: ColRef<'_>) -> Option<&[Self]> { if let ColRef::$V(s) = r { Some(s) } else { None } }
         }
     )*};
@@ -165,7 +158,6 @@ impl Lane<'_> {
     }
     pub fn kind(&self) -> Kind { match self { Lane::I64(_) => Kind::I64, Lane::U8(_) => Kind::U8, Lane::F64(_) => Kind::F64 } }
     pub fn len(&self) -> usize { self.view().len() }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn view(&self) -> ColRef<'_> {
         match self { Lane::I64(s) => ColRef::I64(s), Lane::U8(s) => ColRef::U8(s), Lane::F64(s) => ColRef::F64(s) }
     }
@@ -181,7 +173,6 @@ impl<'s> ColRef<'s> {
     pub fn len(self) -> usize {
         match self { ColRef::I64(s) => s.len(), ColRef::U8(s) => s.len(), ColRef::F64(s) => s.len(), ColRef::Affine(f) => f.len }
     }
-    pub fn is_empty(self) -> bool { self.len() == 0 }
     /// Integer `i`, from any integer storage.
     #[inline]
     pub fn int(self, i: usize) -> i64 {
@@ -206,17 +197,8 @@ impl<'s> ColRef<'s> {
     }
 }
 
-/// Lanes over one buffer of words: lane `i` is `(kind, words, len)`, the word range it occupies
-/// and how many elements of `kind` it holds. Nothing is copied or allocated beyond the returned
-/// vector.
-///
-/// Starting from words makes every lane 8-byte aligned: an `i64` lane is a subslice, and a `u8`
-/// or `f64` lane is cast with bytemuck, which cannot fail. Lanes are read-only, so they may share
-/// words.
-pub fn parcel<'a>(buf: &'a [i64], lanes: &[(Kind, Range<usize>, usize)]) -> Vec<Lane<'a>> {
-    lanes.iter().map(|(kind, words, len)| parcel_lane(&buf[words.clone()], *kind, *len)).collect()
-}
-
+/// Borrow a lane of `len` elements from aligned words. The read-only
+/// lanes may overlap. Word alignment suffices for each bytemuck cast.
 pub(crate) fn parcel_lane(buf: &[i64], kind: Kind, len: usize) -> Lane<'_> {
     by_kind!(kind, T => {
         let elems: &[T] = bytemuck::cast_slice(buf);
@@ -249,7 +231,6 @@ impl ColData {
     }
     pub fn kind(&self) -> Kind { self.view().kind() }
     pub fn len(&self) -> usize { self.view().len() }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     /// Keep the first `n` elements.
     pub fn truncate(&mut self, n: usize) {
@@ -258,8 +239,6 @@ impl ColData {
             Store::Affine(f) => f.len = f.len.min(n),
         }
     }
-
-    pub fn get<T: Elem>(&self) -> &[T] { self.view().get() }
 
     /// The elements, writable. The caller has `&mut`, so it holds the only reference.
     pub fn get_mut<T: Elem>(&mut self) -> &mut [T] {

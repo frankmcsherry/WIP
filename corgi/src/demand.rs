@@ -60,32 +60,14 @@ impl Demand {
 
     /// Compact a value at this request, using its original field positions.
     /// Unread product fields are dropped; list bounds and sum tags
-    /// are retained. Leaves keep their buffers. A shape mismatch is an error.
+    /// are retained. A shape mismatch is an error.
+    // Transitional Value entry point, removed in PR 3.
     pub fn project(&self, value: crate::Value) -> Result<crate::Value, String> {
-        use crate::Value;
-        let rows = value.len();
-        match self {
-            Demand::All => Ok(value),
-            Demand::None => Ok(Value::unit(rows)),
-            Demand::Prod(needs) if value.fields().is_some_and(|f| f.len() == needs.len()) => {
-                let fields = value.into_prod("demand")?;
-                let kept = needs.iter().zip(fields).filter(|(need, _)| **need != Demand::None)
-                    .map(|(need, value)| need.project(value)).collect::<Result<Vec<_>, _>>()?;
-                Ok(Value::product(rows, kept))
-            }
-            Demand::List(need) => {
-                let (bounds, values) = value.into_list("demand")?;
-                Ok(Value::list(bounds, need.project(values)?))
-            }
-            Demand::Sum(needs) if matches!(value.view(), crate::View::Sum(_, lanes) if lanes.len() == needs.len()) => {
-                let (tags, lanes) = value.into_sum("demand")?;
-                let lanes = needs.iter().zip(lanes).map(|(need, value)| need.project(value)).collect::<Result<_, _>>()?;
-                Ok(Value::sum_tagged(tags, lanes))
-            }
-            need => Err(format!("demand {need:?} does not match shape {}", crate::shape_of_value(&value))),
-        }
+        let mut h = crate::Heap::new();
+        let v = crate::flat::bridge::view(&mut h, &value);
+        let out = h.project(self, v)?;
+        Ok(crate::flat::bridge::into_corgi(h, &value, out))
     }
-
 
     /// Normalize equivalent identity requests without changing product presence.
     /// None always stays None, including on unit. A retained unit field is All,

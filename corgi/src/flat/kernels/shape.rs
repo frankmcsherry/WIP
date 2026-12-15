@@ -26,7 +26,7 @@ pub enum ShapeOp {
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_shape(&self, op: &ShapeOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+    pub(crate) fn check_shape(&self, op: &ShapeOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
         use crate::flat::heap::TypeError as E;
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
@@ -62,7 +62,7 @@ impl<'a> Heap<'a> {
 
 impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
-    pub fn apply_shape(&mut self, op: &ShapeOp, x: V) -> V {
+    pub(crate) fn apply_shape(&mut self, op: &ShapeOp, x: V) -> V {
         match op {
             ShapeOp::Len => self.len(x),
             ShapeOp::Enlist => self.enlist(x),
@@ -78,7 +78,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Each list row's length, as an `i64` leaf, consuming the list.
-    pub fn len(&mut self, v: V) -> V {
+    pub(crate) fn len(&mut self, v: V) -> V {
         // Through a route: the base's lengths, read at the route's positions. No element moves.
         if let Some((base, positions)) = self.peek(&v) {
             let at = self.positions_of(positions);
@@ -99,7 +99,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Each row a one-element list.
-    pub fn enlist(&mut self, x: V) -> V {
+    pub(crate) fn enlist(&mut self, x: V) -> V {
         let rows = self.rows(&x);
         self.list(BoundsIn::Stride { k: 1, rows }, x)
     }
@@ -107,7 +107,7 @@ impl<'a> Heap<'a> {
     /// `(List<X>, List<Y>, ..)` → `List<(X, Y, ..)>`. Lists of equal row lengths are rewrapped
     /// with nothing moved, under the first list's row ends; a row whose lists differ in length
     /// keeps the shortest.
-    pub fn zip(&mut self, x: V) -> V {
+    pub(crate) fn zip(&mut self, x: V) -> V {
         self.flat(&x);
         let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("zip of a non-product") };
         let rows = self.hdrs[x.0].rows;
@@ -148,7 +148,7 @@ impl<'a> Heap<'a> {
     }
 
     /// `List<(X, Y, ..)>` → `(List<X>, List<Y>, ..)`: each list shares the input's row ends.
-    pub fn transpose(&mut self, x: V) -> V {
+    pub(crate) fn transpose(&mut self, x: V) -> V {
         let e = self.elems_of(x.0);
         self.flat_node(e);
         let NodeKind::Prod { n, .. } = self.hdrs[e].kind else { panic!("transpose of a list of non-products") };
@@ -171,7 +171,7 @@ impl<'a> Heap<'a> {
     }
 
     /// `List<List<X>>` → `List<X>`: the inner elements, under new row ends.
-    pub fn flatten(&mut self, x: V) -> V {
+    pub(crate) fn flatten(&mut self, x: V) -> V {
         let inner_list = self.elems_of(x.0);
         let e = self.elems_of(inner_list);
         let ends = {
@@ -184,7 +184,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Each row cut into pieces of `k` elements; a remainder is dropped.
-    pub fn chunk(&mut self, x: V, k: usize) -> V {
+    pub(crate) fn chunk(&mut self, x: V, k: usize) -> V {
         let e = self.elems_of(x.0);
         let ends = self.ends(x.0);
         let rows = ends.rows();
@@ -204,7 +204,7 @@ impl<'a> Heap<'a> {
 
     /// `List<(mask, X)>` → `List<List<X>>`: a piece starts at each marked element and at each
     /// row's first. Only row ends are written.
-    pub fn cut(&mut self, x: V) -> V {
+    pub(crate) fn cut(&mut self, x: V) -> V {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
@@ -232,7 +232,7 @@ impl<'a> Heap<'a> {
     }
 
     /// `X` → a sum whose rows are all in lane `tag`; the other lanes are empty of their shapes.
-    pub fn inject(&mut self, x: V, tag: usize, lanes: &[Option<Shape>]) -> V {
+    pub(crate) fn inject(&mut self, x: V, tag: usize, lanes: &[Option<Shape>]) -> V {
         let rows = self.rows(&x);
         let mut x = Some(x);
         let vs: Vec<V> = lanes.iter().enumerate().map(|(l, s)| if l == tag { x.take().unwrap() } else { self.empty(s.as_ref().expect("a lane the payload does not fill is declared")) }).collect();
@@ -243,7 +243,7 @@ impl<'a> Heap<'a> {
     /// (sharing the sum's tag column), and each lane's payloads under per-row counts of its tag.
     /// A lane whose rows already lie in element order is kept as it is; otherwise its rows are
     /// gathered into that order.
-    pub fn unweave(&mut self, x: V) -> V {
+    pub(crate) fn unweave(&mut self, x: V) -> V {
         let e = self.elems_of(x.0);
         self.flat_node(e);
         let NodeKind::Sum { tags: t, start, n, .. } = self.hdrs[e].kind else { panic!("unweave of a list of non-sums") };
@@ -271,7 +271,7 @@ impl<'a> Heap<'a> {
 
     /// `(List<tag>, List<A>, List<B>, ..)` → `List<{A | B | ..}>`, the inverse of `unweave`: each
     /// element takes its tag's lane's next payload. The lanes' elements are the sum's lanes.
-    pub fn weave(&mut self, x: V) -> V {
+    pub(crate) fn weave(&mut self, x: V) -> V {
         self.flat(&x);
         let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("weave of a non-product") };
         let lists: Vec<usize> = self.kids[start..start + n].to_vec();

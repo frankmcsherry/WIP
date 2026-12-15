@@ -5,12 +5,12 @@
 
 use crate::flat::col::{Affine, ColData, ColRef, Kind};
 use crate::flat::col::{by_kind, with_ints};
-use crate::flat::heap::{Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
+use crate::flat::heap::{BoundsIn, Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
 
 impl<'a> Heap<'a> {
     /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
     /// For ops that can work through a route rather than have it resolved.
-    pub fn peek(&self, v: &V) -> Option<(usize, usize)> {
+    pub(crate) fn peek(&self, v: &V) -> Option<(usize, usize)> {
         match self.hdrs[v.0].kind { NodeKind::Select { base, positions } => Some((base, positions)), _ => None }
     }
 
@@ -18,11 +18,11 @@ impl<'a> Heap<'a> {
     /// `one_level`): leaves are copied, and what is below a non-leaf stays routed. The result
     /// replaces the route's header in place, so every holder of `v` sees it and later reads
     /// do not resolve again. Ops that do not look through routes call this first.
-    pub fn flat(&mut self, v: &V) { self.flat_node(v.0) }
+    pub(crate) fn flat(&mut self, v: &V) { self.flat_node(v.0) }
 
-    /// [`Heap::flat`] at every node of `v`, so that no route remains anywhere in it: for a host
-    /// kernel, which reads columns as plain slices at any depth.
-    pub fn flat_all(&mut self, v: &V) { self.flat_all_node(v.0) }
+    /// [`Heap::flat`] at every node of `v`, so that no route remains anywhere in it: for reading out
+    /// columns as plain slices at any depth.
+    pub(crate) fn flat_all(&mut self, v: &V) { self.flat_all_node(v.0) }
 
     fn flat_all_node(&mut self, n: usize) {
         self.flat_node(n);
@@ -72,17 +72,21 @@ impl<'a> Heap<'a> {
                 // A miss is an empty row.
                 let offs = self.positions_of(positions);
                 let be = self.ends(base);
-                let (mut ends, mut at, mut acc) = (Vec::with_capacity(rows), Vec::new(), 0);
+                let stride = be.width().filter(|_| offs.iter().all(|&p| p < be.rows()));
+                let mut ends = Vec::with_capacity(if stride.is_some() { 0 } else { rows });
+                let mut at = Vec::new();
                 for &p in &offs {
                     let (a, z) = be.span(p);
                     at.extend(a as i64..z as i64);
-                    acc += z - a;
-                    ends.push(acc);
+                    if stride.is_none() { ends.push(at.len()); }
                 }
                 let pos = self.push_leaf_i64(at);
                 let e = self.route(elems, pos);
                 self.release_node(pos);
-                Some(self.list_with(ends, V(e)).0)
+                Some(match stride {
+                    Some(k) => self.list(BoundsIn::Stride { k, rows }, V(e)),
+                    None => self.list_with(ends, V(e)),
+                }.0)
             }
             NodeKind::Sum { start, n, .. } => {
                 // Each row's lane and offset; a miss is lane 0 at a miss, which reads its default.
@@ -139,7 +143,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Rows `positions` (an integer leaf, a miss -1) of `base`: a route, or for a leaf a copy.
-    pub fn route_to(&mut self, base: &V, positions: &V) -> V {
+    pub(crate) fn route_to(&mut self, base: &V, positions: &V) -> V {
         // A position past the base's rows is a miss, stored as -1, as gather stores it: reads
         // through the route then need not know the base's rows.
         let rows = self.hdrs[base.0].rows;

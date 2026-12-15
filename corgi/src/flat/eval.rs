@@ -15,8 +15,6 @@ use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::S
 /// One operation on one input value: the structural core, one family of kernels, or a body.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// The input unchanged (corgi's `Pattern`, a type check).
-    Id,
     /// `clone`: no change to the value; it resolves a route.
     Clone,
     /// Field `i` of a product.
@@ -42,7 +40,7 @@ pub enum Op {
     /// On a sum: a body for each listed lane; the other lanes are kept.
     MapSum(Vec<(usize, Program)>),
     /// A host kernel supplied from outside flat (DDIR's `call`).
-    /// Its operand leaves the arena as a `Value` and its result comes back.
+    /// The kernel consumes its operand and returns a handle in the same arena.
     Call(HostOp),
     /// An ascription: the value is passed on unchanged if its shape fits the pattern, and is a
     /// shape error otherwise.
@@ -132,15 +130,18 @@ struct Profile {
 }
 
 /// Run `p` on `arg` in `h`, consuming `arg`, with fresh scratch.
-pub fn eval(h: &mut Heap<'_>, p: &Program, arg: V) -> V {
+#[cfg(test)]
+pub(crate) fn eval(h: &mut Heap<'_>, p: &Program, arg: V) -> V {
     Eval::default().run(h, p, arg)
 }
 
 impl Eval {
     /// An evaluator that times each op.
+    #[cfg(feature = "profile")]
     pub fn profiled() -> Self { Eval { prof: Some(Profile::default()), ..Self::default() } }
 
     /// (op, runs, own time), most time first, since this evaluator was made.
+    #[cfg(feature = "profile")]
     pub fn report(&self) -> Vec<(String, u64, Duration)> {
         let mut v: Vec<_> = self.prof.iter().flat_map(|p| p.ops.iter().map(|(k, &(n, t))| (k.clone(), n, t))).collect();
         v.sort_by_key(|r| std::cmp::Reverse(r.2));
@@ -149,6 +150,7 @@ impl Eval {
 
     /// Run `p` on `arg` in `h`, consuming `arg`. Once the scratch has grown, a run allocates only
     /// the columns its ops write.
+    #[cfg(any(test, feature = "profile"))]
     pub fn run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> V {
         self.try_run(h, p, arg).unwrap_or_else(|e| panic!("shape error: {}", e.0))
     }
@@ -163,7 +165,7 @@ impl Eval {
         Ok(h.shape(&out))
     }
 
-    /// [`Eval::run`], with a shape error returned rather than raised.
+    /// Run the program and return any shape error to the caller.
     pub fn try_run(&mut self, h: &mut Heap<'_>, p: &Program, arg: V) -> Result<V, TypeError> {
         self.run_steps(h, p, arg, |_, _| {})
     }
@@ -232,7 +234,7 @@ impl Eval {
     fn apply(&mut self, h: &mut Heap<'_>, op: &Op, x: V) -> Result<V, TypeError> {
         if let Err(e) = Self::check(h, op, &x) { return Err(Self::note_one_field(h, op, &x, e)); }
         let out = match op {
-            Op::Id | Op::Check(_) => x,
+            Op::Check(_) => x,
             Op::Clone => { h.flat(&x); x }
             Op::Field(i) => h.field(x, *i),
             Op::Lit(c) => {
@@ -264,10 +266,7 @@ impl Eval {
                 let output = crate::flat::bridge::flat_shape(k.output());
                 // Typed from the declared output, without calling the kernel.
                 if rows == 0 { h.release(x); return Ok(h.empty(&output)); }
-                // The operand as a `Value` the kernel owns, and its result back in the arena.
-                let input = crate::flat::bridge::to_corgi(h, &x);
-                h.release(x);
-                let out = crate::flat::bridge::to_flat(h, &k.eval(input));
+                let out = k.eval(h, x);
                 assert!(h.sh(&out).is_type(&output), "{}: declared output {}, returned {}", k.name(), k.output(), h.sh(&out));
                 assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", k.name(), h.rows(&out));
                 out
@@ -293,7 +292,7 @@ impl Eval {
     /// own type is checked when the body runs.
     fn check(h: &Heap<'_>, op: &Op, x: &V) -> Result<(), TypeError> {
         match op {
-            Op::Id | Op::Clone | Op::Lit(_) | Op::Unit => Ok(()),
+            Op::Clone | Op::Lit(_) | Op::Unit => Ok(()),
             Op::Check(p) => p.check_sh(h.sh(x)).map_err(TypeError),
             Op::Field(i) => match h.sh(x).arity() {
                 Some(n) if *i < n => Ok(()),

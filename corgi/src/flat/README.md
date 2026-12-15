@@ -10,7 +10,7 @@ A value is a handle to a header in an arena (`heap/`).
 Three vectors hold everything: headers (row count, reference count, node kind), children of products and sums, and columns.
 A node owns nothing; every field is an index.
 
-- Columns are the only reference-counted data (`col.rs`), and may be borrowed in place from an input buffer (`parcel`).
+- Columns are the only reference-counted data (`col.rs`), and may be borrowed in place from an input buffer (`parcel_lane`).
 - A list holds one row-ends column, a sum a tags and an offsets column; columns may be shared between headers.
 - A column whose values follow from their position is affine, `a + b * i`, and holds no buffer: constants, row numbers, the ends of rows of one length, constant tags.
 - A route is a node that names rows of another node instead of copying them; gather makes routes and composes them, and ops that do not look through a route resolve it in place, one level deep: leaves are copied, and fields, elements and lanes that are not leaves become routes.

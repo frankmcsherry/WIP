@@ -262,7 +262,7 @@ impl Items {
 
 impl Heap<'_> {
     /// Survey two sorted values without materializing a range tuple for every item.
-    pub fn survey_items(&self, a: &V, b: &V) -> Items {
+    pub(crate) fn survey_items(&self, a: &V, b: &V) -> Items {
         self.survey_ranges(a.0, b.0, &[((0, self.rows(a)), (0, self.rows(b)))])
     }
 

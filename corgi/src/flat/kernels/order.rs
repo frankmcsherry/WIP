@@ -1,17 +1,17 @@
 //! Family 5: order. Sorting, top-k, runs of equal elements, search, the content hash, and keyed
 //! reductions.
 //!
-//! Sorting goes a column at a time (see [`sort`]): each kind of node sorts its own rows within
+//! Sorting goes a column at a time (see `sort`): each kind of node sorts its own rows within
 //! runs that the columns before it left, and hands its parts the same task. Comparing two sorted
 //! values (survey, find) also goes a column at a time, narrowing ranges of one side in the other,
 //! and reads both where they are.
 //!
 //! This file holds the ops and the host entry points, which compose the parts, each a module:
-//! - [`sort`] orders a node's rows;
-//! - [`differ`] tells whether pairs of rows are equal, for group bounds;
-//! - [`survey`] merges two sorted values, and finds rows in sorted rows;
-//! - [`hash`] is the content hash, through [`foldhash`];
-//! - [`scatter`] is the keyed reductions, on the hash and `differ`.
+//! - `sort` orders a node's rows;
+//! - `differ` tells whether pairs of rows are equal, for group bounds;
+//! - `survey` merges two sorted values, and finds rows in sorted rows;
+//! - `hash` is the content hash, through `foldhash`;
+//! - `scatter` is the keyed reductions, on the hash and `differ`.
 
 use crate::flat::col::{key, ColData, ColRef, Kind};
 use crate::flat::heap::path::Path;
@@ -47,7 +47,6 @@ mod hash;
 mod scatter;
 mod sort;
 mod survey;
-pub use survey::Items;
 
 pub(super) use differ::Pairs;
 
@@ -59,13 +58,15 @@ pub enum OrderOp {
     Adjacent,
     Find,
     /// `(keys, values)` → each row's `(key, total)` per distinct key (corgi's `scatter_<op>`).
+    // Unreachable until scatter_<op> is surfaced (follow-up to value-at-rest PR 1).
+    #[allow(dead_code)]
     Scatter(Red),
     Hash,
 }
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_order(&self, op: &OrderOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+    pub(crate) fn check_order(&self, op: &OrderOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
         use crate::flat::heap::TypeError as E;
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
@@ -80,7 +81,7 @@ impl<'a> Heap<'a> {
 
 impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
-    pub fn apply_order(&mut self, op: &OrderOp, x: V) -> V {
+    pub(crate) fn apply_order(&mut self, op: &OrderOp, x: V) -> V {
         match op {
             OrderOp::SortBy => self.sort_by(x),
             OrderOp::SortLimit(k) => self.sort_limit(x, *k),
@@ -93,7 +94,7 @@ impl<'a> Heap<'a> {
 
     /// The rows of `v` in structural order within each segment of `ends` (stable): the
     /// permutation, and where each run of equal rows starts. Used for a host's segmented arrangement sort.
-    pub fn sort_rows(&mut self, v: &V, ends: Ends) -> (Vec<usize>, Vec<bool>) {
+    pub(crate) fn sort_rows(&mut self, v: &V, ends: Ends) -> (Vec<usize>, Vec<bool>) {
         let (perm, starts, _) = self.sort_within(v.0, &ends, false);
         (perm, starts)
     }
@@ -168,7 +169,7 @@ impl<'a> Heap<'a> {
     /// host's run boundaries, on rows sorted, or grouped (as by hash),
     /// so that equal rows are next to each other.
     ///
-    /// It needs equality only, not order: see [`Heap::pairs_differ`].
+    /// It needs equality only, not order: see `Heap::pairs_differ`.
     pub fn group_bounds(&mut self, v: &V) -> Vec<usize> {
         let n = self.hdrs[v.0].rows;
         if n == 0 { return Vec::new(); }
@@ -187,7 +188,7 @@ impl<'a> Heap<'a> {
     /// side all below the other side's next row, or a class of rows equal on both sides.
     ///
     /// A column at a time, in place, with galloping merges: the work follows the runs reported,
-    /// not the rows (see [`survey`]).
+    /// not the rows (see `survey`).
     pub fn survey(&mut self, a: &V, b: &V) -> Vec<Run> {
         self.survey_items(a, b).runs().collect()
     }
@@ -201,7 +202,7 @@ impl<'a> Heap<'a> {
 
     /// `List<(K, V)>` → `List<(K, V, Int)>`: each row sorted by `K` (stable), `V` carried, and
     /// each element's run of equal keys, numbered densely over the whole column.
-    pub fn sort_by(&mut self, x: V) -> V {
+    pub(crate) fn sort_by(&mut self, x: V) -> V {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (k, v) = self.unpair(pair);
@@ -221,7 +222,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Each row's first `k` elements in sorted order.
-    pub fn sort_limit(&mut self, x: V, k: usize) -> V {
+    pub(crate) fn sort_limit(&mut self, x: V, k: usize) -> V {
         let e = self.elems_of(x.0);
         // Each row's elements sorted in place, only as far as its first k need: runs past them
         // are dropped as the sort forms them (see `sort_limited`). The sort keeps each row's
@@ -246,7 +247,7 @@ impl<'a> Heap<'a> {
 
     /// `List<X>` → a mask: 1 at each row's first element and wherever an element differs from
     /// the one before it.
-    pub fn adjacent(&mut self, x: V) -> V {
+    pub(crate) fn adjacent(&mut self, x: V) -> V {
         let e = self.elems_of(x.0);
         let n = self.ends(x.0).total();
         // Each element against the one before it, for equality only (as group bounds does).
@@ -267,8 +268,8 @@ impl<'a> Heap<'a> {
     /// sorted haystack, as positions in that row.
     ///
     /// The needles are sorted within their rows, and each row's needles surveyed against its row of
-    /// the haystack, a column at a time (see [`survey`]).
-    pub fn find(&mut self, x: V) -> V {
+    /// the haystack, a column at a time (see `survey`).
+    pub(crate) fn find(&mut self, x: V) -> V {
         let (nd, hs) = self.unpair(x);
         // Lists of leaves (integers, bytes or floats): batches of independent searches, the needles as they are.
         if let Some((lo, hi)) = self.find_leaves(&nd, &hs) {
@@ -339,11 +340,14 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Logical hashes in row order.
+    pub fn row_hashes(&mut self, x: &V) -> Vec<u64> { self.hash_node(x.0) }
+
     /// The content hash of each row: leaves by their words, products field
     /// by field, sums tag then payload, lists by length and elements (lists of leaves as bytes
     /// or words, through foldhash).
-    pub fn hash_rows(&mut self, x: V) -> V {
-        let h = self.hash_node(x.0);
+    pub(crate) fn hash_rows(&mut self, x: V) -> V {
+        let h = self.row_hashes(&x);
         self.release(x);
         self.leaf(ColData::i64(h.into_iter().map(|w| w as i64).collect()))
     }

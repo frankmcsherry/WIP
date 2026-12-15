@@ -6,20 +6,16 @@
 //! answers that from the declared output without calling the kernel, and checks the declared
 //! shapes at every call, so a kernel never sees a column it did not declare.
 //!
-//! A kernel is written against `Value`: its batch readers (`view`, `fields`, `into_prod`,
-//! `as_i64`, `as_f64`) and constructors (`Value::i64`, `Value::f64`, `prod`, `list`, `sum`).
-//! The evaluator moves the input out of its arena into a `Value` before the call, and the
-//! result back after.
+//! Kernels consume a handle in the evaluator's heap and return a handle in that heap.
 
 use std::sync::Arc;
 
 use crate::shape::Shape;
-use crate::Value;
+use crate::{Heap, Handle};
 
 /// A kernel over columns. `eval` receives a value of shape `input()` with at least one row, and
-/// must return a value of shape `output()` with the same number of rows. The input `Value` is the
-/// kernel's own, so it may take it apart (`into_prod`) without a clone. Whether its columns share
-/// buffers with other values is not promised.
+/// must return a value of shape `output()` with the same number of rows. Consume or release all input handles
+/// except those transferred to the result.
 ///
 /// The contract, which corgi relies on but cannot check:
 /// - **Deterministic, no side effects.** The optimizer rewrites host nodes like any other op:
@@ -31,15 +27,12 @@ use crate::Value;
 ///   output shape and the row count, and a mismatch is a broken contract: `eval_graph` panics on
 ///   it.
 /// - **Declared shapes hold no empty `Prod`, at any depth.** A kernel with no arguments, or a
-///   field with no payload, declares `Unit`. `Value::len` of a `Prod` is its first field's, so a
-///   shape whose chain of first fields ends in an empty `Prod` has no rows. And the evaluator
-///   reads an empty product back as `Unit`, so a kernel that declared one elsewhere would receive
-///   a value of another shape. Such an input or output shape is a type error.
+///   field with no payload, declares `Unit`. Heap represents the empty product as counted unit.
 pub trait HostKernel: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn input(&self) -> &Shape;
     fn output(&self) -> &Shape;
-    fn eval(&self, x: Value) -> Value;
+    fn eval(&self, heap: &mut Heap<'_>, x: Handle) -> Handle;
 }
 
 /// A host kernel as an op. Equal only to itself (the same `Arc`), so common-subexpression

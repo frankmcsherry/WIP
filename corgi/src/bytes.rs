@@ -43,6 +43,7 @@ use crate::value::{Repr, Partition, Assignment, Storage, Bounds, Prim, Tags, Val
 fn pad8(n: usize) -> usize { (n + 7) & !7 }
 
 /// The exact number of bytes [`write_to`] emits for `v` — always a multiple of 8.
+// Transitional Value entry point, removed in PR 3.
 pub fn length_in_bytes(v: &Value) -> usize {
     match v {
         Value(Repr::Prim(p)) => 24 + pad8(prim_payload_len(p)),
@@ -58,6 +59,7 @@ pub fn length_in_bytes(v: &Value) -> usize {
 }
 
 /// Serialize `v`. The byte count matches [`length_in_bytes`] exactly.
+// Transitional Value entry point, removed in PR 3.
 pub fn write_to<W: std::io::Write>(v: &Value, writer: &mut W) -> std::io::Result<()> {
     match v {
         Value(Repr::Prim(p)) => {
@@ -121,6 +123,7 @@ pub fn write_to<W: std::io::Write>(v: &Value, writer: &mut W) -> std::io::Result
 ///   reachable from outside. The right place to close it is the layer that knows how many rows the
 ///   message is *supposed* to have — for the DDIR container that is the time column, and its
 ///   decoder checks all four columns agree.
+// Transitional Value entry point, removed in PR 3.
 pub fn read_from(bytes: &[u8]) -> Result<(Value, usize), String> {
     let mut r = Reader { bytes, at: 0, depth: 0 };
     let v = read_value(&mut r)?;
@@ -169,6 +172,7 @@ pub(crate) const MAX_DEPTH: usize = 128;
 /// only the caller knows how many rows are plausible.
 ///
 /// Cost is O(nodes), not O(rows) — it reads declarations, never payloads.
+// Transitional Value entry point, removed in PR 3.
 pub fn declared_rows(v: &Value) -> u64 {
     match v {
         Value(Repr::Prim(p)) => prim_len(p) as u64,

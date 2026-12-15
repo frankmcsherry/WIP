@@ -16,14 +16,20 @@
 //! A literal fills to its input length. Maps and folds run closed body graphs.
 //! Graph evaluation and typing both run flat, using zero rows for typing.
 
+//!
+//! A [`Handle`] belongs to the [`Heap`] that produced it. Passing it by value
+//! transfers ownership. Consume or release each returned handle in that heap.
+//! [`write()`] publishes a frame. [`ValidatedValue`] and [`Field`] lend it back
+//! to a heap without copying native columns.
+
 #![forbid(unsafe_code)]
 
 pub use value::bytes;
 pub(crate) mod demand;
 pub mod explain;
-pub mod flat;
+pub(crate) mod flat;
 pub mod rows;
-pub mod rest;
+pub(crate) mod rest;
 pub(crate) mod frontend;
 pub(crate) mod graph;
 pub(crate) mod ops;
@@ -51,3 +57,8 @@ pub enum Run {
     /// Rows of both sides, all equal.
     Both(usize, usize, usize, usize),
 }
+
+mod batch;
+pub use batch::Partition;
+pub use flat::heap::{Heap, V as Handle, Lens};
+pub use rest::{Field, Limits, ValidatedValue, write};

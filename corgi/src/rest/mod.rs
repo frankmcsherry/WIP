@@ -85,3 +85,17 @@ const OVERFLOW: &str = "value size overflow";
 const LIMIT: &str = "value exceeds budget";
 const INVALID: &str = "invalid value at rest";
 pub use heap::write;
+
+mod field;
+pub use field::Field;
+
+pub(crate) type Literal = std::sync::Arc<ValidatedValue<'static>>;
+
+/// Compiler-owned values have already been constructed in memory.
+pub(crate) fn literal(h: &mut crate::Heap, v: crate::Handle) -> Result<Literal> {
+    let limits = Limits { input_bytes: usize::MAX, nodes: usize::MAX, rows: usize::MAX,
+        loaded_bytes: usize::MAX, depth: 128 };
+    let words = write(h, &v, limits);
+    h.release(v);
+    Ok(std::sync::Arc::new(ValidatedValue::from_words(words?, limits)?))
+}

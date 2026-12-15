@@ -10,8 +10,43 @@ use crate::flat::{
 impl ValidatedValue<'_> {
     /// Import into an existing arena. Reverse order makes every child available before its parent.
     pub fn import<'h>(&'h self, h: &mut Heap<'h>) -> V {
-        let mut handles: Vec<Option<V>> = (0..self.nodes.len()).map(|_| None).collect();
-        for (i, node) in self.nodes.iter().enumerate().rev() {
+        self.root().import(h)
+    }
+
+    // Transitional Value entry point, removed in PR 3.
+    pub fn from_value(value: &crate::Value, limits: Limits) -> Result<ValidatedValue<'static>> {
+        let mut heap = Heap::new();
+        let v = bridge::view(&mut heap, value);
+        Self::from_words(write(&mut heap, &v, limits)?, limits)
+    }
+}
+
+impl<'h> Field<'h> {
+    /// Whole frames already have local indices. For a proper subtree, copy
+    /// only its headers in breadth-first order and rebase each child run.
+    pub fn import(self, h: &mut Heap<'h>) -> V {
+        if self.index == 0 { return self.value.import_nodes(h, &self.value.nodes); }
+        let mut nodes = vec![self.value.nodes[self.index]];
+        let mut i = 0;
+        while i < nodes.len() {
+            let next = nodes.len();
+            let (first, count) = match &mut nodes[i].kind {
+                Data::Leaf(..) => { i += 1; continue; }
+                Data::List { child, .. } => (child, 1),
+                Data::Prod { first, count } | Data::Sum { first, count, .. } => (first, *count),
+            };
+            let start = std::mem::replace(first, next);
+            nodes.extend_from_slice(&self.value.nodes[start..start + count]);
+            i += 1;
+        }
+        self.value.import_nodes(h, &nodes)
+    }
+}
+
+impl ValidatedValue<'_> {
+    fn import_nodes<'h>(&'h self, h: &mut Heap<'h>, nodes: &[Node]) -> V {
+        let mut handles: Vec<Option<V>> = (0..nodes.len()).map(|_| None).collect();
+        for (i, node) in nodes.iter().enumerate().rev() {
             let rows = node.rows;
             let mut take = |child: usize| handles[child].take().unwrap();
             let v = match node.kind {
@@ -42,13 +77,6 @@ impl ValidatedValue<'_> {
             handles[i] = Some(v);
         }
         handles[0].take().unwrap()
-    }
-
-    /// Temporary adapter until DDIR produces at-rest values directly.
-    pub fn from_value(value: &crate::Value, limits: Limits) -> Result<ValidatedValue<'static>> {
-        let mut heap = Heap::new();
-        let v = bridge::view(&mut heap, value);
-        Self::from_words(write(&mut heap, &v, limits)?, limits)
     }
 }
 

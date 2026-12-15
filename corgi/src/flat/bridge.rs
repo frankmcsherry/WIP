@@ -4,7 +4,7 @@ use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Scalar, Sha
 use crate::flat::col::{f64_of_key, ColData, ColRef, Kind, Store};
 use crate::value::{Value, Prim, Storage, Repr, Partition, Assignment, Bounds, Tags};
 use crate::flat::eval::{Builder, Op, Program};
-use crate::flat::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
+use crate::flat::heap::{BoundsIn, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
 use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 use crate::flat::kernels::wise::Bin;
 
@@ -56,45 +56,11 @@ pub fn corgi_shape(s: &FShape) -> Shape {
     }
 }
 
-/// Row `r` of a corgi value, as a constant, at the value's storage: an integer stored as a
-/// byte stays a byte, as corgi's literals are.
-pub fn const_of(v: &Value, r: usize) -> Const {
-    match v {
-        Value(Repr::Prim(Prim(Storage::U8(xs)))) => Const::Int(xs[r] as i64, Kind::U8),
-        Value(Repr::Prim(Prim(Storage::I64(xs)))) => Const::Int(xs[r], Kind::I64),
-        Value(Repr::Prim(Prim(Storage::F64(_)))) => Const::Float(v.float_at(r)),
-        Value(Repr::Unit(_)) => Const::Tuple(Vec::new()),
-        Value(Repr::Prod(fs)) => Const::Tuple(fs.iter().map(|f| const_of(f, r)).collect()),
-        Value(Repr::List(b, xs)) => {
-            let (a, z) = b.span(r);
-            Const::List(stored_shape(xs), (a..z).map(|i| const_of(xs, i)).collect())
-        }
-        Value(Repr::Sum(tags, lanes)) => {
-            let tag = tags.tag_at(r);
-            let payload = const_of(&lanes[tag], tags.offset_at(r));
-            Const::Sum(lanes.iter().map(stored_shape).collect(), tag, Box::new(payload))
-        }
-    }
-}
-
-/// The shape of a corgi value's rows, with each leaf at its storage.
-fn stored_shape(v: &Value) -> FShape {
-    match v {
-        Value(Repr::Prim(Prim(Storage::U8(_)))) => FShape::Leaf(Kind::U8),
-        Value(Repr::Prim(Prim(Storage::I64(_)))) => FShape::Leaf(Kind::I64),
-        Value(Repr::Prim(Prim(Storage::F64(_)))) => FShape::Leaf(Kind::F64),
-        Value(Repr::Unit(_)) => FShape::Prod(Vec::new()),
-        Value(Repr::Prod(fs)) => FShape::Prod(fs.iter().map(stored_shape).collect()),
-        Value(Repr::List(_, xs)) => FShape::List(Box::new(stored_shape(xs))),
-        Value(Repr::Sum(_, lanes)) => FShape::Sum(lanes.iter().map(stored_shape).collect()),
-    }
-}
-
 pub fn op_of(op: &NumOp) -> Op {
     match op {
         NumOp::Core(c) => match c {
             COp::Field(i) => Op::Field(*i),
-            COp::Lit(v) => Op::Lit(const_of(v, 0)),
+            COp::Lit(v) => Op::Lit(v.root().constant()),
             COp::Unit => Op::Unit,
             COp::Select => WiseOp::Select.into(),
             COp::Enlist => ShapeOp::Enlist.into(),
@@ -161,9 +127,11 @@ pub fn op_of(op: &NumOp) -> Op {
 
 // ---- values ----------------------------------------------------------------------------------
 
+// Transitional Value entry point, removed in PR 3.
 pub fn is_int(v: &Value) -> bool { matches!(crate::shape_of_value(v), Shape::Int) }
 
 /// A corgi value, built into the arena.
+// Transitional Value entry point, removed in PR 3.
 pub fn to_flat(h: &mut Heap, v: &Value) -> V {
     match v {
         // Integers keep their storage: corgi's byte leaves (text) stay bytes.
@@ -191,6 +159,7 @@ pub fn to_flat(h: &mut Heap, v: &Value) -> V {
 /// A corgi value in the arena without copying its columns: integer and byte leaves, row ends,
 /// and a sum's tags and offsets are borrowed as read-only lanes, and only headers are written (`usize` row ends and offsets read as `i64`, the same words). Floats are
 /// the one copy: corgi holds a float as its order key, the arena as the float.
+// Transitional Value entry point, removed in PR 3.
 pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
     use super::Leaf;
     use crate::flat::col::Lane;
@@ -229,21 +198,22 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
     }
 }
 
-/// The flat value `v` as a corgi value, for a host kernel's operand (`Op::Call`), which is a
-/// `crate::Value`: every route is resolved, affine columns are written out, and a sum's
-/// lanes are put in row order, as corgi's offsets assume. Temporary: it goes with `Value`.
-pub fn to_corgi(h: &mut Heap, v: &V) -> Value {
+/// Copy out for readout tests, resolving routes and restoring sum lanes to row order.
+#[cfg(test)]
+// Transitional Value entry point, removed in PR 3.
+pub(crate) fn to_corgi(h: &mut Heap, v: &V) -> Value {
     h.flat_all(v);
     Readout { input: None, take: false, moved: Vec::new() }.value(h, v.id())
 }
 
-/// [`to_corgi`] for an arena about to be dropped, whose input was `input` (borrowed by [`view`]):
+/// Read out an arena about to be dropped, whose input was `input` (borrowed by [`view`]):
 /// a column the arena wrote leaves as its buffer, not a copy, and a column that is an input
 /// column unchanged leaves as the input's own buffer. Only what the arena computed is copied: a
 /// row-ordered sum lane, and integer row ends (corgi holds them as `usize`).
 ///
 /// It consumes the arena, so a host reads out all of an operation's results in one call, as
-/// one value. Temporary, as `to_corgi` is: it goes with `Value`.
+/// one value.
+// Transitional Value entry point, removed in PR 3.
 pub fn into_corgi(mut h: Heap, input: &Value, v: V) -> Value {
     h.flat_all(&v);
     // A sum whose lanes are out of row order is read out by gathering its lanes, which reads

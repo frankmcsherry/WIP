@@ -7,7 +7,7 @@ fn analysis_unions_readers_and_skips_row_count_computations() {
     let dead = b.add(Op::Hash, vec![x]);
     let a = b.add(Op::Field(0), vec![x]);
     let c = b.add(Op::Field(2), vec![x]);
-    let constant = b.add(Op::Lit(Value::i64(vec![7])), vec![dead]);
+    let constant = b.add(fixture_lit(Value::i64(vec![7])), vec![dead]);
     let output = b.tuple(vec![a, c, constant]);
     let graph = b.finish(output);
     let shape = Shape::Prod(vec![Shape::Int; 3]);
@@ -122,7 +122,7 @@ fn random_graph(
     match rng.below(16) {
         0 => (input, shape.clone()),
         7 => (builder.tuple(vec![]), Shape::Unit),
-        8 => (builder.add(Op::Lit(Value::product(0, vec![])), vec![input]), Shape::Unit),
+        8 => (builder.add(fixture_lit(Value::product(0, vec![])), vec![input]), Shape::Unit),
         9 => {
             let (context, context_shape) = random_graph(builder, input, shape, rng, depth - 1);
             let (payload, payload_shape) = random_graph(builder, input, shape, rng, depth - 1);
@@ -146,7 +146,7 @@ fn random_graph(
             let (list, element) = as_list(builder, payload, payload_shape);
             let positions = random_shape(rng, 2);
             let indices = random_value(rng, &positions, 1);
-            let indices = builder.add(Op::Lit(indices), vec![input]);
+            let indices = builder.add(fixture_lit(indices), vec![input]);
             let pair = builder.tuple(vec![indices, list]);
             let output_shape = gathered_shape(&positions, &element);
             (builder.add(Op::Gather, vec![pair]), output_shape)
@@ -155,7 +155,7 @@ fn random_graph(
             let (left, branch_shape) = random_graph(builder, input, shape, rng, depth - 1);
             let right = if rng.below(3) == 0 { left } else {
                 let value = random_value(rng, &branch_shape, 1);
-                builder.add(Op::Lit(value), vec![input])
+                builder.add(fixture_lit(value), vec![input])
             };
             let hash = builder.add(Op::Hash, vec![input]);
             let mask = builder.add(ArithOp::BitsImm(BitOp::And, 1), vec![hash]);
@@ -176,7 +176,7 @@ fn random_graph(
         15 => {
             let literal_shape = random_shape(rng, 2);
             let value = random_value(rng, &literal_shape, 1);
-            (builder.add(Op::Lit(value), vec![input]), literal_shape)
+            (builder.add(fixture_lit(value), vec![input]), literal_shape)
         }
         1 => (builder.add(Op::Unit, vec![input]), Shape::Unit),
         2 => (builder.add(Op::Hash, vec![input]), Shape::Int),
@@ -320,7 +320,7 @@ fn shared_maps_rebase_fields_and_unlisted_sum_lanes() {
 fn literal_anchors_and_length_requests() {
     let mut body = Builder::default(); let x = body.input();
     let hash = body.add(Op::Hash,vec![x]);
-    let lit = body.add(Op::Lit(Value::prod(vec![Value::f64(vec![f64::from_bits(0x7ff8000000001234)]),Value::i64(vec![9])])),vec![hash]);
+    let lit = body.add(fixture_lit(Value::prod(vec![Value::f64(vec![f64::from_bits(0x7ff8000000001234)]),Value::i64(vec![9])])),vec![hash]);
     let mut b = Builder::default(); let x = b.input();
     let body = body.finish(lit);
     let mapped = b.add(Op::MapList(Box::new(body.clone())),vec![x]);
@@ -343,7 +343,7 @@ fn literal_anchors_and_length_requests() {
     let input = Value::list(vec![0,2].into(), Value::list(vec![1,2].into(), Value::i64(vec![3,4])));
     let (_,need) = check(&graph,input,&Demand::All);
     assert_eq!(need,Demand::List(Box::new(Demand::List(Box::new(Demand::None)))));
-    let mut b=Builder::<NumOp>::default();b.input();let empty=b.tuple(vec![]);let lit=b.add(Op::Lit(Value::i64(vec![7])),vec![empty]);
+    let mut b=Builder::<NumOp>::default();b.input();let empty=b.tuple(vec![]);let lit=b.add(fixture_lit(Value::i64(vec![7])),vec![empty]);
     check(&b.finish(lit),Value::unit(3),&Demand::All);
 }
 
@@ -437,4 +437,9 @@ fn gather_misses_and_unequal_position_requests() {
         ])),
     ]);
     check(&shared, input, &Demand::All);
+}
+
+fn fixture_lit(value: corgi::Value) -> corgi::Op<corgi::NumOp> {
+    let limits = corgi::Limits { input_bytes: 1<<24, nodes: 10000, rows: 1<<20, loaded_bytes: 1<<25, depth: 128 };
+    corgi::Op::Lit(std::sync::Arc::new(corgi::ValidatedValue::from_value(&value, limits).unwrap()))
 }

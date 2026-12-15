@@ -7,7 +7,7 @@
 //! - [`heap`]: the arena of headers: read, build, share and release, take apart; routes and gather.
 //! - [`kernels`]: the ops, one file per family.
 //! - [`eval`]: programs of ops, and the evaluator that runs them.
-//! - [`inspect`]: values as plain vectors and text, for tests and the harness.
+//! - `inspect` provides plain vectors and text for tests.
 //! - [`bridge`]: corgi graphs and values into the flat engine, and flat values back as corgi
 //!   values.
 
@@ -19,7 +19,8 @@ pub mod col;
 pub mod heap;
 pub mod kernels;
 pub mod eval;
-pub mod inspect;
+#[cfg(test)]
+mod inspect;
 pub use crate::value::bridge;
 
 #[cfg(test)]
@@ -29,11 +30,11 @@ use crate::{Graph, NumOp, Shape, Value};
 
 /// Run `g` on `arg` with the flat evaluator: `arg`'s columns borrowed into an arena, the result
 /// read back out as a `Value`. The `Err` is a shape error.
+// Transitional Value entry point, removed in PR 3.
 pub(crate) fn run(g: &Graph<NumOp>, arg: &Value) -> Result<Value, String> {
-    let p = g.program();
     let mut h = heap::Heap::new();
     let x = bridge::view(&mut h, arg);
-    let out = eval::Eval::default().try_run(&mut h, p, x).map_err(|e| e.0)?;
+    let out = h.eval(g, x)?;
     Ok(bridge::into_corgi(h, arg, out))
 }
 
@@ -43,3 +44,6 @@ pub(crate) fn shape(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
     let out = eval::Eval::default().shape_of(p, &bridge::flat_shape(input)).map_err(|e| e.0)?;
     Ok(bridge::corgi_shape(&out))
 }
+
+#[cfg(test)]
+mod readout;

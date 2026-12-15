@@ -3,7 +3,7 @@
 //! Three vectors hold everything:
 //! - `hdrs`: one [`Header`] per node: its row count, its reference count, and its [`NodeKind`].
 //! - `kids`: the children of products and sums, as contiguous ranges of indices into `hdrs`.
-//! - `cols`: the columns (leaf data, list row ends, sum tags and offsets), one [`Slot`] each,
+//! - `cols`: the columns (leaf data, list row ends, sum tags and offsets), one `Slot` each,
 //!   with a count of the headers that hold it (`crefs`): row ends and tags may be shared.
 //!   A column whose values follow from their position (a constant, the row numbers, the ends of
 //!   rows of one length) is [`Affine`] and holds no buffer.
@@ -13,8 +13,7 @@
 //!
 //! Sharing inside the arena is counted per header (`refs`): handles and parent slots both count.
 //! `share` is an increment, `release` a decrement that releases children when a count reaches zero,
-//! dropping their columns. Headers are not reclaimed until [`Heap::reset`], so a warm arena
-//! allocates nothing to build headers; gather allocates its output columns and scratch.
+//! dropping their columns. The arena retains header storage until it is dropped.
 //!
 //! A leaf may be written in place when its header's count is one (no other handle or parent
 //! reaches it), one header holds its column, and the column is local, or shared with an `Arc` that
@@ -69,9 +68,9 @@ pub enum NodeKind {
     /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
     /// leaf, which routes into different fields of one product share. The route holds a
     /// reference to each. Sort, survey, find, group bounds, `signs` and gather read through it at
-    /// the rows they need ([`crate::flat::heap::path::Path`], or the positions directly); the other ops
-    /// resolve it into a plain node first ([`Heap::flat`]); a few, such as [`Heap::field`] and
-    /// `len`, look through it with [`Heap::peek`].
+    /// the rows they need (`crate::flat::heap::path::Path`, or the positions directly); the other ops
+    /// resolve it into a plain node first (`Heap::flat`); a few, such as `Heap::field` and
+    /// `len`, look through it with `Heap::peek`.
     Select { base: usize, positions: usize },
 }
 
@@ -87,7 +86,7 @@ pub(crate) enum Slot<'a> {
     Dead,
 }
 
-/// A column as handed to [`Heap::leaf`] or as list ends: owned, shared, or borrowed.
+/// A column as handed to `Heap::leaf` or as list ends: owned, shared, or borrowed.
 pub enum ColIn<'a> {
     Owned(ColData),
     Shared(Col),
@@ -117,10 +116,10 @@ impl<'a> From<ColIn<'a>> for Slot<'a> {
 pub struct V(pub(crate) usize);
 
 impl V {
-    pub fn id(&self) -> usize { self.0 }
+    pub(crate) fn id(&self) -> usize { self.0 }
 }
 
-/// A list's bounds as handed to [`Heap::list`].
+/// A list's bounds as handed to `Heap::list`.
 pub enum BoundsIn<'a> {
     Stride { k: usize, rows: usize },
     Ends(ColIn<'a>),
@@ -185,14 +184,13 @@ impl Bounds<'_> {
     pub(crate) fn span(&self, r: usize) -> (usize, usize) { if r < self.rows { (self.start(r), self.end(r)) } else { (0, 0) } }
 }
 
-/// A sum's tags as handed to [`Heap::sum`].
+/// A sum's tags as handed to `Heap::sum`.
 pub enum TagsIn {
     Const { tag: usize, rows: usize },
     Column { tags: Vec<u8>, offs: Vec<i64> },
 }
 
 /// The arena. `'a` is how long the input buffers it borrows from live.
-#[derive(Default)]
 pub struct Heap<'a> {
     /// Whether a gather from one source makes a route rather than a copy (on unless turned off,
     /// for comparing the two).
@@ -207,18 +205,21 @@ pub struct Heap<'a> {
 }
 
 impl<'a> Heap<'a> {
-    pub fn new() -> Self { Heap { routes: true, ..Self::default() } }
+    pub fn new() -> Self { Heap { routes: true, hdrs: vec![], kids: vec![], cols: vec![], crefs: vec![] } }
 
     /// An arena whose gathers always copy.
-    pub fn without_routes() -> Self { Self::default() }
+    #[cfg(test)]
+    pub(crate) fn without_routes() -> Self { Self { routes: false, ..Self::new() } }
 
     // ---- reading -------------------------------------------------------------------------------
 
-    pub fn header(&self, v: &V) -> Header { self.hdrs[v.0] }
-    pub fn headers(&self) -> usize { self.hdrs.len() }
+    #[cfg(test)]
+    pub(crate) fn header(&self, v: &V) -> Header { self.hdrs[v.0] }
+    #[cfg(test)]
+    pub(crate) fn headers(&self) -> usize { self.hdrs.len() }
     pub fn rows(&self, v: &V) -> usize { self.hdrs[v.0].rows }
 
-    pub fn col(&self, c: usize) -> ColRef<'_> {
+    pub(crate) fn col(&self, c: usize) -> ColRef<'_> {
         match &self.cols[c] {
             Slot::Local(d) => d.view(),
             Slot::Shared(a) => a.view(),
@@ -255,7 +256,7 @@ impl<'a> Heap<'a> {
     }
 
     /// The constant an integer leaf holds, if it is an affine constant.
-    pub fn const_int(&self, v: &V) -> Option<i64> {
+    pub(crate) fn const_int(&self, v: &V) -> Option<i64> {
         match self.hdrs[v.0].kind {
             NodeKind::Leaf { col, .. } if col != NONE => self.col(col).affine().filter(|f| f.b == 0).map(|f| f.a),
             _ => None,
@@ -286,7 +287,7 @@ impl<'a> Heap<'a> {
     }
 
 
-    pub fn is_float(&self, v: &V) -> bool {
+    pub(crate) fn is_float(&self, v: &V) -> bool {
         matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::F64, .. })
     }
 
@@ -301,11 +302,11 @@ impl<'a> Heap<'a> {
 
     /// A leaf's `i64` elements, writable, if no one else can see them: the handle is the only
     /// reference to its header, and the column is local or uniquely held (a borrowed one never is).
-    pub fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> { self.leaf_mut::<i64>(v) }
+    pub(crate) fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> { self.leaf_mut::<i64>(v) }
 
     /// A leaf's elements, writable in place: when only this handle holds the leaf and only the leaf
     /// holds its column, and the column is stored as `T` (not affine).
-    pub fn leaf_mut<T: Elem>(&mut self, v: &V) -> Option<&mut [T]> {
+    pub(crate) fn leaf_mut<T: Elem>(&mut self, v: &V) -> Option<&mut [T]> {
         if self.hdrs[v.0].refs != 1 { return None; }
         let NodeKind::Leaf { col, kind } = self.hdrs[v.0].kind else { return None };
         if kind != T::KIND || col == NONE || self.crefs[col] != 1 || self.col(col).affine().is_some() { return None; }
@@ -355,7 +356,7 @@ impl<'a> Heap<'a> {
     pub fn unit(&mut self, rows: usize) -> V { V(self.push(rows, NodeKind::Prod { start: 0, n: 0 })) }
 
     /// A leaf over a column: owned (`ColData`), shared (`Col`), or borrowed from an input (`Lane`).
-    pub fn leaf(&mut self, c: impl Into<ColIn<'a>>) -> V {
+    pub(crate) fn leaf(&mut self, c: impl Into<ColIn<'a>>) -> V {
         let c = c.into();
         let (kind, rows) = (c.kind(), c.len());
         let col = self.push_col(c.into());
@@ -369,7 +370,8 @@ impl<'a> Heap<'a> {
         V(self.push(rows, NodeKind::Leaf { col: c, kind }))
     }
 
-    pub fn empty_leaf(&mut self, kind: Kind) -> V { V(self.push(0, NodeKind::Leaf { col: NONE, kind })) }
+    #[cfg(test)]
+    pub(crate) fn empty_leaf(&mut self, kind: Kind) -> V { V(self.push(0, NodeKind::Leaf { col: NONE, kind })) }
 
     /// A product of `fields`, which move into it. At least one field (a fieldless product is `unit`).
     pub fn prod(&mut self, fields: impl IntoIterator<Item = V>) -> V {
@@ -379,7 +381,7 @@ impl<'a> Heap<'a> {
         V(self.push(rows, NodeKind::Prod { start, n }))
     }
 
-    pub fn list(&mut self, bounds: BoundsIn<'a>, elems: V) -> V {
+    pub(crate) fn list(&mut self, bounds: BoundsIn<'a>, elems: V) -> V {
         let (rows, ends) = match bounds {
             BoundsIn::Stride { k, rows } => (rows, self.push_affine(Affine::stride(k, rows))),
             BoundsIn::Ends(d) => {
@@ -401,26 +403,26 @@ impl<'a> Heap<'a> {
     /// A leaf of `len` integers `a + b * i`, with no buffer. Its header names the storage it
     /// stands for, `kind`: `U8` for a constant byte, which corgi stores as bytes, and is written
     /// out (and read back as a corgi value) as bytes.
-    pub fn affine_leaf(&mut self, f: Affine, kind: Kind) -> V {
+    pub(crate) fn affine_leaf(&mut self, f: Affine, kind: Kind) -> V {
         debug_assert!(kind == Kind::I64 || (f.b == 0 && (0..=255).contains(&f.a)), "a byte affine leaf is a byte constant");
         let col = self.push_affine(f);
         V(self.push(f.len, NodeKind::Leaf { col, kind }))
     }
 
     /// A list over `elems` (moved in) with row ends `ends`.
-    pub fn list_with(&mut self, ends: Vec<usize>, elems: V) -> V {
+    pub(crate) fn list_with(&mut self, ends: Vec<usize>, elems: V) -> V {
         self.list(BoundsIn::Ends(ColData::i64(ends.into_iter().map(|e| e as i64).collect()).into()), elems)
     }
 
     /// A list over `elems` (moved in) with the rows of list `like`: its bounds are shared, not copied.
-    pub fn list_like(&mut self, like: usize, elems: V) -> V {
+    pub(crate) fn list_like(&mut self, like: usize, elems: V) -> V {
         self.flat_node(like);
         let NodeKind::List { ends, .. } = self.hdrs[like].kind else { panic!("a list expected") };
         self.share_col(ends);
         V(self.push(self.hdrs[like].rows, NodeKind::List { ends, elems: elems.0 }))
     }
 
-    pub fn sum(&mut self, tags: TagsIn, lanes: impl IntoIterator<Item = V>) -> V {
+    pub(crate) fn sum(&mut self, tags: TagsIn, lanes: impl IntoIterator<Item = V>) -> V {
         let (rows, tags, offs) = match tags {
             TagsIn::Const { tag, rows } => (rows, self.push_affine(Affine::constant(tag as i64, rows)), self.push_affine(Affine::iota(rows))),
             TagsIn::Column { tags, offs } => {
@@ -441,14 +443,14 @@ impl<'a> Heap<'a> {
 
     /// A sum over `lanes` (moved in) whose tags (a byte per row) and within-lane offsets are
     /// borrowed from an input.
-    pub fn sum_borrowed(&mut self, tags: Lane<'a>, offs: Lane<'a>, lanes: impl IntoIterator<Item = V>) -> V {
+    pub(crate) fn sum_borrowed(&mut self, tags: Lane<'a>, offs: Lane<'a>, lanes: impl IntoIterator<Item = V>) -> V {
         let rows = tags.len();
         let (tags, offs) = (self.push_col(Slot::Borrowed(tags)), self.push_col(Slot::Borrowed(offs)));
         self.finish_sum(rows, tags, offs, lanes, false)
     }
 
     /// A sum over `lanes` (moved in) with the rows of sum `like`: its tags are shared, not copied.
-    pub fn sum_like(&mut self, like: usize, lanes: impl IntoIterator<Item = V>) -> V {
+    pub(crate) fn sum_like(&mut self, like: usize, lanes: impl IntoIterator<Item = V>) -> V {
         let NodeKind::Sum { tags, offs, start: was, in_order, .. } = self.hdrs[like].kind else { panic!("a sum expected") };
         self.share_col(tags);
         self.share_col(offs);
@@ -474,10 +476,10 @@ impl<'a> Heap<'a> {
 
     /// The shape of `v` read from its headers in place, for the ops' shape rules: no tree is
     /// built, so a rule costs a few header reads on every call.
-    pub fn sh(&self, v: &V) -> Sh<'_> { Sh { hdrs: &self.hdrs, kids: &self.kids, n: v.0 } }
+    pub(crate) fn sh(&self, v: &V) -> Sh<'_> { Sh { hdrs: &self.hdrs, kids: &self.kids, n: v.0 } }
 
     /// The shape of `v`, read from its headers: a route has its base's shape.
-    pub fn shape(&self, v: &V) -> Shape { self.shape_of(v.0) }
+    pub(crate) fn shape(&self, v: &V) -> Shape { self.shape_of(v.0) }
 
     fn shape_of(&self, n: usize) -> Shape {
         match self.hdrs[n].kind {
@@ -490,7 +492,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A zero-row value of `shape`: headers and affine columns only, no allocation in a warm arena.
-    pub fn empty(&mut self, shape: &Shape) -> V {
+    pub(crate) fn empty(&mut self, shape: &Shape) -> V {
         V(self.empty_of(shape))
     }
 
@@ -518,7 +520,7 @@ impl<'a> Heap<'a> {
     }
 
     /// One row of a constant.
-    pub fn constant(&mut self, c: &Const) -> V {
+    pub(crate) fn constant(&mut self, c: &Const) -> V {
         match c {
             Const::Int(x, Kind::U8) => self.leaf(ColData::u8(vec![*x as u8])),
             Const::Int(x, _) => self.leaf(ColData::i64(vec![*x])),
@@ -560,7 +562,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A new handle to node `n`: one increment.
-    pub fn handle(&mut self, n: usize) -> V { self.hdrs[n].refs += 1; V(n) }
+    pub(crate) fn handle(&mut self, n: usize) -> V { self.hdrs[n].refs += 1; V(n) }
 
     /// Give up a handle. Headers whose count reaches zero release their children and columns.
     pub fn release(&mut self, v: V) { self.release_node(v.0) }
@@ -603,7 +605,7 @@ impl<'a> Heap<'a> {
 
     /// Field `i` of a product, consuming the product's handle. If the handle was the only
     /// reference, the field's count is unchanged and it stays writable.
-    pub fn field(&mut self, v: V, i: usize) -> V {
+    pub(crate) fn field(&mut self, v: V, i: usize) -> V {
         // Through a route: the field, routed by the same positions, which the two routes share.
         if let Some((base, positions)) = self.peek(&v) {
             let NodeKind::Prod { start, n } = self.hdrs[base].kind else { panic!("field of a non-product") };
@@ -641,7 +643,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A list's elements, consuming the list's handle.
-    pub fn elems(&mut self, v: V) -> V {
+    pub(crate) fn elems(&mut self, v: V) -> V {
         self.flat(&v);
         let NodeKind::List { elems, .. } = self.hdrs[v.0].kind else { panic!("elems of a non-list") };
         let e = self.handle(elems);
@@ -651,7 +653,7 @@ impl<'a> Heap<'a> {
 
     /// A list's row ends, read in place. The list must be plain, not a route: resolve it first
     /// (as [`Heap::elems_of`] does).
-    pub fn ends(&self, list: usize) -> Ends<'_> {
+    pub(crate) fn ends(&self, list: usize) -> Ends<'_> {
         let rows = self.hdrs[list].rows;
         match self.hdrs[list].kind {
             NodeKind::List { ends, .. } => match self.col(ends) {
@@ -663,7 +665,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A list's elements node (after resolving a route).
-    pub fn elems_of(&mut self, list: usize) -> usize {
+    pub(crate) fn elems_of(&mut self, list: usize) -> usize {
         self.flat_node(list);
         match self.hdrs[list].kind {
             NodeKind::List { elems, .. } => elems,
@@ -733,7 +735,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A sum's tag and lane offset for every row, as columns.
-    pub fn tag_columns(&self, n: usize) -> (Vec<usize>, Vec<usize>) {
+    pub(crate) fn tag_columns(&self, n: usize) -> (Vec<usize>, Vec<usize>) {
         let rows = self.hdrs[n].rows;
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
         let (t, o) = (self.col(tags).map_ints(|t| t as usize), self.col(offs).map_ints(|o| o as usize));
@@ -757,7 +759,8 @@ impl<'a> Heap<'a> {
     // ---- clearing ------------------------------------------------------------------------------
 
     /// Release everything. Handles from before are invalid after. The arrays keep their capacity.
-    pub fn reset(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn reset(&mut self) {
         self.cols.clear();
         self.crefs.clear();
         self.hdrs.clear();
@@ -765,7 +768,7 @@ impl<'a> Heap<'a> {
     }
 }
 
-/// A value's shape, read from the arena's headers in place (see [`Heap::sh`]). A route reads as
+/// A value's shape, read from the arena's headers in place (see `Heap::sh`). A route reads as
 /// its base.
 #[derive(Clone, Copy)]
 pub struct Sh<'h> {
@@ -866,18 +869,8 @@ pub enum Shape {
     List(Box<Shape>),
 }
 
+#[cfg(test)]
 impl Shape {
-    /// Whether two shapes are the same type: integer leaves of any width are one type (`Int`), as
-    /// corgi's are.
-    pub fn same_type(&self, other: &Shape) -> bool {
-        match (self, other) {
-            (Shape::Leaf(a), Shape::Leaf(b)) => a.is_int() == b.is_int(),
-            (Shape::Prod(a), Shape::Prod(b)) | (Shape::Sum(a), Shape::Sum(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_type(y)),
-            (Shape::List(a), Shape::List(b)) => a.same_type(b),
-            _ => false,
-        }
-    }
-
     /// The number of headers a value of this shape has.
     pub fn headers(&self) -> usize {
         match self {

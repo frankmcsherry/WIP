@@ -51,7 +51,7 @@ pub(crate) fn op_name(op: &NumOp) -> String {
                 format!("match[{}]", tags.join(","))
             }
             Op::Lit(v) => {
-                let mut s = crate::value::show(v);
+                let mut s = format!("{:?}", v.root().constant());
                 if s.len() > 40 { s.truncate(40); s.push('…'); }
                 format!("lit {s}")
             }

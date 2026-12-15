@@ -24,7 +24,7 @@ pub enum MoveOp {
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
-    pub fn check_move(&self, op: &MoveOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
+    pub(crate) fn check_move(&self, op: &MoveOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
         use crate::flat::heap::{Sh, TypeError as E};
         let s = self.sh(x);
         let ok = |c: bool, who: &str, what: &str| if c { Ok(()) } else { E::expected(who, what, s) };
@@ -58,7 +58,7 @@ impl<'a> Heap<'a> {
 
 impl<'a> Heap<'a> {
     /// Apply one of the family's ops.
-    pub fn apply_move(&mut self, op: &MoveOp, x: V) -> V {
+    pub(crate) fn apply_move(&mut self, op: &MoveOp, x: V) -> V {
         match op {
             MoveOp::Filter => self.filter(x),
             MoveOp::Append => self.append(x),
@@ -72,7 +72,7 @@ impl<'a> Heap<'a> {
     }
 
     /// `List<(mask, X)>` → `List<X>`: the elements whose mask is set.
-    pub fn filter(&mut self, x: V) -> V {
+    pub(crate) fn filter(&mut self, x: V) -> V {
         let e = self.elems_of(x.0);
         let pair = self.handle(e);
         let (mask, vals) = self.unpair(pair);
@@ -99,7 +99,7 @@ impl<'a> Heap<'a> {
     }
 
     /// `(List<X>, List<X>, ..)` → `List<X>`: each row the concatenation of the lists' rows.
-    pub fn append(&mut self, x: V) -> V {
+    pub(crate) fn append(&mut self, x: V) -> V {
         self.flat(&x);
         let NodeKind::Prod { start, n } = self.hdrs[x.0].kind else { panic!("append of a non-product") };
         let lists: Vec<usize> = self.kids[start..start + n].to_vec();
@@ -164,7 +164,7 @@ impl<'a> Heap<'a> {
 
     /// `(X, List<Y>)` → `List<(X, Y)>`: each element paired with its row's `X`, which is routed
     /// rather than copied when it is not a leaf.
-    pub fn cap_list(&mut self, x: V) -> V {
+    pub(crate) fn cap_list(&mut self, x: V) -> V {
         let (ctx, list) = self.unpair(x);
         let e = self.elems_of(list.0);
         let owner = owners(self.ends(list.0));
@@ -179,7 +179,7 @@ impl<'a> Heap<'a> {
 
     /// `(X, {A | B | ..})` → `{(X, A) | (X, B) | ..}`: each lane paired with its rows' `X`, which
     /// is routed rather than copied when it is not a leaf. The tags are shared, unchanged.
-    pub fn cap_sum(&mut self, x: V) -> V {
+    pub(crate) fn cap_sum(&mut self, x: V) -> V {
         let (ctx, sum) = self.unpair(x);
         self.flat(&sum);
         let NodeKind::Sum { start, n, .. } = self.hdrs[sum.0].kind else { panic!("cap_sum of a non-sum") };
@@ -203,7 +203,7 @@ impl<'a> Heap<'a> {
     /// Each row's positions `p` (any shape whose leaves are integers) read in that row's list:
     /// the result has `p`'s shape with each position replaced by its element. A position outside
     /// its row is a miss.
-    pub fn gather_in(&mut self, x: V) -> V {
+    pub(crate) fn gather_in(&mut self, x: V) -> V {
         let (p, list) = self.unpair(x);
         let (e, spans) = self.row_spans(list.0);
         let rows: Vec<usize> = (0..spans.len()).collect();
@@ -216,7 +216,7 @@ impl<'a> Heap<'a> {
     /// `((lo, hi), List<X>)` → `List<X>`: each row's elements at positions `lo .. hi` of its row
     /// (empty when `hi <= lo`); a position outside the row is a miss. Without misses the rows are
     /// copied as spans; with them, position by position.
-    pub fn gather_range(&mut self, x: V) -> V {
+    pub(crate) fn gather_range(&mut self, x: V) -> V {
         let (range, list) = self.unpair(x);
         let (lo, hi) = self.unpair(range);
         // Rows read through a route over the list, so a captured list is not copied.
@@ -332,7 +332,7 @@ impl<'a> Heap<'a> {
 
     /// `(X, tags)` → a sum of `n` lanes of `X`: row `i` goes to lane `tags[i]`; a tag past the
     /// last lane, or negative, goes to the last.
-    pub fn branch(&mut self, x: V, n: usize) -> V {
+    pub(crate) fn branch(&mut self, x: V, n: usize) -> V {
         let (data, tags) = self.unpair(x);
         let last = n.saturating_sub(1) as u64;
         let t: Vec<usize> = self.ints(&tags).iter().map(|&t| (t as u64).min(last) as usize).collect();
@@ -351,7 +351,7 @@ impl<'a> Heap<'a> {
     }
 
     /// A sum whose lanes all have one shape → that shape, each row read from its lane.
-    pub fn unwrap(&mut self, x: V) -> V {
+    pub(crate) fn unwrap(&mut self, x: V) -> V {
         self.flat(&x);
         let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("unwrap of a non-sum") };
         let lanes: Vec<usize> = self.kids[start..start + n].to_vec();

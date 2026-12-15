@@ -1,8 +1,8 @@
-//! Reading a flat arena back out as a corgi value, as a host does at the end of an operation.
+//! Reading the arena back into a transitional Value.
 //! `into_corgi` moves what the arena wrote and shares what it left unchanged; neither is copied.
 
-use corgi::flat::{bridge, heap::Heap, kernels::wise::Bin};
-use corgi::Value;
+use crate::flat::{bridge, heap::Heap, kernels::wise::Bin};
+use crate::Value;
 
 /// The address of an integer leaf's buffer.
 fn buffer(v: &Value) -> *const i64 {

@@ -8,7 +8,7 @@ pub(super) use wiring::typed_wiring;
 
 use crate::graph::{Builder, Graph, Node, NodeKind};
 use crate::ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pattern, Pred};
-use crate::value::{Scalar, Value};
+use crate::{Scalar, rest::Literal};
 use std::collections::HashMap;
 
 /// Move closed bodies through a pass, retaining their enclosing op and allocation.
@@ -292,7 +292,7 @@ fn is_inverse(outer: &Op<NumOp>, inner: &Op<NumOp>) -> bool {
     }
 }
 
-/// cancel adjacent inverse isos (see [`is_inverse`]). The iso analogue of `peephole`'s Field-of-Tuple.
+/// cancel adjacent inverse isos (see `is_inverse`). The iso analogue of `peephole`'s Field-of-Tuple.
 pub fn cancel_isos(g: Graph<NumOp>) -> Graph<NumOp> {
     rewrite_graph(g, cancel_isos, |kind, inputs, built, _| {
         if let NodeKind::Op(NumOp::Core(outer)) = kind {
@@ -325,7 +325,7 @@ pub fn immediates(g: Graph<NumOp>) -> Graph<NumOp> {
             return None;
         }
         let literal = |i: usize| match &built[pair.inputs[i]].kind {
-            NodeKind::Op(NumOp::Core(Op::Lit(v))) if v.len() == 1 => v.primitive().map(|p| Scalar::of(p, 0)),
+            NodeKind::Op(NumOp::Core(Op::Lit(v))) => v.root().scalar(),
             _ => None,
         };
         let (x, c, left) = match (literal(1), literal(0)) {
@@ -378,11 +378,18 @@ pub(super) fn fold_scalar(g: Graph<NumOp>) -> Graph<NumOp> {
 /// Fold only one scalar lane of a numeric kernel. Never materialize a generated list or call a
 /// host kernel at compile time. Keep the literal's original row-count anchor, including inside a
 /// map or an empty sum lane. A shape error leaves the original operation in place.
-fn run_scalar(op: &NumOp, value: Value) -> Option<Value> {
+fn run_scalar(op: &NumOp, left: &Literal, right: Option<&Literal>) -> Option<Literal> {
     let mut b = Builder::<NumOp>::default();
     let x = b.input();
     let y = b.add(op.clone(), vec![x]);
-    crate::flat::run(&b.finish(y), &value).ok()
+    let mut h = crate::Heap::new();
+    let mut arg = left.import(&mut h);
+    if let Some(right) = right {
+        let other = right.import(&mut h);
+        arg = h.prod([arg, other]);
+    }
+    let out = h.eval(&b.finish(y), arg).ok()?;
+    crate::rest::literal(&mut h, out).ok()
 }
 
 fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<NumOp>> {
@@ -397,10 +404,10 @@ fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<
         let left = &built[pair.inputs[0]];
         let right = &built[pair.inputs[1]];
         let literal = |node: &Node<NumOp>| match &node.kind {
-            NodeKind::Op(NumOp::Core(Op::Lit(value))) if value.len() == 1 && value.primitive().is_some() => Some(value.clone()),
+            NodeKind::Op(NumOp::Core(Op::Lit(value))) if value.root().scalar().is_some() => Some(value.clone()),
             _ => None,
         };
-        let folded = run_scalar(op, Value::prod(vec![literal(left)?, literal(right)?]))?;
+        let folded = run_scalar(op, &literal(left)?, Some(&literal(right)?))?;
         return Some(Node { kind: NodeKind::Op(NumOp::Core(Op::Lit(folded))), inputs: left.inputs.clone() });
     }
     match op {
@@ -410,8 +417,8 @@ fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<
         _ => return None,
     }
     let NodeKind::Op(NumOp::Core(Op::Lit(value))) = &built[input].kind else { return None };
-    if value.len() != 1 || value.primitive().is_none() { return None; }
-    let folded = run_scalar(op, value.clone())?;
+    if value.root().scalar().is_none() { return None; }
+    let folded = run_scalar(op, value, None)?;
     Some(Node { kind: NodeKind::Op(NumOp::Core(Op::Lit(folded))), inputs: built[input].inputs.clone() })
 }
 
