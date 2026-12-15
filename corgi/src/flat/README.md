@@ -21,7 +21,7 @@ A node owns nothing; every field is an index.
 `mod.rs` has the module map.
 
 - `col`, `heap`: columns and the arena, with routes and gather.
-- `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison.
+- `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison and `rows`'s monoids.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
 - `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module that depends on the rest of corgi, with `mod.rs`'s `run` and `shape`, which `corgi::eval_graph` and `corgi::shape_of` call.

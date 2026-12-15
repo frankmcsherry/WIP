@@ -1506,6 +1506,7 @@ mod sort_random {
         use crate::flat::col::{key, Affine, ColData, ColRef};
         use crate::flat::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
         use crate::Run;
+        use crate::Red;
 
         /// A row as plain Rust, ordered structurally by the derived `Ord`.
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1738,7 +1739,7 @@ mod sort_random {
             out
         }
 
-        /// Sort within segments, sort_limit, survey and find against the model, over
+        /// Sort within segments, sort_limit, survey, find and scatter against the model, over
         /// values with routes and misses at every level and leaves at every storage (from the
         /// December 5 review). `REVIEW_CASES` sets the number of cases.
         #[test]
@@ -1810,6 +1811,43 @@ mod sort_random {
                         Val::T(vec![Val::I(lo), Val::I(hi)])
                     }).collect();
                     assert_eq!(val(&h, out.id(), i), Val::L(exp), "{ctx}: find, row {i}: needles {:?} in {:?}", nm[i], hm[i]);
+                }
+                h.release(out);
+
+                // Scatter: each row's distinct keys in the order they first occur, with their totals.
+                let sr = 1 + r.below(4) as usize;
+                let mut pk = { let k = r.below(20) as usize; picks(&mut r, k, n) };
+                let se = cuts(&mut r, pk.len(), sr);
+                let (keys, km) = list_of(&mut h, &mut r, &v, &mut pk, &se, false);
+                let m = pk.len();
+                let fields = 1 + r.below(2) as usize;
+                let vals: Vec<Vec<i64>> = (0..fields).map(|_| (0..m).map(|_| r.below(9) as i64 - 4).collect()).collect();
+                let leaves: Vec<V> = vals.iter().map(|c| h.leaf(ColData::i64(c.clone()))).collect();
+                let vv = if fields == 1 { leaves.into_iter().next().unwrap() } else { h.prod(leaves) };
+                let vl = h.list_with(se.clone(), vv);
+                let (red, f): (Red, fn(i64, i64) -> i64) = match r.below(3) {
+                    0 => (Red::Add, |a, b| a + b),
+                    1 => (Red::Min, |a, b| a.min(b)),
+                    _ => (Red::Max, |a, b| a.max(b)),
+                };
+                let x = h.prod([keys, vl]);
+                let out = h.scatter(x, red);
+                let mut a = 0;
+                for (i, row) in km.iter().enumerate() {
+                    let mut groups: Vec<(Val, Vec<i64>)> = Vec::new();
+                    for (q, key) in row.iter().enumerate() {
+                        let e: Vec<i64> = vals.iter().map(|c| c[a + q]).collect();
+                        match groups.iter_mut().find(|g| g.0 == *key) {
+                            Some(g) => for (t, x) in g.1.iter_mut().zip(&e) { *t = f(*t, *x); },
+                            None => groups.push((key.clone(), e)),
+                        }
+                    }
+                    a += row.len();
+                    let exp = groups.into_iter().map(|(key, t)| {
+                        let total = if fields == 1 { Val::I(t[0]) } else { Val::T(t.into_iter().map(Val::I).collect()) };
+                        Val::T(vec![key, total])
+                    }).collect();
+                    assert_eq!(val(&h, out.id(), i), Val::L(exp), "{ctx}: scatter {red:?}, row {i}: keys {row:?}");
                 }
                 h.release(out);
             }

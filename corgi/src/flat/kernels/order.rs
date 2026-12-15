@@ -1,4 +1,5 @@
-//! Family 5: order. Sorting, top-k, runs of equal elements, search, and the content hash.
+//! Family 5: order. Sorting, top-k, runs of equal elements, search, the content hash, and keyed
+//! reductions.
 //!
 //! Sorting goes a column at a time (see `sort`): each kind of node sorts its own rows within
 //! runs that the columns before it left, and hands its parts the same task. Comparing two sorted
@@ -9,12 +10,13 @@
 //! - `sort` orders a node's rows;
 //! - `differ` tells whether pairs of rows are equal, for group bounds;
 //! - `survey` merges two sorted values, and finds rows in sorted rows;
-//! - `hash` is the content hash, through `foldhash`.
+//! - `hash` is the content hash, through `foldhash`;
+//! - `scatter` is the keyed reductions, on the hash and `differ`.
 
 use crate::flat::col::{key, ColData, ColRef, Kind};
 use crate::flat::heap::path::Path;
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
-use crate::Run;
+use crate::{Red, Run};
 use sort::{Prune, Ties};
 
 /// The sign bit. An integer's order word is its bits with the sign bit flipped, so that unsigned
@@ -42,6 +44,7 @@ fn zero_word(kind: Kind) -> u64 {
 mod differ;
 mod foldhash;
 mod hash;
+mod scatter;
 mod sort;
 mod survey;
 
@@ -54,6 +57,10 @@ pub enum OrderOp {
     SortLimit(usize),
     Adjacent,
     Find,
+    /// `(keys, values)` → each row's `(key, total)` per distinct key (corgi's `scatter_<op>`).
+    // Unreachable until scatter_<op> is surfaced (follow-up to value-at-rest PR 1).
+    #[allow(dead_code)]
+    Scatter(Red),
     Hash,
 }
 
@@ -67,7 +74,7 @@ impl<'a> Heap<'a> {
             OrderOp::SortBy => ok(s.elem().is_some_and(|e| e.is_prod_of(2)), "sort_by", "a list of (key, value)"),
             OrderOp::SortLimit(_) | OrderOp::Adjacent => ok(s.elem().is_some(), "sort or adjacent", "a list"),
             OrderOp::Find => ok(s.is_prod_of(2) && s.field(0).elem().is_some() && s.field(0).same_type(s.field(1)), "find", "(List<X> needles, List<X> haystack)"),
-            OrderOp::Hash => Ok(()),
+            OrderOp::Scatter(_) | OrderOp::Hash => Ok(()),
         }
     }
 }
@@ -80,6 +87,7 @@ impl<'a> Heap<'a> {
             OrderOp::SortLimit(k) => self.sort_limit(x, *k),
             OrderOp::Adjacent => self.adjacent(x),
             OrderOp::Find => self.find(x),
+            OrderOp::Scatter(r) => self.scatter(x, *r),
             OrderOp::Hash => self.hash_rows(x),
         }
     }

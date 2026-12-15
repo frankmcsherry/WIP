@@ -1,5 +1,6 @@
-//! Batched equality for group bounds and indexed pairs. See `wise`'s
-//! `signs` for ordering.
+//! Whether pairs of rows are equal, a column at a time: the batched comparison behind group bounds
+//! and scatter's check of its hash numbering. Equality only, not order (for order, see `wise`'s
+//! `signs`).
 
 use crate::flat::col::{key, ColRef, Kind};
 use crate::flat::col::with_ints;
