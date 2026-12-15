@@ -3,14 +3,13 @@
 //! body ops are the evaluator's own (`eval::Op`), since they run programs.
 //!
 //! Kernels depend on the arena ([`crate::flat::heap`]) and not the reverse. Across families, only `order`
-//! uses another's code: `wise`'s structural comparison, for `adjacent`, and `rows`'s monoids, for
-//! `scatter`.
+//! uses another's code: `wise`'s structural comparison, for `adjacent`.
 //!
 //! - [`shape`]: headers and row ends only.
 //! - [`moves`]: moving rows.
 //! - [`wise`]: element by element, and structural comparison.
 //! - [`rows`]: per list row.
-//! - [`order`]: sorting, runs, search, the content hash, keyed reductions (`scatter`).
+//! - [`order`]: sorting, runs, search, the content hash.
 //! - [`bodies`]: running a program body: map, match, and the round engine for fold.
 
 pub mod shape;

@@ -10,7 +10,7 @@ A value is a handle to a header in an arena (`heap/`).
 Three vectors hold everything: headers (row count, reference count, node kind), children of products and sums, and columns.
 A node owns nothing; every field is an index.
 
-- Columns are the only reference-counted data (`col.rs`), and may be borrowed in place from an input buffer (`parcel`).
+- Columns are the only reference-counted data (`col.rs`), and may be borrowed in place from an input buffer (`parcel_lane`).
 - A list holds one row-ends column, a sum a tags and an offsets column; columns may be shared between headers.
 - A column whose values follow from their position is affine, `a + b * i`, and holds no buffer: constants, row numbers, the ends of rows of one length, constant tags.
 - A route is a node that names rows of another node instead of copying them; gather makes routes and composes them, and ops that do not look through a route resolve it in place, one level deep: leaves are copied, and fields, elements and lanes that are not leaves become routes.
@@ -21,7 +21,7 @@ A node owns nothing; every field is an index.
 `mod.rs` has the module map.
 
 - `col`, `heap`: columns and the arena, with routes and gather.
-- `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison and `rows`'s monoids.
+- `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
 - `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module that depends on the rest of corgi, with `mod.rs`'s `run` and `shape`, which `corgi::eval_graph` and `corgi::shape_of` call.

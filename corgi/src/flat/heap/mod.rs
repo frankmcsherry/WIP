@@ -869,18 +869,8 @@ pub enum Shape {
     List(Box<Shape>),
 }
 
+#[cfg(test)]
 impl Shape {
-    /// Whether two shapes are the same type: integer leaves of any width are one type (`Int`), as
-    /// corgi's are.
-    pub fn same_type(&self, other: &Shape) -> bool {
-        match (self, other) {
-            (Shape::Leaf(a), Shape::Leaf(b)) => a.is_int() == b.is_int(),
-            (Shape::Prod(a), Shape::Prod(b)) | (Shape::Sum(a), Shape::Sum(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_type(y)),
-            (Shape::List(a), Shape::List(b)) => a.same_type(b),
-            _ => false,
-        }
-    }
-
     /// The number of headers a value of this shape has.
     pub fn headers(&self) -> usize {
         match self {

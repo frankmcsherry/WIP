@@ -27,9 +27,9 @@
 pub use value::bytes;
 pub(crate) mod demand;
 pub mod explain;
-pub mod flat;
+pub(crate) mod flat;
 pub mod rows;
-pub mod rest;
+pub(crate) mod rest;
 pub(crate) mod frontend;
 pub(crate) mod graph;
 pub(crate) mod ops;
