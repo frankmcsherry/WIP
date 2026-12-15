@@ -2838,3 +2838,16 @@ fn float_immediates_preserve_order_keys() {
         }
     }
 }
+
+#[test]
+fn profile_names_decode_float_immediates() {
+    use crate::flat::col::key;
+    use crate::flat::eval::Op;
+    use crate::flat::kernels::wise::{Bin, WiseOp};
+    use crate::{Pred, Scalar};
+
+    let mul = WiseOp::BinK(Bin::Mul, Scalar::Float(key(1.5)), false);
+    let lt = WiseOp::CmpK(Pred::Lt, Scalar::Float(key(-0.0)));
+    assert_eq!(Op::Wise(mul).name(), "Wise(BinK(Mul, F(1.5), false))");
+    assert_eq!(Op::Wise(lt).name(), "Wise(CmpK(Lt, F(-0.0)))");
+}

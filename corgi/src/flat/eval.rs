@@ -4,8 +4,8 @@
 //! step's value is moved to its last reader and shared (one increment) with the others, so an op
 //! that receives the only handle to a column may write it in place.
 
-use crate::HostOp;
-use crate::flat::col::{Affine, ColData, Kind};
+use crate::{HostOp, Scalar};
+use crate::flat::col::{f64_of_key, Affine, ColData, Kind};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use crate::flat::heap::TypeError;
@@ -63,6 +63,8 @@ impl Op {
             Op::Lit(_) => "Lit".into(),
             Op::Call(c) => format!("Call({})", c.0.name()),
             Op::Shape(ShapeOp::Inject(t, _)) => format!("Shape(Inject({t}))"),
+            Op::Wise(WiseOp::BinK(b, Scalar::Float(k), left)) => format!("Wise(BinK({b:?}, F({:?}), {left}))", f64_of_key(*k)),
+            Op::Wise(WiseOp::CmpK(p, Scalar::Float(k))) => format!("Wise(CmpK({p:?}, F({:?})))", f64_of_key(*k)),
             op => format!("{op:?}"),
         }
     }

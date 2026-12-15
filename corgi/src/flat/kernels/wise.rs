@@ -14,7 +14,7 @@ use crate::flat::heap::path::Path;
 use std::hint::select_unpredictable;
 
 /// The family's ops, as programs name them.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub enum WiseOp {
     /// Element-wise on leaves: two operands, or one and a constant (`x op k`, or `k op x` when
     /// the flag is set).
@@ -31,7 +31,7 @@ pub enum WiseOp {
 }
 
 /// A binary operation on numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bin {
     Add,
     Sub,
