@@ -275,8 +275,14 @@ impl std::fmt::Debug for ColData {
 #[inline]
 pub fn canon(x: f64) -> f64 { if x.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { x } }
 
-/// A float's order key: its bits, flipped so that unsigned order is the float's total order.
+/// The order key stored in float leaves and immediate constants.
+/// Negatives flip every bit and the rest flip the sign bit, so unsigned order is `f64::total_cmp`.
 pub fn key(f: f64) -> u64 {
     let b = f.to_bits();
     if b >> 63 == 1 { !b } else { b ^ (1 << 63) }
+}
+
+/// Decode a float order key without copying the column, preserving every input bit.
+pub(crate) fn f64_of_key(k: u64) -> f64 {
+    f64::from_bits(if k >> 63 == 1 { k ^ (1 << 63) } else { !k })
 }

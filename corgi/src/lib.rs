@@ -39,7 +39,6 @@ pub use ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pattern, Pred, Red, Shift
 pub use optimize::{cancel_isos, compile, Compiled, cse, dce, fuse_maps, immediates, narrow, optimize, peephole, Narrowed};
 pub use shape::{shape_of_value, Shape};
 pub use value::{show, Bounds, Prim, Scalar, Tags, Value, View};
-pub(crate) use value::f64_of_key;
 
 /// A run in a survey of two sorted values (see [`rows::survey`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

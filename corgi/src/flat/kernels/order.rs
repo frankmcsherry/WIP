@@ -15,9 +15,8 @@
 
 use crate::flat::col::{key, ColData, ColRef, Kind};
 use crate::flat::heap::path::Path;
-use crate::flat::kernels::rows::Red;
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
-use crate::Run;
+use crate::{Red, Run};
 use sort::{Prune, Ties};
 
 /// The sign bit. An integer's order word is its bits with the sign bit flipped, so that unsigned

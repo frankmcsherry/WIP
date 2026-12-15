@@ -4,9 +4,9 @@
 //! step's value is moved to its last reader and shared (one increment) with the others, so an op
 //! that receives the only handle to a column may write it in place.
 
-use crate::flat::col::{Affine, ColData, Kind};
+use crate::{HostOp, Scalar};
+use crate::flat::col::{f64_of_key, Affine, ColData, Kind};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::flat::heap::TypeError;
 use crate::flat::heap::{Const, Heap, Shape, V};
@@ -41,8 +41,9 @@ pub enum Op {
     FoldScan(Program),
     /// On a sum: a body for each listed lane; the other lanes are kept.
     MapSum(Vec<(usize, Program)>),
-    /// A host kernel, supplied from outside flat (DDIR's `call`).
-    Call(Call),
+    /// A host kernel supplied from outside flat (DDIR's `call`).
+    /// Its operand leaves the arena as a `Value` and its result comes back.
+    Call(HostOp),
     /// An ascription: the value is passed on unchanged if its shape fits the pattern, and is a
     /// shape error otherwise.
     Check(Pattern),
@@ -50,15 +51,6 @@ pub enum Op {
 
 /// An ascription's pattern: corgi's, checked against headers (`Pattern::check_sh`).
 pub use crate::Pattern;
-
-/// A host kernel as an op, named by its kernel: corgi's [`crate::HostKernel`], which is written
-/// against `Value`, so its operand leaves the arena for the call and its result comes back.
-#[derive(Clone)]
-pub struct Call(pub Arc<dyn crate::HostKernel>);
-
-impl std::fmt::Debug for Call {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Call({})", self.0.name()) }
-}
 
 impl Op {
     /// A short name, for profiles: the variant and its arguments, but not a body's program.
@@ -69,8 +61,10 @@ impl Op {
             Op::FoldScan(_) => "FoldScan".into(),
             Op::MapSum(_) => "MapSum".into(),
             Op::Lit(_) => "Lit".into(),
-            Op::Call(c) => format!("{c:?}"),
+            Op::Call(c) => format!("Call({})", c.0.name()),
             Op::Shape(ShapeOp::Inject(t, _)) => format!("Shape(Inject({t}))"),
+            Op::Wise(WiseOp::BinK(b, Scalar::Float(k), left)) => format!("Wise(BinK({b:?}, F({:?}), {left}))", f64_of_key(*k)),
+            Op::Wise(WiseOp::CmpK(p, Scalar::Float(k))) => format!("Wise(CmpK({p:?}, F({:?})))", f64_of_key(*k)),
             op => format!("{op:?}"),
         }
     }

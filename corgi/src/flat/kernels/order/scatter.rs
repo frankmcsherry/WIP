@@ -14,7 +14,7 @@
 
 use crate::flat::col::{key, ColData, ColRef, Kind};
 use crate::flat::heap::{Ends, Heap, NodeKind, NONE, V};
-use crate::flat::kernels::rows::Red;
+use crate::Red;
 use crate::flat::col::with_int_slice;
 use super::Pairs;
 
@@ -182,7 +182,7 @@ mod tests {
     use crate::flat::col::ColData;
     use crate::flat::heap::{BoundsIn, Heap};
     use crate::flat::inspect::Plain;
-    use crate::flat::kernels::rows::Red;
+    use crate::Red;
     use std::collections::HashMap;
 
     /// A key `(Int, Text)` and its total `(Int, Float)`.

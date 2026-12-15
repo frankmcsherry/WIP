@@ -1138,7 +1138,7 @@ fn column(cs: &[&Const], shape: &Shape) -> Value {
             Scalar::Float(_) => unreachable!("an Int constant"),
         })),
         Shape::Float => Value::f64(cs.iter().map(|c| match leaf(c) {
-            Scalar::Float(k) => crate::f64_of_key(k),
+            Scalar::Float(k) => crate::flat::col::f64_of_key(k),
             Scalar::Int(_) => unreachable!("a Float constant"),
         }).collect()),
         Shape::Unit => Value::unit(cs.len()),
