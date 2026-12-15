@@ -3,7 +3,7 @@
 //!
 //! It lives strictly ABOVE the core: `Builder`/`Graph`/`eval_graph`/`shape_of` are the integration
 //! API and never depend on this. An integrator (e.g. DDIR) lowers its own IR to a `Graph` and calls
-//! `eval_graph` directly, ignoring `Program` entirely — so it's opt-in by simply not being used.
+//! `Heap::eval` directly, ignoring `Program` entirely — so it's opt-in by simply not being used.
 //! `Program` is not ML-specific: `compile_ml` is one constructor; `from_graph` wraps any `Graph`.
 
 use super::parse_ml;
@@ -11,7 +11,7 @@ use crate::graph::{eval_graph, shape_of, Graph};
 use crate::ops::NumOp;
 use crate::optimize::optimize;
 use crate::shape::Shape;
-use crate::value::Value;
+use crate::rest::Root;
 
 pub struct Program {
     /// The graph that runs and types, exactly as supplied to `from_graph`.
@@ -38,18 +38,16 @@ impl Program {
 
     /// Run once and report each flat op's call count and exclusive time.
     #[cfg(feature = "profile")]
-    // Transitional Value entry point, removed in PR 3.
-    pub fn profile(&self, input: &Value) -> Vec<(String, u64, std::time::Duration)> {
+    pub fn profile(&self, input: &crate::ValidatedValue) -> Vec<(String, u64, std::time::Duration)> {
         let mut heap = crate::flat::heap::Heap::new();
-        let x = crate::flat::bridge::view(&mut heap, input);
+        let x = input.import(&mut heap);
         let mut eval = crate::flat::eval::Eval::profiled();
         eval.run(&mut heap, self.graph.program(), x);
         eval.report()
     }
 
     /// run the program to its value.
-    // Transitional Value entry point, removed in PR 3.
-    pub fn run(&self, input: Value) -> Value {
+    pub fn run(&self, input: Root) -> Root {
         eval_graph(&self.graph, input)
     }
 }

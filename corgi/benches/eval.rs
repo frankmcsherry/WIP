@@ -4,13 +4,16 @@
 //! (run the bench binary under perf → pollard). Kept deliberately small and factored: it touches no
 //! `src`, and criterion is the upgrade path if statistical rigor is ever wanted.
 
-use corgi::{eval_graph, ArithOp, BinOp, Builder, Graph, NumOp, Scalar, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{eval_graph, ArithOp, BinOp, Builder, Graph, NumOp, Scalar};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 /// best-of-`reps` wall time for one `eval` (min rejects scheduler/turbo noise). `black_box` keeps
 /// the optimizer from eliding the work or hoisting it out of the loop.
-fn bench(g: &Graph<NumOp>, arg: &Value, reps: u32) -> Duration {
+fn bench(g: &Graph<NumOp>, arg: &col::Root, reps: u32) -> Duration {
     let mut best = Duration::MAX;
     for _ in 0..reps {
         let a = arg.clone(); // hand off an owned copy (clone = Arc bump, outside the timer)
@@ -33,15 +36,14 @@ fn scrambled(n: usize) -> Vec<i64> {
 }
 
 /// one big list of `n` scrambled values: `List<Int>` with a single row.
-fn one_list(n: usize) -> Value {
-    Value::list(vec![n].into(), Value::i64(scrambled(n)))
+fn one_list(n: usize) -> col::Root {
+    col::list(vec![n], col::ints(scrambled(n)))
 }
 
 /// a `List<Int>` of `m` rows each `l` wide — `m` independent sub-lists in one column. `ReduceSum`
 /// folds each row separately, so this is `m` list-sums delivered in a single bulk pass.
-fn lists(m: usize, l: usize) -> Value {
-    let bounds: Vec<usize> = (1..=m).map(|r| r * l).collect();
-    Value::list(bounds.into(), Value::i64(scrambled(m * l)))
+fn lists(m: usize, l: usize) -> col::Root {
+    col::stride(l, m, col::ints(scrambled(m * l)))
 }
 
 fn graph(op: impl Into<NumOp>) -> Graph<NumOp> {
@@ -68,8 +70,8 @@ fn main() {
     // sweep two sizes: 8 MB (fits the M2 P-cluster's ~16 MB L2) vs 64 MB (streams from DRAM). The
     // arithmetic workloads' per-pass cost should jump across that cliff; sort shouldn't care.
     for n in [1usize << 20, 1 << 23] {
-        report("add_const", n, bench(&graph(ArithOp::BinImm(BinOp::Add, Scalar::Int(7))), &Value::i64(scrambled(n)), reps));
-        report("add_chain8", n, bench(&add_chain(8), &Value::i64(scrambled(n)), reps));
+        report("add_const", n, bench(&graph(ArithOp::BinImm(BinOp::Add, Scalar::Int(7))), &col::ints(scrambled(n)), reps));
+        report("add_chain8", n, bench(&add_chain(8), &col::ints(scrambled(n)), reps));
     }
     let n = 1 << 20;
     // ReduceSum over one big list — into_list + as_i64.
@@ -84,7 +86,7 @@ fn main() {
     let sums = graph(ArithOp::Reduce(corgi::Red::Add));
     report("sum_list/bulk", m * l, bench(&sums, &lists(m, l), reps));
     {
-        let one = Value::list(vec![l].into(), Value::i64(scrambled(l)));
+        let one = col::list(vec![l], col::ints(scrambled(l)));
         let t = Instant::now();
         for _ in 0..m {
             black_box(eval_graph(&sums, black_box(one.clone())));

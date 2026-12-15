@@ -1,7 +1,10 @@
 //! Lists order lexicographically: `sort`, `sort_limit` and `dedup` agree with Rust's slice order
 //! on strings, nested lists and lists of pairs.
 
-use corgi::{Bounds, Program, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{Program};
 
 struct Rng(u64);
 impl Rng {
@@ -17,22 +20,21 @@ impl Rng {
 }
 
 /// one row holding all of `strs`, as `List<List<Int>>` held as bytes.
-fn one_row(strs: &[Vec<u8>]) -> Value {
+fn one_row(strs: &[Vec<u8>]) -> col::Root {
     let mut ends = Vec::new();
     let mut bytes = Vec::new();
     for s in strs {
         bytes.extend_from_slice(s);
         ends.push(bytes.len());
     }
-    let inner = Value::list(ends.into(), Value::u8(bytes));
-    Value::list(Bounds::offsets(vec![strs.len()]), inner)
+    let inner = col::list(ends, col::bytes(bytes));
+    col::list(vec![strs.len()], inner)
 }
 
-fn rows_of(v: &Value) -> Vec<Vec<u8>> {
-    let Some((_, inner)) = v.as_list() else { panic!("a list") };
-    let Some((b, bytes)) = inner.as_list() else { panic!("a list of strings") };
-    let bytes = bytes.as_i64("bytes").unwrap();
-    let ends = b.to_vec();
+fn rows_of(v: &col::Root) -> Vec<Vec<u8>> {
+    let inner = v.root().child(0).unwrap();
+    let bytes = inner.child(0).unwrap().integers();
+    let ends: Vec<_> = inner.ends().iter().map(|&x| x as usize).collect();
     (0..ends.len()).map(|i| bytes[if i == 0 { 0 } else { ends[i - 1] }..ends[i]].iter().map(|&x| x as u8).collect()).collect()
 }
 
@@ -77,12 +79,11 @@ fn number_lists_sort_lexicographically_per_row() {
             }
             outer.push(inner.len());
         }
-        let arg = Value::list(Bounds::offsets(outer), Value::list(inner.into(), Value::i64(vals)));
-        let flat = |v: &Value| -> Vec<Vec<i64>> {
-            let Some((_, inner)) = v.as_list() else { panic!("a list") };
-            let Some((b, xs)) = inner.as_list() else { panic!("lists") };
-            let p = xs.as_i64("numbers").unwrap();
-            let ends = b.to_vec();
+        let arg = col::list(outer, col::list(inner, col::ints(vals)));
+        let flat = |v: &col::Root| -> Vec<Vec<i64>> {
+            let inner = v.root().child(0).unwrap();
+            let p = inner.child(0).unwrap().integers();
+            let ends: Vec<_> = inner.ends().iter().map(|&x| x as usize).collect();
             (0..ends.len()).map(|i| (if i == 0 { 0 } else { ends[i - 1] }..ends[i]).map(|j| p[j]).collect()).collect()
         };
         let k = 4;
@@ -102,13 +103,13 @@ fn number_lists_sort_lexicographically_per_row() {
 
 #[test]
 fn sort_limit_saturates_at_the_end_of_each_row() {
-    use corgi::{shape_of_value, Builder, CmpOp, NumOp};
+    use corgi::{Builder, CmpOp, NumOp};
     for input in [
-        Value::list(vec![1, 2].into(), Value::int([2, 1])),
-        Value::list(vec![0, 3, 3, 5].into(), Value::int([3, 1, 2, 5, 4])),
-        Value::list(vec![1, 2].into(), Value::unit(2)), // no sort levels: final truncation only
-        Value::list(vec![0, 0].into(), Value::int([])),
-        Value::list(vec![].into(), Value::int([])),
+        col::list(vec![1, 2], col::ints(vec![2, 1])),
+        col::list(vec![0, 3, 3, 5], col::ints(vec![3, 1, 2, 5, 4])),
+        col::list(vec![1, 2], col::unit(2)), // no sort levels: final truncation only
+        col::list(vec![0, 0], col::ints(vec![])),
+        col::list(vec![], col::ints(vec![])),
     ] {
         for (k, reference) in [
             (usize::MAX, "input sort"),
@@ -119,7 +120,7 @@ fn sort_limit_saturates_at_the_end_of_each_row() {
             let i = b.input();
             let out = b.add(CmpOp::SortLimit(k), vec![i]);
             let p = Program::from_graph(b.finish(out));
-            assert_eq!(p.shape(&shape_of_value(&input)), Ok(shape_of_value(&input)));
+            assert_eq!(p.shape(&input.root().shape()), Ok(input.root().shape()));
             let expected = Program::compile_ml(reference).unwrap().run(input.clone());
             assert_eq!(p.run(input.clone()), expected, "limit {k}, input {input:?}");
         }
@@ -128,25 +129,25 @@ fn sort_limit_saturates_at_the_end_of_each_row() {
 
 #[test]
 fn sort_limit_ignores_payload_free_key_fields() {
-    let keys = Value::prod(vec![
-        Value::unit(4),
-        Value::i64(vec![3, 1, 2, 1]),
-        Value::prod(vec![Value::unit(4), Value::unit(4)]),
+    let keys = col::prod(vec![
+        col::unit(4),
+        col::ints(vec![3, 1, 2, 1]),
+        col::prod(vec![col::unit(4), col::unit(4)]),
     ]);
-    let input = Value::list(Bounds::offsets(vec![4]), keys);
+    let input = col::list(vec![4], keys);
     let got = Program::compile_ml("input sort_limit 2").unwrap().run(input);
-    let expected = Value::list(
-        Bounds::offsets(vec![2]), Value::prod(vec![
-            Value::unit(2),
-            Value::i64(vec![1, 1]),
-            Value::prod(vec![Value::unit(2), Value::unit(2)]),
+    let expected = col::list(
+        vec![2], col::prod(vec![
+            col::unit(2),
+            col::ints(vec![1, 1]),
+            col::prod(vec![col::unit(2), col::unit(2)]),
         ]));
     assert_eq!(got, expected);
 
-    let nested = Value::list(
-        Bounds::offsets(vec![4]), Value::list(Bounds::offsets(vec![2, 2, 5, 6]), Value::unit(6)));
+    let nested = col::list(
+        vec![4], col::list(vec![2, 2, 5, 6], col::unit(6)));
     let got = Program::compile_ml("input sort_limit 3").unwrap().run(nested);
-    let expected = Value::list(
-        Bounds::offsets(vec![3]), Value::list(Bounds::offsets(vec![0, 1, 3]), Value::unit(3)));
+    let expected = col::list(
+        vec![3], col::list(vec![0, 1, 3], col::unit(3)));
     assert_eq!(got, expected);
 }

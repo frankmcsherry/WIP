@@ -1,8 +1,8 @@
 //! Three small text programs: counting a pattern's occurrences, the decimal digits of an Int that
 //! is not negative, and the three most frequent words.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::{Bounds, Value};
 
 fn substring_count(text: &[u8], pat: &[u8]) -> i64 {
     if pat.is_empty() {
@@ -31,17 +31,17 @@ pub fn run(cfg: &Cfg) {
             (rng.string(n, b"abc"), rng.string(m, b"abc"))
         })
         .collect();
-    let input = Value::prod(vec![
+    let input = col::prod(vec![
         bytes_col(&pairs.iter().map(|p| &p.0).collect::<Vec<_>>()),
         bytes_col(&pairs.iter().map(|p| &p.1).collect::<Vec<_>>()),
     ]);
-    let expected = Value::i64(pairs.iter().map(|(t, p)| substring_count(t, p)).collect());
+    let expected = col::ints(pairs.iter().map(|(t, p)| substring_count(t, p)).collect());
     let rust = || pairs.iter().map(|(t, p)| substring_count(t, p)).collect::<Vec<i64>>();
     run_case(cfg, "substring_count", "text 0-40 bytes, pattern 0-3, 3 letters", include_str!("../../algorithms/substring_count.col"), input, expected, rust);
 
     // itoa: non-negative Ints of every magnitude.
     let xs: Vec<i64> = (0..cfg.rows).map(|_| (rng.next() >> 1 >> rng.below(63)) as i64).collect();
-    let input = Value::i64(xs.clone());
+    let input = col::ints(xs.clone());
     let expected = bytes_col(&xs.iter().map(|x| x.to_string().into_bytes()).collect::<Vec<_>>());
     let rust = || xs.iter().map(|x| x.to_string().into_bytes()).collect::<Vec<_>>();
     run_case(cfg, "itoa", "non-negative ints of every magnitude", include_str!("../../algorithms/itoa.col"), input, expected, rust);
@@ -65,7 +65,7 @@ pub fn run(cfg: &Cfg) {
         }
         ends.push(words.len());
     }
-    let expected = Value::list(Bounds::offsets(ends), Value::prod(vec![bytes_col(&words), Value::i64(counts)]));
+    let expected = col::list(ends, col::prod(vec![bytes_col(&words), col::ints(counts)]));
     let rust = || texts.iter().map(|t| word_topk(t)).collect::<Vec<_>>();
     run_case(cfg, "word_topk", "0-12 words of 1-3 letters over 3 letters", include_str!("../../algorithms/word_topk.col"), input, expected, rust);
 }

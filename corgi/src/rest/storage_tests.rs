@@ -1,33 +1,35 @@
 //! Check storage directly since value equality ignores integer widths.
 //! Byte leaves matter for memory use and for hosts that borrow text.
-use corgi::{Bounds, View, Value};
 
-fn storage(v: &Value) -> String {
-    match v.view() {
-        View::Int if v.borrowed_i64().is_some() => "int".into(),
-        View::Int => "byte".into(),
-        View::Float => "float".into(),
-        View::Prod(fs) => format!("({})", fs.iter().map(storage).collect::<Vec<_>>().join(",")),
-        View::List(_, xs) => format!("[{}]", storage(xs)),
-        _ => panic!("unexpected result {v:?}"),
+use super::{Data, Field, Kind};
+use crate::columns as col;
+
+fn storage(v: Field) -> String {
+    match v.value.nodes[v.index].kind {
+        Data::Leaf(Kind::I64, _) => "int".into(),
+        Data::Leaf(Kind::U8, _) => "byte".into(),
+        Data::Leaf(Kind::F64, _) => "float".into(),
+        Data::Prod { count, .. } => format!("({})", (0..count).map(|i| storage(v.child(i).unwrap())).collect::<Vec<_>>().join(",")),
+        Data::List { .. } => format!("[{}]", storage(v.child(0).unwrap())),
+        _ => panic!("unexpected result"),
     }
 }
 
-fn text(words: &[&str]) -> Value {
+fn text(words: &[&str]) -> col::Root {
     let mut ends = Vec::new();
     let mut bytes = Vec::new();
     for w in words {
         bytes.extend_from_slice(w.as_bytes());
         ends.push(bytes.len());
     }
-    Value::list(Bounds::offsets(ends), Value::u8(bytes))
+    col::list(ends, col::bytes(bytes))
 }
 
 #[test]
 fn constants_keep_their_storage() {
-    let ints = Value::i64(vec![1, 2, 3, 4]);
-    let bytes = Value::u8(vec![1, 2, 3, 4]);
-    let pair = Value::prod(vec![text(&["ab", "c", "", "dog"]), text(&["x", "yz", "w", ""])]);
+    let ints = col::ints(vec![1, 2, 3, 4]);
+    let bytes = col::bytes(vec![1, 2, 3, 4]);
+    let pair = col::prod(vec![text(&["ab", "c", "", "dog"]), text(&["x", "yz", "w", ""])]);
     let cases = [
         ("1", &ints, "byte"),
         ("300", &ints, "int"),
@@ -53,7 +55,7 @@ fn constants_keep_their_storage() {
         ("((input, 7), (input, 300)) enlist", &bytes, "[((byte,byte),(byte,int))]"),
     ];
     for (src, input, expected) in cases {
-        let g = corgi::optimize(&corgi::parse_ml(src).unwrap());
-        assert_eq!(storage(&corgi::eval_graph(&g, input.clone())), expected, "{src}");
+        let g = crate::optimize(&crate::parse_ml(src).unwrap());
+        assert_eq!(storage(crate::eval_graph(&g, input.clone()).root()), expected, "{src}");
     }
 }

@@ -4,7 +4,10 @@
 //! it.
 //! Re-bless the goldens after an intended change with `CORGI_BLESS=1 cargo test --test corpus`.
 
-use corgi::{show, Program, Shape, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{show, Program, Shape};
 use std::path::{Path, PathBuf};
 
 /// the `.col` files under `programs/`, sorted by name.
@@ -55,7 +58,7 @@ fn corpus_matches_goldens() {
         let (n, expected, prog) = parse_col(&text);
         let p = Program::compile_ml(&prog).unwrap_or_else(|e| panic!("{who}: parse: {e}"));
         p.shape(&Shape::Int).unwrap_or_else(|e| panic!("{who}: shape: {e}"));
-        let got = show(&p.run(Value::i64(vec![n as i64])));
+        let got = show(&p.run(col::ints(vec![n as i64])));
         if bless {
             let blessed: Vec<String> = text
                 .lines()

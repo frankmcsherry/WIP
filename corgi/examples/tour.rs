@@ -3,7 +3,10 @@
 //! self-contained: it GENERATES its own data with `iota`, seeded only by the size in its `# n =`
 //! header. Run with `cargo run --example tour`.
 
-use corgi::{show, Program, Shape, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{show, Program, Shape};
 use std::path::Path;
 
 /// parse a `.col` file into (seed `n`, program). `#` lines are headers; the rest is the program.
@@ -37,7 +40,7 @@ fn main() {
         let desc = stem.split_once('-').map_or(stem.as_ref(), |(_, r)| r).replace('-', " ");
         let (n, prog) = parse_col(&std::fs::read_to_string(&path).unwrap());
         let p = Program::compile_ml(&prog).expect("parse error");
-        let seed = Value::i64(vec![n]);
+        let seed = col::ints(vec![n]);
         let shape = p.shape(&Shape::Int).map_or_else(|e| format!("type error: {e}"), |s| s.to_string());
         let out = show(&p.run(seed));
         println!("• {desc}  (n = {n})");

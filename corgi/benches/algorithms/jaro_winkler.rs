@@ -1,8 +1,8 @@
 //! Jaro-Winkler similarity of two byte strings, as `strsim::jaro_winkler` computes it on ASCII.
 //! Two programs: `direct` follows the textbook loop, `by_byte` reformulates the match per byte value.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::Value;
 
 fn reference(a: &[u8], b: &[u8]) -> f64 {
     let (la, lb) = (a.len(), b.len());
@@ -47,11 +47,11 @@ pub fn run(cfg: &Cfg) {
             (rng.string(n1, b"abcde"), rng.string(n2, b"abcde"))
         })
         .collect();
-    let input = Value::prod(vec![
+    let input = col::prod(vec![
         bytes_col(&pairs.iter().map(|p| &p.0).collect::<Vec<_>>()),
         bytes_col(&pairs.iter().map(|p| &p.1).collect::<Vec<_>>()),
     ]);
-    let expected = Value::f64(pairs.iter().map(|(a, b)| reference(a, b)).collect());
+    let expected = col::floats(pairs.iter().map(|(a, b)| reference(a, b)).collect());
     let rust = || pairs.iter().map(|(a, b)| reference(a, b)).collect::<Vec<f64>>();
     let what = "two strings of 0-15 bytes over 5 letters";
     run_case(cfg, "jaro_winkler_direct", what, include_str!("../../algorithms/jaro_winkler_direct.col"), input.clone(), expected.clone(), rust);

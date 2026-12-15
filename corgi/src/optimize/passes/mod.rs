@@ -8,7 +8,7 @@ pub(super) use wiring::typed_wiring;
 
 use crate::graph::{Builder, Graph, Node, NodeKind};
 use crate::ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pattern, Pred};
-use crate::{Scalar, rest::Literal};
+use crate::{Scalar, rest::Root};
 use std::collections::HashMap;
 
 /// Move closed bodies through a pass, retaining their enclosing op and allocation.
@@ -378,7 +378,7 @@ pub(super) fn fold_scalar(g: Graph<NumOp>) -> Graph<NumOp> {
 /// Fold only one scalar lane of a numeric kernel. Never materialize a generated list or call a
 /// host kernel at compile time. Keep the literal's original row-count anchor, including inside a
 /// map or an empty sum lane. A shape error leaves the original operation in place.
-fn run_scalar(op: &NumOp, left: &Literal, right: Option<&Literal>) -> Option<Literal> {
+fn run_scalar(op: &NumOp, left: &Root, right: Option<&Root>) -> Option<Root> {
     let mut b = Builder::<NumOp>::default();
     let x = b.input();
     let y = b.add(op.clone(), vec![x]);
@@ -389,7 +389,7 @@ fn run_scalar(op: &NumOp, left: &Literal, right: Option<&Literal>) -> Option<Lit
         arg = h.prod([arg, other]);
     }
     let out = h.eval(&b.finish(y), arg).ok()?;
-    crate::rest::literal(&mut h, out).ok()
+    crate::rest::publish(&mut h, out).ok()
 }
 
 fn fold_literal(op: &NumOp, input: usize, built: &[Node<NumOp>]) -> Option<Node<NumOp>> {

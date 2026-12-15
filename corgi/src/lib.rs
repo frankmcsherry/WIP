@@ -24,7 +24,6 @@
 
 #![forbid(unsafe_code)]
 
-pub use value::bytes;
 pub(crate) mod demand;
 pub mod explain;
 pub(crate) mod flat;
@@ -35,7 +34,6 @@ pub(crate) mod graph;
 pub(crate) mod ops;
 pub(crate) mod optimize;
 pub(crate) mod shape;
-pub(crate) mod value;
 
 pub use demand::{analyze_demand, Demand, DemandAnalysis};
 pub use frontend::{parse_ml, parse_ml_in, Program, Scope};
@@ -44,8 +42,9 @@ pub use graph::{eval_graph, node_shapes, shape_of, Builder, Graph, NodeRef, OpLi
 pub use ops::host::{HostKernel, HostOp};
 pub use ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pattern, Pred, Red, ShiftOp, TextOp};
 pub use optimize::{cancel_isos, compile, Compiled, cse, dce, fuse_maps, immediates, narrow, optimize, peephole, Narrowed};
-pub use shape::{shape_of_value, Shape};
-pub use value::{show, Bounds, Prim, Scalar, Tags, Value, View};
+pub use shape::Shape;
+pub use ops::Scalar;
+pub use rest::show;
 
 /// A run in a survey of two sorted values (see [`rows::survey`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,3 +61,9 @@ mod batch;
 pub use batch::Partition;
 pub use flat::heap::{Heap, V as Handle, Lens};
 pub use rest::{Field, Limits, ValidatedValue, write};
+
+#[cfg(test)]
+extern crate self as corgi;
+#[cfg(test)]
+#[path = "../support/columns.rs"]
+pub mod columns;

@@ -441,14 +441,6 @@ impl<'a> Heap<'a> {
         V(self.push(rows, NodeKind::Sum { tags, offs, start, n, in_order }))
     }
 
-    /// A sum over `lanes` (moved in) whose tags (a byte per row) and within-lane offsets are
-    /// borrowed from an input.
-    pub(crate) fn sum_borrowed(&mut self, tags: Lane<'a>, offs: Lane<'a>, lanes: impl IntoIterator<Item = V>) -> V {
-        let rows = tags.len();
-        let (tags, offs) = (self.push_col(Slot::Borrowed(tags)), self.push_col(Slot::Borrowed(offs)));
-        self.finish_sum(rows, tags, offs, lanes, false)
-    }
-
     /// A sum over `lanes` (moved in) with the rows of sum `like`: its tags are shared, not copied.
     pub(crate) fn sum_like(&mut self, like: usize, lanes: impl IntoIterator<Item = V>) -> V {
         let NodeKind::Sum { tags, offs, start: was, in_order, .. } = self.hdrs[like].kind else { panic!("a sum expected") };

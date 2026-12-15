@@ -3,7 +3,7 @@
 //! are words over it), SortLimit, Adjacent and Find. Flat implements structural ordering
 //! in its order kernels, comparing integer leaves by value across storage widths.
 
-use crate::value::Scalar;
+use crate::Scalar;
 
 /// A relational predicate for [`CmpOp::Rel`], read from the sign of a three-way comparison.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

@@ -1,3 +1,6 @@
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
 use corgi::*;
 #[test]
 fn analysis_unions_readers_and_skips_row_count_computations() {
@@ -7,7 +10,7 @@ fn analysis_unions_readers_and_skips_row_count_computations() {
     let dead = b.add(Op::Hash, vec![x]);
     let a = b.add(Op::Field(0), vec![x]);
     let c = b.add(Op::Field(2), vec![x]);
-    let constant = b.add(fixture_lit(Value::i64(vec![7])), vec![dead]);
+    let constant = b.add(Op::Lit(col::ints(vec![7])), vec![dead]);
     let output = b.tuple(vec![a, c, constant]);
     let graph = b.finish(output);
     let shape = Shape::Prod(vec![Shape::Int; 3]);
@@ -23,12 +26,12 @@ fn analysis_unions_readers_and_skips_row_count_computations() {
     let analysis = analyze_demand(&graph, &Shape::List(Box::new(shape)), &Demand::All).unwrap();
     assert_eq!(analysis.input_demand(), &Demand::List(Box::new(Demand::Prod(vec![Demand::All, Demand::None, Demand::All]))));
     assert!(analyze_demand(&graph, &Shape::Int, &Demand::None).is_err());
-    let value = Value::prod(vec![Value::unit(3), Value::i64(vec![4,5,6])]);
-    assert_eq!(Demand::Prod(vec![Demand::None, Demand::All]).project(value.clone()).unwrap(), Value::prod(vec![Value::i64(vec![4,5,6])]));
-    assert_eq!(Demand::Prod(vec![Demand::None; 2]).project(value.clone()).unwrap(), Value::unit(3));
+    let value = col::prod(vec![col::unit(3), col::ints(vec![4,5,6])]);
+    assert_eq!(Demand::Prod(vec![Demand::None, Demand::All]).project(value.clone()).unwrap(), col::prod(vec![col::ints(vec![4,5,6])]));
+    assert_eq!(Demand::Prod(vec![Demand::None; 2]).project(value.clone()).unwrap(), col::unit(3));
     for request in [Demand::Prod(vec![Demand::All]), Demand::List(Box::new(Demand::All)), Demand::Prod(vec![Demand::Sum(vec![]), Demand::All])] {
         assert!(request.project(value.clone()).is_err());
-        assert!(request.projected_shape(&shape_of_value(&value)).is_err());
+        assert!(request.projected_shape(&value.root().shape()).is_err());
     }
     let identity_shape = Shape::Prod(vec![Shape::Unit, Shape::List(Box::new(Shape::Int))]);
     let identity_request = Demand::Prod(vec![Demand::All, Demand::List(Box::new(Demand::All))]);
@@ -70,15 +73,15 @@ fn random_shape(rng: &mut DemandRng, depth: usize) -> Shape {
     }
 }
 
-fn random_value(rng: &mut DemandRng, shape: &Shape, rows: usize) -> Value {
+fn random_value(rng: &mut DemandRng, shape: &Shape, rows: usize) -> col::Root {
     match shape {
-        Shape::Int => Value::i64((0..rows).map(|_| rng.below(11) as i64 - 5).collect()),
-        Shape::Unit => Value::unit(rows),
-        Shape::Prod(fields) => Value::product(rows, fields.iter().map(|field| random_value(rng, field, rows)).collect()),
+        Shape::Int => col::ints((0..rows).map(|_| rng.below(11) as i64 - 5).collect()),
+        Shape::Unit => col::unit(rows),
+        Shape::Prod(fields) => if fields.is_empty() { col::unit(rows) } else { col::prod(fields.iter().map(|field| random_value(rng, field, rows)).collect()) },
         Shape::List(element) => {
             let mut total = 0;
             let ends = (0..rows).map(|_| { total += rng.below(4); total }).collect();
-            Value::list(Bounds::offsets(ends), random_value(rng, element, total))
+            col::list(ends, random_value(rng, element, total))
         }
         Shape::Sum(lanes) => {
             let tags: Vec<_> = (0..rows).map(|_| rng.below(lanes.len())).collect();
@@ -87,7 +90,7 @@ fn random_value(rng: &mut DemandRng, shape: &Shape, rows: usize) -> Value {
                 .enumerate()
                 .map(|(tag, lane)| random_value(rng, lane, tags.iter().filter(|&&t| t == tag).count()))
                 .collect();
-            Value::sum(tags, values)
+            col::sum(tags, values)
         }
         _ => unreachable!("the test generator does not produce this shape"),
     }
@@ -122,7 +125,7 @@ fn random_graph(
     match rng.below(16) {
         0 => (input, shape.clone()),
         7 => (builder.tuple(vec![]), Shape::Unit),
-        8 => (builder.add(fixture_lit(Value::product(0, vec![])), vec![input]), Shape::Unit),
+        8 => (builder.add(Op::Lit(col::unit(0)), vec![input]), Shape::Unit),
         9 => {
             let (context, context_shape) = random_graph(builder, input, shape, rng, depth - 1);
             let (payload, payload_shape) = random_graph(builder, input, shape, rng, depth - 1);
@@ -146,7 +149,7 @@ fn random_graph(
             let (list, element) = as_list(builder, payload, payload_shape);
             let positions = random_shape(rng, 2);
             let indices = random_value(rng, &positions, 1);
-            let indices = builder.add(fixture_lit(indices), vec![input]);
+            let indices = builder.add(Op::Lit(indices), vec![input]);
             let pair = builder.tuple(vec![indices, list]);
             let output_shape = gathered_shape(&positions, &element);
             (builder.add(Op::Gather, vec![pair]), output_shape)
@@ -155,7 +158,7 @@ fn random_graph(
             let (left, branch_shape) = random_graph(builder, input, shape, rng, depth - 1);
             let right = if rng.below(3) == 0 { left } else {
                 let value = random_value(rng, &branch_shape, 1);
-                builder.add(fixture_lit(value), vec![input])
+                builder.add(Op::Lit(value), vec![input])
             };
             let hash = builder.add(Op::Hash, vec![input]);
             let mask = builder.add(ArithOp::BitsImm(BitOp::And, 1), vec![hash]);
@@ -176,7 +179,7 @@ fn random_graph(
         15 => {
             let literal_shape = random_shape(rng, 2);
             let value = random_value(rng, &literal_shape, 1);
-            (builder.add(fixture_lit(value), vec![input]), literal_shape)
+            (builder.add(Op::Lit(value), vec![input]), literal_shape)
         }
         1 => (builder.add(Op::Unit, vec![input]), Shape::Unit),
         2 => (builder.add(Op::Hash, vec![input]), Shape::Int),
@@ -234,20 +237,20 @@ fn random_request(rng: &mut DemandRng, shape: &Shape) -> Demand {
     }
 }
 
-fn check(graph: &Graph<NumOp>, input: Value, request: &Demand) -> (Graph<NumOp>, Demand) {
-    let shape = shape_of_value(&input);
+fn check(graph: &Graph<NumOp>, input: col::Root, request: &Demand) -> (Graph<NumOp>, Demand) {
+    let shape = input.root().shape();
     let original = eval_graph(graph, input.clone());
     let graph = compile(graph.clone(), &shape).unwrap();
     let Narrowed { graph: rewritten, input: need, output } = narrow(graph, request).unwrap();
-    let original_shape = shape_of_value(&original);
+    let original_shape = original.root().shape();
     let (union, _) = Demand::union_for_shape(&original_shape, &output, request).unwrap();
     assert_eq!(union, output);
     let expected_shape = output.projected_shape(&original_shape).unwrap();
     let expected = output.project(original).unwrap();
     let narrowed = need.project(input).unwrap();
-    assert_eq!(shape_of_value(&narrowed), need.projected_shape(&shape).unwrap());
-    assert_eq!(shape_of(&rewritten, &shape_of_value(&narrowed)).unwrap(), expected_shape);
-    assert_eq!(shape_of_value(&expected), expected_shape);
+    assert_eq!(narrowed.root().shape(), need.projected_shape(&shape).unwrap());
+    assert_eq!(shape_of(&rewritten, &narrowed.root().shape()).unwrap(), expected_shape);
+    assert_eq!(expected.root().shape(), expected_shape);
     assert_eq!(eval_graph(&rewritten, narrowed), expected);
     (rewritten, need)
 }
@@ -290,7 +293,7 @@ fn random_demand_rewrites_preserve_values() {
         random_coverage(&graph, &mut present);
         for (count, present) in counts.iter_mut().zip(present) { *count += usize::from(present); }
         let request = random_request(&mut rng, &output_shape);
-        check(&graph, Value::empty(&shape), &request);
+        check(&graph, col::empty(&shape), &request);
         check(&graph, input.clone(), &Demand::All);
         check(&graph, input, &request);
     }
@@ -303,7 +306,7 @@ fn random_demand_rewrites_preserve_values() {
 #[test]
 fn shared_maps_rebase_fields_and_unlisted_sum_lanes() {
     let graph = parse_ml("let p = input map (x -> (x.0 hash, x.1, x.2, x.3)) in (p map (x -> (x.1, x.3)), p map (x -> (x.2, x.3)))").unwrap();
-    let input = Value::list(vec![0,2].into(), Value::prod(vec![Value::i64(vec![1,2]),Value::i64(vec![3,4]),Value::i64(vec![5,6]),Value::i64(vec![7,8])]));
+    let input = col::list(vec![0,2], col::prod(vec![col::ints(vec![1,2]),col::ints(vec![3,4]),col::ints(vec![5,6]),col::ints(vec![7,8])]));
     let (out, need) = check(&graph, input, &Demand::All);
     assert_eq!(need,Demand::List(Box::new(Demand::Prod(vec![Demand::None,Demand::All,Demand::All,Demand::All]))));
     assert!(!format!("{out:?}").contains("Hash"));
@@ -312,7 +315,7 @@ fn shared_maps_rebase_fields_and_unlisted_sum_lanes() {
     let mut b = Builder::default(); let x = b.input();
     let out = b.add(Op::MapSum(vec![(0,parse_ml("(input.2, input.0)").unwrap())]),vec![x]);
     let graph = b.finish(out);
-    let input = Value::sum(vec![0,1,0],vec![Value::prod(vec![Value::i64(vec![1,2]),Value::i64(vec![3,4]),Value::i64(vec![5,6])]),Value::prod(vec![Value::i64(vec![7]),Value::i64(vec![8])])]);
+    let input = col::sum(vec![0,1,0],vec![col::prod(vec![col::ints(vec![1,2]),col::ints(vec![3,4]),col::ints(vec![5,6])]),col::prod(vec![col::ints(vec![7]),col::ints(vec![8])])]);
     check(&graph,input,&Demand::Sum(vec![Demand::Prod(vec![Demand::None,Demand::All]),Demand::Prod(vec![Demand::None,Demand::All])]));
 }
 
@@ -320,53 +323,53 @@ fn shared_maps_rebase_fields_and_unlisted_sum_lanes() {
 fn literal_anchors_and_length_requests() {
     let mut body = Builder::default(); let x = body.input();
     let hash = body.add(Op::Hash,vec![x]);
-    let lit = body.add(fixture_lit(Value::prod(vec![Value::f64(vec![f64::from_bits(0x7ff8000000001234)]),Value::i64(vec![9])])),vec![hash]);
+    let lit = body.add(Op::Lit(col::prod(vec![col::floats(vec![f64::from_bits(0x7ff8000000001234)]),col::ints(vec![9])])),vec![hash]);
     let mut b = Builder::default(); let x = b.input();
     let body = body.finish(lit);
     let mapped = b.add(Op::MapList(Box::new(body.clone())),vec![x]);
     let graph = b.finish(mapped);
-    let input = Value::list(vec![0,2,2].into(), Value::i64(vec![1,2]));
+    let input = col::list(vec![0,2,2], col::ints(vec![1,2]));
     let (out,_) = check(&graph,input,&Demand::List(Box::new(Demand::Prod(vec![Demand::All,Demand::None]))));
     assert!(!format!("{out:?}").contains("Hash"));
     let mut b = Builder::default(); let x = b.input();
     let mapped = b.add(Op::MapSum(vec![(0, body)]),vec![x]);
     let graph = b.finish(mapped);
     for (tags, first, second) in [(vec![1,1],vec![],vec![4,5]), (vec![0,1,0],vec![2,3],vec![4])] {
-        let input = Value::sum(tags,vec![Value::i64(first),Value::i64(second)]);
+        let input = col::sum(tags,vec![col::ints(first),col::ints(second)]);
         check(&graph,input,&Demand::Sum(vec![Demand::Prod(vec![Demand::All,Demand::None]),Demand::All]));
     }
     let g = parse_ml("input len").unwrap();
-    let list = Value::list(vec![1,3].into(), Value::prod(vec![Value::i64(vec![1,2,3]),Value::i64(vec![4,5,6])]));
+    let list = col::list(vec![1,3], col::prod(vec![col::ints(vec![1,2,3]),col::ints(vec![4,5,6])]));
     let (_,d) = check(&g,list,&Demand::All);
     assert_eq!(d, Demand::List(Box::new(Demand::None)));
     let graph = parse_ml("input map (x -> x) map (x -> x len)").unwrap();
-    let input = Value::list(vec![0,2].into(), Value::list(vec![1,2].into(), Value::i64(vec![3,4])));
+    let input = col::list(vec![0,2], col::list(vec![1,2], col::ints(vec![3,4])));
     let (_,need) = check(&graph,input,&Demand::All);
     assert_eq!(need,Demand::List(Box::new(Demand::List(Box::new(Demand::None)))));
-    let mut b=Builder::<NumOp>::default();b.input();let empty=b.tuple(vec![]);let lit=b.add(fixture_lit(Value::i64(vec![7])),vec![empty]);
-    check(&b.finish(lit),Value::unit(3),&Demand::All);
+    let mut b=Builder::<NumOp>::default();b.input();let empty=b.tuple(vec![]);let lit=b.add(Op::Lit(col::ints(vec![7])),vec![empty]);
+    check(&b.finish(lit),col::unit(3),&Demand::All);
 }
 
 #[test]
 fn movement_preserves_witnesses_and_projects_shared_payloads() {
-    let pair = Value::prod(vec![Value::i64(vec![10, 20, 30]), Value::i64(vec![40, 50, 60])]);
-    let filtered_input = Value::list(vec![0, 2, 3].into(), Value::prod(vec![
-        Value::i64(vec![1, 0, 1]), pair.clone(),
+    let pair = col::prod(vec![col::ints(vec![10, 20, 30]), col::ints(vec![40, 50, 60])]);
+    let filtered_input = col::list(vec![0, 2, 3], col::prod(vec![
+        col::ints(vec![1, 0, 1]), pair.clone(),
     ]));
     let filter = parse_ml("input filter").unwrap();
     let second_field = Demand::Prod(vec![Demand::None, Demand::All]);
     let second_payload = Demand::List(Box::new(second_field.clone()));
     check(&filter, filtered_input.clone(), &second_payload);
-    check(&filter, Value::empty(&shape_of_value(&filtered_input)), &second_payload);
+    check(&filter, col::empty(&filtered_input.root().shape()), &second_payload);
     let bounds_only = Demand::List(Box::new(Demand::None));
     check(&filter, filtered_input.clone(), &bounds_only);
 
-    let rows = Value::list(vec![0, 2, 3].into(), pair.clone());
-    let capture_input = Value::prod(vec![pair.clone(), rows]);
+    let rows = col::list(vec![0, 2, 3], pair.clone());
+    let capture_input = col::prod(vec![pair.clone(), rows]);
     let capture = parse_ml("input cap_list").unwrap();
     let payload_without_context = Demand::List(Box::new(Demand::Prod(vec![Demand::None, second_field])));
     check(&capture, capture_input.clone(), &payload_without_context);
-    check(&capture, Value::empty(&shape_of_value(&capture_input)), &payload_without_context);
+    check(&capture, col::empty(&capture_input.root().shape()), &payload_without_context);
     check(&capture, capture_input, &bounds_only);
 
     // Both operands are unit-shaped, but neither output field was requested.
@@ -379,17 +382,17 @@ fn movement_preserves_witnesses_and_projects_shared_payloads() {
     let captured = builder.add(Op::CapList, vec![operands]);
     let graph = builder.finish(captured);
     let unread_fields = Demand::List(Box::new(Demand::Prod(vec![Demand::None, Demand::None])));
-    check(&graph, Value::unit(3), &unread_fields);
-    check(&graph, Value::unit(0), &unread_fields);
+    check(&graph, col::unit(3), &unread_fields);
+    check(&graph, col::unit(0), &unread_fields);
     let compiled = compile(graph, &Shape::Unit).unwrap();
     let narrowed = narrow(compiled, &unread_fields).unwrap();
     assert_eq!(narrowed.output, unread_fields);
     assert_eq!(shape_of(&narrowed.graph, &Shape::Unit).unwrap(), Shape::List(Box::new(Shape::Unit)));
 
-    let nested = Value::list(vec![0, 2].into(), Value::list(vec![0, 3].into(), pair));
+    let nested = col::list(vec![0, 2], col::list(vec![0, 3], pair));
     let flatten = parse_ml("input flatten").unwrap();
     check(&flatten, nested.clone(), &bounds_only);
-    check(&flatten, Value::empty(&shape_of_value(&nested)), &bounds_only);
+    check(&flatten, col::empty(&nested.root().shape()), &bounds_only);
     let (_, need) = check(&flatten, nested, &second_payload);
     assert_eq!(need, Demand::List(Box::new(second_payload)));
 
@@ -398,22 +401,22 @@ fn movement_preserves_witnesses_and_projects_shared_payloads() {
 
     // The success tag survives even when the parsed payload is not read.
     let select = parse_ml("(input.0, input.1 parse_int, input.2 parse_int) select").unwrap();
-    let bytes = Value::list(vec![1, 2, 2].into(), Value::u8(b"4x".to_vec()));
-    let alternatives = Value::prod(vec![Value::i64(vec![1, 0, 1]), bytes.clone(), bytes]);
+    let bytes = col::list(vec![1, 2, 2], col::bytes(b"4x".to_vec()));
+    let alternatives = col::prod(vec![col::ints(vec![1, 0, 1]), bytes.clone(), bytes]);
     let tags_only = Demand::Sum(vec![Demand::None, Demand::None]);
     check(&select, alternatives, &tags_only);
 }
 
 #[test]
 fn gather_misses_and_unequal_position_requests() {
-    let arena = Value::list(vec![2, 2, 5].into(), Value::prod(vec![
-        Value::i64(vec![1, 2, 3, 4, 5]),
-        Value::i64(vec![11, 12, 13, 14, 15]),
-        Value::i64(vec![21, 22, 23, 24, 25]),
+    let arena = col::list(vec![2, 2, 5], col::prod(vec![
+        col::ints(vec![1, 2, 3, 4, 5]),
+        col::ints(vec![11, 12, 13, 14, 15]),
+        col::ints(vec![21, 22, 23, 24, 25]),
     ]));
-    let positions = Value::prod(vec![
-        Value::i64(vec![1, -1, 9]),
-        Value::list(vec![0, 2, 3].into(), Value::i64(vec![0, 8, 2])),
+    let positions = col::prod(vec![
+        col::ints(vec![1, -1, 9]),
+        col::list(vec![0, 2, 3], col::ints(vec![0, 8, 2])),
     ]);
     let first_field = Demand::Prod(vec![Demand::All, Demand::None, Demand::None]);
     let last_field = Demand::Prod(vec![Demand::None, Demand::None, Demand::All]);
@@ -421,25 +424,20 @@ fn gather_misses_and_unequal_position_requests() {
     let positions_only = Demand::Prod(vec![Demand::None, Demand::List(Box::new(Demand::None))]);
 
     let gather_created = parse_ml("(input.0, input.1) gather").unwrap();
-    let created = Value::prod(vec![positions, arena]);
+    let created = col::prod(vec![positions, arena]);
     let (_, created_request) = check(&gather_created, created.clone(), &unequal_requests);
     let retained_payload = Demand::Prod(vec![Demand::All, Demand::None, Demand::All]);
     assert_eq!(created_request, Demand::Prod(vec![Demand::All, Demand::List(Box::new(retained_payload))]));
-    check(&gather_created, Value::empty(&shape_of_value(&created)), &unequal_requests);
+    check(&gather_created, col::empty(&created.root().shape()), &unequal_requests);
     check(&gather_created, created, &positions_only);
 
     // One reader returns the full list, the other needs just one field after gathering.
     let shared = parse_ml("let r = input.1 in (r, (input.0, r) gather map (x -> x.2))").unwrap();
-    let input = Value::prod(vec![
-        Value::list(vec![1, 1, 2].into(), Value::i64(vec![0, 1])),
-        Value::list(vec![1, 1, 2].into(), Value::prod(vec![
-            Value::i64(vec![1, 2]), Value::i64(vec![3, 4]), Value::i64(vec![5, 6]),
+    let input = col::prod(vec![
+        col::list(vec![1, 1, 2], col::ints(vec![0, 1])),
+        col::list(vec![1, 1, 2], col::prod(vec![
+            col::ints(vec![1, 2]), col::ints(vec![3, 4]), col::ints(vec![5, 6]),
         ])),
     ]);
     check(&shared, input, &Demand::All);
-}
-
-fn fixture_lit(value: corgi::Value) -> corgi::Op<corgi::NumOp> {
-    let limits = corgi::Limits { input_bytes: 1<<24, nodes: 10000, rows: 1<<20, loaded_bytes: 1<<25, depth: 128 };
-    corgi::Op::Lit(std::sync::Arc::new(corgi::ValidatedValue::from_value(&value, limits).unwrap()))
 }

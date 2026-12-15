@@ -6,7 +6,10 @@
 //! operand it owns, with the constant on either side; then where the rewrite fires, and where it
 //! must not.
 
-use corgi::{dce, eval_graph, immediates, parse_ml, Program, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{dce, eval_graph, immediates, parse_ml, Program};
 
 struct Rng(u64);
 impl Rng {
@@ -17,12 +20,12 @@ impl Rng {
 }
 
 /// through `Program`, which rewrites pairs with a scalar literal into immediates.
-fn run(src: &str, input: Value) -> Value {
+fn run(src: &str, input: col::Root) -> col::Root {
     Program::compile_ml(src).unwrap_or_else(|e| panic!("{src}: {e}")).run(input)
 }
 
 /// the program as parsed: pairs with a literal stay pairs.
-fn run_pair(src: &str, input: Value) -> Value {
+fn run_pair(src: &str, input: col::Root) -> col::Root {
     eval_graph(&parse_ml(src).unwrap_or_else(|e| panic!("{src}: {e}")), input)
 }
 
@@ -40,33 +43,38 @@ enum Col {
 }
 
 /// `n` random rows of `col`, plus its edge values. A float column holds real floats.
-fn rows(col: Col, n: usize, rng: &mut Rng) -> Value {
+fn rows(col: Col, n: usize, rng: &mut Rng) -> col::Root {
     match col {
         Col::Bytes => {
             let mut xs: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
             xs.extend([0, 1, 127, 128, 255]);
-            Value::u8(xs)
+            col::bytes(xs)
         }
         Col::I64 => {
             let mut xs: Vec<i64> = (0..n).map(|_| rng.next() as i64).collect();
             xs.extend([0, 1, -1, 255, 256, i64::MAX, i64::MIN]);
-            Value::i64(xs)
+            col::ints(xs)
         }
         Col::Float => {
             let mut xs: Vec<f64> = (0..n).map(|_| (rng.next() % 20001) as f64 / 10.0 - 1000.0).collect();
             xs.extend([0.0, -0.0, 1.0, -1.0, 1e300, f64::INFINITY]);
-            Value::f64(xs)
+            col::floats(xs)
         }
     }
 }
 
-/// a freshly allocated copy of a leaf column at the same storage, so the immediate kernels, which
-/// write into an operand they own, take that path. (A round trip through the byte codec, which
-/// keeps storage.)
-fn fresh(v: &Value) -> Value {
-    let mut buf = Vec::new();
-    corgi::bytes::write_to(v, &mut buf).unwrap();
-    corgi::bytes::read_from(&buf).unwrap().0
+/// A leaf gather copies into the heap. Give the immediate kernel a unique,
+/// writable operand as well as testing immutable frame inputs.
+fn check_leaf(src: &str, xs: &col::Root, col: Col) {
+    let expected = run_pair(src, xs.clone());
+    assert_eq!(run(src, xs.clone()), expected, "{src} on {col:?}");
+    let mut h = corgi::Heap::new();
+    let v = xs.import(&mut h);
+    let owned = h.gather_rows(&v, &(0..xs.len()).collect::<Vec<_>>());
+    h.release(v);
+    let graph = corgi::optimize(&parse_ml(src).unwrap());
+    let out = h.eval(&graph, owned).unwrap();
+    assert_eq!(col::finish(&mut h, out), expected, "{src} on owned {col:?}");
 }
 
 /// the constants a column of `col` meets: for an Int, small ones, the byte edges and the ends of
@@ -92,7 +100,7 @@ fn arithmetic_with_a_constant_matches_the_pair_form() {
                 // the constant on either side
                 for src in [format!("(input, {c}) {op}"), format!("({c}, input) {op}")] {
                     assert_eq!(nodes_after(&src), 2, "{src}: not rewritten");
-                    assert_eq!(run(&src, fresh(&xs)), run_pair(&src, fresh(&xs)), "{src} on {col:?}");
+                    check_leaf(&src, &xs, col);
                 }
             }
         }
@@ -112,7 +120,7 @@ fn comparisons_and_min_max_with_a_constant_match_the_pair_form() {
                 format!("(input, {c}) min"), format!("(input, {c}) max"), format!("({c}, input) max"),
             ] {
                 assert_eq!(nodes_after(&src), 2, "{src}: not rewritten");
-                assert_eq!(run(&src, fresh(&xs)), run_pair(&src, fresh(&xs)), "{src} on {col:?}");
+                check_leaf(&src, &xs, col);
             }
         }
     }
@@ -142,10 +150,10 @@ fn pairs_with_a_scalar_literal_become_immediates() {
 #[test]
 fn list_comparisons_with_a_literal_on_either_side() {
     use corgi::Shape;
-    let input = Value::list(vec![1, 2, 2, 4].into(), Value::int([1, 2, 1, 1]));
+    let input = col::list(vec![1, 2, 2, 4], col::ints(vec![1, 2, 1, 1]));
     for (literal, equal) in [("[1]", [1, 0, 0, 0]), ("[] : List(int)", [0, 0, 1, 0])] {
         for (word, flip) in [("eq", 0), ("ne", 1)] {
-            let expected = Value::u8(equal.map(|bit| bit ^ flip).to_vec());
+            let expected = col::bytes(equal.map(|bit| bit ^ flip).to_vec());
             for src in [format!("(input, {literal}) {word}"), format!("({literal}, input) {word}")] {
                 let p = Program::compile_ml(&src).unwrap();
                 assert_eq!(p.shape(&Shape::List(Box::new(Shape::Int))), Ok(Shape::Int), "{src}");
@@ -168,7 +176,7 @@ fn the_rewrite_keeps_every_answer() {
         "(100, input) sub", "(7, input) div", "(7, input) rem", "(4, input) sub_b64",
         "input iota map (x -> ((x, 3) mul, 7) add) fold_add",
     ] {
-        assert_eq!(run(src, Value::i64(xs.clone())), run_pair(src, Value::i64(xs.clone())), "{src}");
+        assert_eq!(run(src, col::ints(xs.clone())), run_pair(src, col::ints(xs.clone())), "{src}");
     }
     // a column of strings (as bytes, and as `i64`s) against a list literal, on either side
     let words = ["ab", "", "abc", "ba", "ab", "a", "abab", "ab"];
@@ -178,8 +186,8 @@ fn the_rewrite_keeps_every_answer() {
         bytes.extend(w.bytes());
         ends.push(bytes.len());
     }
-    let as_bytes = Value::list(corgi::Bounds::offsets(ends.clone()), Value::u8(bytes.clone()));
-    let as_ints = Value::list(corgi::Bounds::offsets(ends), Value::i64(bytes.iter().map(|&b| b as i64).collect()));
+    let as_bytes = col::list(ends.clone(), col::bytes(bytes.clone()));
+    let as_ints = col::list(ends, col::ints(bytes.iter().map(|&b| b as i64).collect()));
     for src in ["(input, \"ab\") eq", "(input, \"ab\") ne", "(\"ab\", input) eq", "(input, \"\") eq", "(input, \"abc\") ne"] {
         for col in [&as_bytes, &as_ints] {
             assert_eq!(run(src, col.clone()), run_pair(src, col.clone()), "{src}");
@@ -187,7 +195,7 @@ fn the_rewrite_keeps_every_answer() {
     }
     // a literal shared by two consumers, one of which can't take it as an immediate
     let src = "let c = 4 in ((input, c) add, (c, input) sub)";
-    assert_eq!(run(src, Value::i64(xs.clone())), run_pair(src, Value::i64(xs)), "{src}");
+    assert_eq!(run(src, col::ints(xs.clone())), run_pair(src, col::ints(xs)), "{src}");
 }
 
 /// Division by a constant runs as a multiply-high, not a divide; it must give the divide's answer
@@ -212,7 +220,7 @@ fn division_by_a_constant_matches_the_pair_form() {
         }
         for op in ["div", "rem"] {
             let src = format!("(input, {d}) {op}");
-            assert_eq!(run(&src, Value::i64(xs.clone())), run_pair(&src, Value::i64(xs.clone())), "{src}");
+            assert_eq!(run(&src, col::ints(xs.clone())), run_pair(&src, col::ints(xs.clone())), "{src}");
         }
     }
 }

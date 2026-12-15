@@ -2,33 +2,35 @@
 //! there is redundancy (CSE on the fanout join, DCE on a dead `let`, peephole on
 //! `Field` of a `Tuple`).
 
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
 use corgi::{
     cancel_isos, cse, dce, fuse_maps, optimize, parse_ml, peephole, show, Builder, Graph, NumOp, Op,
-    Value,
 };
 
-fn int(xs: &[i64]) -> Value {
-    Value::i64(xs.to_vec())
+fn int(xs: &[i64]) -> col::Root {
+    col::ints(xs.to_vec())
 }
 
-fn eval_str(g: &Graph<NumOp>, arg: &Value) -> String {
+fn eval_str(g: &Graph<NumOp>, arg: &col::Root) -> String {
     show(&corgi::eval_graph(g, arg.clone()))
 }
 
-fn sample() -> Value {
-    Value::prod(vec![
+fn sample() -> col::Root {
+    col::prod(vec![
         int(&[10, 20, 30]),
-        Value::list(
-            vec![2, 3, 6].into(), Value::prod(vec![int(&[1, 2, 3, 4, 5, 6]), int(&[100, 200, 300, 400, 500, 600])])),
-        Value::sum(vec![0, 1, 0], vec![int(&[1111, 3333]), int(&[2222])]),
+        col::list(
+            vec![2, 3, 6], col::prod(vec![int(&[1, 2, 3, 4, 5, 6]), int(&[100, 200, 300, 400, 500, 600])])),
+        col::sum(vec![0, 1, 0], vec![int(&[1111, 3333]), int(&[2222])]),
     ])
 }
 
-fn join_input() -> Value {
-    Value::prod(vec![
-        Value::list(
-            vec![6].into(), Value::prod(vec![int(&[1, 1, 2, 3, 3, 3]), int(&[10, 11, 20, 30, 31, 32])])),
-        Value::list(vec![4].into(), int(&[2, 3, 5, 1])),
+fn join_input() -> col::Root {
+    col::prod(vec![
+        col::list(
+            vec![6], col::prod(vec![int(&[1, 1, 2, 3, 3, 3]), int(&[10, 11, 20, 30, 31, 32])])),
+        col::list(vec![4], int(&[2, 3, 5, 1])),
     ])
 }
 
@@ -66,7 +68,7 @@ fn peephole_field_of_tuple() {
     assert_eq!(eval_str(&opt, &sample()), eval_str(&parse_ml("input.0").unwrap(), &sample()));
 }
 
-type Case = (&'static str, fn() -> Value);
+type Case = (&'static str, fn() -> col::Root);
 
 #[test]
 fn optimize_preserves_eval_everywhere() {
@@ -146,9 +148,9 @@ fn peephole_also_runs_under_bodies() {
     assert_eq!(eval_str(&opt, &sample()), eval_str(&g, &sample()));
 }
 
-fn equivalent(src: &str, input: Value) {
+fn equivalent(src: &str, input: col::Root) {
     let original = parse_ml(src).unwrap();
-    let shape = corgi::shape_of_value(&input);
+    let shape = input.root().shape();
     let rewritten = optimize(&original);
     rewritten.check();
     assert_eq!(corgi::shape_of(&original, &shape), corgi::shape_of(&rewritten, &shape), "{src}");
@@ -168,9 +170,9 @@ fn lossy_zip_then_transpose_must_not_cancel() {
                     values.extend((0..(row + field + offset) % 4).map(|x| x as i64 - 2));
                     ends.push(values.len());
                 }
-                Value::list(ends.into(), Value::i64(values))
+                col::list(ends, col::ints(values))
             }).collect();
-            equivalent(src, Value::prod(lists));
+            equivalent(src, col::prod(lists));
         }
     }
 }
@@ -180,7 +182,7 @@ fn singleton_map_is_inlined_but_shared_producers_stay_shared() {
     let graph = optimize(&parse_ml("input enlist map (x -> (x, 1) add)").unwrap());
     assert!(!graph.nodes().any(|n| matches!(n, corgi::NodeRef::Op(NumOp::Core(Op::MapList(_)), _))));
     let src = "let xs = input enlist in (xs, xs map (x -> (x, 1) add))";
-    equivalent(src, Value::i64(vec![1, -2, i64::MAX]));
+    equivalent(src, col::ints(vec![1, -2, i64::MAX]));
     let graph = optimize(&parse_ml(src).unwrap());
     assert!(graph.nodes().any(|n| matches!(n, corgi::NodeRef::Op(NumOp::Core(Op::MapList(_)), _))));
 }
@@ -188,7 +190,7 @@ fn singleton_map_is_inlined_but_shared_producers_stay_shared() {
 #[test]
 fn scalar_folding_keeps_float_payload_bits() {
     use corgi::{ArithOp, BinOp};
-    let bits_of = |v: Value| v.as_f64("test").unwrap().into_iter().map(f64::to_bits).collect::<Vec<_>>();
+    let bits_of = |v: col::Root| v.root().floats().iter().copied().map(f64::to_bits).collect::<Vec<_>>();
     let bits = [0, 1 << 63, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000,
         0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_5678, 0xfff0_0000_0000_0001];
     for left in bits {
@@ -196,14 +198,14 @@ fn scalar_folding_keeps_float_payload_bits() {
             for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div] {
                 let mut b = Builder::<NumOp>::default();
                 let input = b.input();
-                let a = b.add(fixture_lit(Value::f64(vec![f64::from_bits(left)])), vec![input]);
-                let c = b.add(fixture_lit(Value::f64(vec![f64::from_bits(right)])), vec![input]);
+                let a = b.add(Op::Lit(col::floats(vec![f64::from_bits(left)])), vec![input]);
+                let c = b.add(Op::Lit(col::floats(vec![f64::from_bits(right)])), vec![input]);
                 let pair = b.tuple(vec![a, c]);
                 let out = b.add(ArithOp::Bin(op), vec![pair]);
                 let graph = b.finish(out);
                 let rewritten = optimize(&graph);
                 for n in [0, 1, 2, 3, 4, 8, 17, 64] {
-                    let value = Value::unit(n);
+                    let value = col::unit(n);
                     let raw = bits_of(corgi::eval_graph(&graph, value.clone()));
                     let folded = bits_of(corgi::eval_graph(&rewritten, value));
                     assert_eq!(raw, folded, "{op:?}: {left:016x}, {right:016x}, {n} rows");
@@ -225,15 +227,15 @@ fn empty_tuples_keep_the_stratum_row_count() {
     let graph = b.finish(len);
     let shape = Shape::List(Box::new(Shape::Int));
     for (input, expected) in [
-        (Value::empty(&shape), Value::i64(vec![])),
-        (Value::list(vec![0, 2, 3].into(), Value::i64(vec![4, 5, 6])), Value::i64(vec![0, 2, 1])),
+        (col::empty(&shape), col::ints(vec![])),
+        (col::list(vec![0, 2, 3], col::ints(vec![4, 5, 6])), col::ints(vec![0, 2, 1])),
     ] {
         assert_eq!(eval_graph(&graph, input.clone()), expected);
         assert_eq!(eval_graph(&optimize(&graph), input.clone()), expected);
         let result = corgi::narrow(corgi::compile(graph.clone(), &shape).unwrap(), &corgi::Demand::None).unwrap();
         assert_eq!(result.input, corgi::Demand::None);
         assert_eq!(result.output, corgi::Demand::None);
-        assert_eq!(eval_graph(&result.graph, result.input.project(input).unwrap()), Value::unit(expected.len()));
+        assert_eq!(eval_graph(&result.graph, result.input.project(input).unwrap()), col::unit(expected.len()));
     }
     let mut body = Builder::<NumOp>::default();
     let empty = body.tuple(vec![]); // no explicit Input node is needed for the row count
@@ -242,8 +244,8 @@ fn empty_tuples_keep_the_stratum_row_count() {
     let mut b = Builder::<NumOp>::default();
     let list = b.input();
     let mapped = b.add(Op::MapList(Box::new(body)), vec![list]);
-    let input = Value::list(vec![0, 2, 3].into(), Value::i64(vec![4, 5, 6]));
-    assert_eq!(eval_graph(&b.finish(mapped), input), Value::list(vec![0, 2, 3].into(), Value::unit(3)));
+    let input = col::list(vec![0, 2, 3], col::ints(vec![4, 5, 6]));
+    assert_eq!(eval_graph(&b.finish(mapped), input), col::list(vec![0, 2, 3], col::unit(3)));
 }
 
 #[test]
@@ -251,20 +253,20 @@ fn empty_product_literals_fill_at_their_anchor() {
     use corgi::{eval_graph, shape_of, Shape};
     let mut b = Builder::<NumOp>::default();
     let input = b.input();
-    let empty = b.add(fixture_lit(Value::product(0, vec![])), vec![input]);
+    let empty = b.add(Op::Lit(col::unit(0)), vec![input]);
     let graph = b.finish(empty);
     assert_eq!(shape_of(&graph, &Shape::Int), Ok(Shape::Unit));
-    assert_eq!(eval_graph(&graph, Value::i64(vec![1, 2, 3])), Value::unit(3));
-    assert_eq!(eval_graph(&optimize(&graph), Value::i64(vec![])), Value::unit(0));
+    assert_eq!(eval_graph(&graph, col::ints(vec![1, 2, 3])), col::unit(3));
+    assert_eq!(eval_graph(&optimize(&graph), col::ints(vec![])), col::unit(0));
     let mut b = Builder::<NumOp>::default();
     let input = b.input();
-    let literal = b.add(fixture_lit(Value::prod(vec![Value::product(1, vec![]), Value::i64(vec![7])])), vec![input]);
-    assert_eq!(eval_graph(&b.finish(literal), Value::unit(2)), Value::prod(vec![Value::unit(2), Value::i64(vec![7, 7])]));
+    let literal = b.add(Op::Lit(col::prod(vec![col::unit(1), col::ints(vec![7])])), vec![input]);
+    assert_eq!(eval_graph(&b.finish(literal), col::unit(2)), col::prod(vec![col::unit(2), col::ints(vec![7, 7])]));
     // Values supplied as data still have their original shape and zero rows.
-    assert_eq!(Value::product(0, vec![]).len(), 0);
+    assert_eq!(col::unit(0).len(), 0);
     let result = corgi::narrow(corgi::compile(graph, &Shape::Int).unwrap(), &corgi::Demand::All).unwrap();
     assert_eq!(result.output, corgi::Demand::All);
-    assert_eq!(eval_graph(&result.graph, result.input.project(Value::i64(vec![1, 2, 3])).unwrap()), Value::unit(3));
+    assert_eq!(eval_graph(&result.graph, result.input.project(col::ints(vec![1, 2, 3])).unwrap()), col::unit(3));
 }
 
 #[test]
@@ -277,9 +279,4 @@ fn compiled_graphs_are_canonical() {
     let spelled = corgi::compile(spelled, &corgi::Shape::Int).unwrap();
     assert_eq!(composed.graph(), spelled.graph());
     assert_eq!(corgi::compile(composed.graph().clone(), &corgi::Shape::Int).unwrap().graph(), composed.graph());
-}
-
-fn fixture_lit(value: corgi::Value) -> corgi::Op<corgi::NumOp> {
-    let limits = corgi::Limits { input_bytes: 1<<24, nodes: 10000, rows: 1<<20, loaded_bytes: 1<<25, depth: 128 };
-    corgi::Op::Lit(std::sync::Arc::new(corgi::ValidatedValue::from_value(&value, limits).unwrap()))
 }

@@ -4,7 +4,7 @@
 
 use crate::ops::NumOp;
 use crate::shape::Shape;
-use crate::value::Value;
+use crate::rest::{Root, publish};
 
 /// An op vocabulary exposes its body graphs to structural passes.
 pub trait OpLike: Sized {
@@ -107,12 +107,13 @@ impl<O: OpLike> Graph<O> {
     }
 }
 
-/// Evaluate the graph on one argument, with the flat evaluator: the argument's columns are borrowed
-/// into an arena (floats are copied, as corgi holds them as order keys), the graph's flat program
-/// runs, and the result is read back out as a `Value`. A shape error panics; [`shape_of`] reports it.
-// Transitional Value entry point, removed in PR 3.
-pub fn eval_graph(g: &Graph<NumOp>, arg: Value) -> Value {
-    crate::flat::run(g, &arg).unwrap_or_else(|e| panic!("eval_graph: {e}"))
+/// Evaluate a complete root and publish the result. Shape errors panic.
+/// Use [`crate::Heap::eval`] for fallible execution or to chain operations.
+pub fn eval_graph(g: &Graph<NumOp>, arg: Root) -> Root {
+    let mut h = crate::Heap::new();
+    let input = arg.import(&mut h);
+    let out = h.eval(g, input).unwrap_or_else(|e| panic!("eval_graph: {e}"));
+    publish(&mut h, out).expect("publish graph output")
 }
 
 /// The output shape of the graph on input of shape `input`, or its first shape error: the graph's

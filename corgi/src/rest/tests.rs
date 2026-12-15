@@ -1,12 +1,10 @@
+use crate::columns as col;
 use super::*;
-use crate::{
-    flat::{
-        bridge,
-        col::ColData,
-        eval,
-        heap::{BoundsIn, Heap, TagsIn, V},
-    },
-    Value,
+use crate::flat::{
+    bridge,
+    col::ColData,
+    eval,
+    heap::{BoundsIn, Heap, TagsIn, V},
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -28,6 +26,7 @@ fn rows(h: &mut Heap, v: V) -> Vec<i64> {
 }
 
 fn check(h: &mut Heap, v: &V) -> ValidatedValue<'static> {
+    let shape = h.logical_shape(v);
     let copy = h.share(v);
     let before = rows(h, copy);
     let image = write(h, v, LIMITS).unwrap();
@@ -40,6 +39,7 @@ fn check(h: &mut Heap, v: &V) -> ValidatedValue<'static> {
     assert_eq!(x, y);
     assert_eq!(hash(&x), hash(&z));
     for value in [&x, &y, &z] {
+        assert_eq!(value.root().shape(), shape);
         let mut heap = Heap::new();
         let a = value.import(&mut heap);
         assert_eq!(rows(&mut heap, a), before);
@@ -119,11 +119,11 @@ fn unordered_nested_sums_and_routes() {
     let p = h.share(&t);
     let pair = h.prod([t, p]);
     let value = check(&mut h, &pair);
-    let expected = Value::sum(
+    let expected = col::sum(
         vec![0; 4],
-        vec![Value::sum(vec![0, 1, 0, 0], vec![Value::i64(vec![9, 7, 9]), Value::unit(1)]), Value::f64(vec![])],
+        vec![col::sum(vec![0, 1, 0, 0], vec![col::ints(vec![9, 7, 9]), col::unit(1)]), col::floats(vec![])],
     );
-    assert_eq!(value, ValidatedValue::from_value(&Value::prod(vec![expected.clone(), expected]), LIMITS).unwrap());
+    assert_eq!(value, *col::prod(vec![expected.clone(), expected]));
     let route = h.gather_rows(&pair, &[2, 0, 1, usize::MAX]);
     assert!(h.peek(&route).is_some());
     check(&mut h, &route);
@@ -293,4 +293,178 @@ fn single_destination_reserves_tags_and_offsets_together() {
     assert_eq!(v.work.capacity(), v.work.len());
     assert_eq!(v.work[64 + 8..], (0..64).collect::<Vec<u64>>());
     assert_eq!(v, ValidatedValue::load(bytemuck::cast_slice(&f), LIMITS).unwrap());
+}
+
+/// A counted unit in a literal fills to its anchor.
+#[test]
+fn counted_unit_literal() {
+    use crate::{Builder, NumOp, Op};
+    let mut b = Builder::<NumOp>::default();
+    let input = b.input();
+    let mut h = crate::Heap::new();
+    let fields = [h.unit(1), h.u8(vec![7])];
+    let v = h.prod(fields);
+    let literal = crate::rest::publish(&mut h, v).unwrap();
+    let node = b.add(Op::Lit(literal), vec![input]);
+    assert_eq!(crate::eval_graph(&b.finish(node), col::unit(2)),
+               col::prod(vec![col::unit(2), col::ints(vec![7, 7])]));
+}
+
+#[test]
+fn checked_construction_and_defaults() {
+    use crate::Shape;
+    let mut h = Heap::new();
+    let fields = [h.unit(1), h.unit(2)];
+    let mismatch = h.prod(fields);
+    assert!(write(&mut h, &mismatch, LIMITS).is_err());
+    for (ends, n) in [(vec![2, 1], 1), (vec![1], 2)] {
+        let units = h.unit(n);
+        assert!(h.list_from_ends(ends, units).is_err());
+    }
+    for (tag, n) in [(1, 1), (0, 0)] {
+        let units = h.unit(n);
+        assert!(h.sum_from_tags(vec![tag], vec![units]).is_err());
+    }
+    let s = Shape::Sum(vec![Shape::Prod(vec![Shape::Int, Shape::Float]), Shape::List(Box::new(Shape::Unit))]);
+    let v = h.default_row(&s);
+    let value = check(&mut h, &v);
+    let root = value.root();
+    assert_eq!(root.shape(), s);
+    assert_eq!(&*root.tags(), &[0]);
+    let pair = root.child(0).unwrap();
+    assert_eq!(&*pair.child(0).unwrap().integers(), &[0]);
+    assert_eq!(pair.child(1).unwrap().floats()[0].to_bits(), 0);
+    assert_eq!(root.child(1).unwrap().len(), 0);
+}
+
+#[test]
+fn nested_rows_and_payload_size() {
+    let xs = col::ints((0..10_000).collect());
+    assert_eq!(xs.image().unwrap().len(), 32 + 8 * 10_000);
+    let list = col::stride(10_000, 1, xs);
+    let v = col::sum(vec![0], vec![list, col::unit(0)]);
+    assert_eq!(v.max_node_rows(), 10_000);
+    assert!(ValidatedValue::load(v.image().unwrap(), Limits { rows: 10_001, ..LIMITS }).is_err());
+    let copy = v.clone();
+    assert_eq!(copy.image().unwrap().as_ptr(), v.image().unwrap().as_ptr());
+}
+
+/// A pseudorandom stream — deterministic, seedable, no dependency. Enough randomness to shake
+/// out shapes a hand-written corpus does not think of.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// A value in `[0, n)`.
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// A well-formed column of exactly `rows` rows, nested up to `depth` levels.
+///
+/// Well-formed matters more than random here: a `Prod`'s fields agree on length, a `Sum`'s
+/// offsets are the running per-lane counts its tags imply, and a `List`'s bounds total its
+/// values' length. Generating malformed columns would test the codec against inputs the rest
+/// of corgi cannot produce.
+fn random_value(h: &mut Heap, rng: &mut Rng, rows: usize, depth: usize) -> V {
+    // At depth 0 only leaves, so recursion always terminates.
+    let arms = if depth == 0 { 2 } else { 5 };
+    match rng.below(arms) {
+        0 => match rng.below(3) {
+            0 => h.u8((0..rows).map(|_| rng.next() as u8).collect()),
+            1 => h.f64((0..rows).map(|_| f64::from_bits(rng.next())).collect()),
+            _ => h.i64((0..rows).map(|_| rng.next() as i64).collect()),
+        },
+        1 => h.unit(rows),
+        2 => {
+            let fields = 1 + rng.below(3);
+            let vs: Vec<_> = (0..fields).map(|_| random_value(h, rng, rows, depth - 1)).collect();
+            h.prod(vs)
+        }
+        3 => {
+            // Lists: sometimes uniform (so `Stride` is exercised), sometimes ragged.
+            let (bounds, total) = if rng.below(2) == 0 {
+                let stride = rng.below(3);
+                (BoundsIn::Stride { k: stride, rows }, stride * rows)
+            } else {
+                let mut ends = Vec::with_capacity(rows);
+                let mut acc = 0;
+                for _ in 0..rows {
+                    acc += rng.below(3);
+                    ends.push(acc as i64);
+                }
+                (BoundsIn::Ends(ColData::i64(ends).into()), acc)
+            };
+            let elems = random_value(h, rng, total, depth - 1);
+            h.list(bounds, elems)
+        }
+        _ => {
+            // Sums: pick a tag per row, count per lane; a lane no row picks is an empty column.
+            let lanes = 1 + rng.below(3);
+            let tags: Vec<usize> = (0..rows).map(|_| rng.below(lanes)).collect();
+            let mut counts = vec![0usize; lanes];
+            for &t in &tags { counts[t] += 1; }
+            let variants = counts.iter().map(|&n| random_value(h, rng, n, depth - 1)).collect();
+            h.sum_from_tags(tags, variants).unwrap()
+        }
+    }
+}
+
+#[test]
+fn random_shapes_round_trip_and_reject_truncation() {
+    let mut rng = Rng(0x5EED);
+    for i in 0..400 {
+        let mut h = Heap::new();
+        let v = random_value(&mut h, &mut rng, i % 7, 3);
+        let value = check(&mut h, &v);
+        let bytes = value.image().unwrap();
+        for n in 0..bytes.len() {
+            assert!(ValidatedValue::load(&bytes[..n], LIMITS).is_err());
+        }
+    }
+}
+
+// --- adversarial input ----------------------------------------------------------------------
+//
+// Truncation is the easy malformed-input family: it shortens the buffer, so the bounds checks
+// catch it. The interesting families corrupt a length or a tag IN PLACE, leaving the buffer
+// exactly as long as the decoder expects — which is where wrapped arithmetic, wire-sized
+// reservations, unbounded recursion, and structurally impossible columns live.
+//
+// Several of these depend on the build profile (a debug overflow panic is a release wrap), so
+// run them both ways: `cargo test` and `cargo test --release`.
+
+/// Word values chosen to break size arithmetic: zero and small tags, the wrap-to-large
+/// maximum, the wrap-to-small `2^63` (doubling it is 0), and a value big enough to make any
+/// reservation fatal if it were believed.
+const NASTY: [u64; 8] = [0, 1, 2, 5, u64::MAX, 1 << 63, 1 << 61, 1 << 32];
+
+/// A successful decode must still be safe to import, shape, hash and republish.
+#[test]
+fn mutated_headers_never_panic() {
+    let mut rng = Rng(0xD15EA5E);
+    for i in 0..40 {
+        let mut h = Heap::new();
+        let v = random_value(&mut h, &mut rng, 1 + i % 5, 3);
+        let mut words = write(&mut h, &v, LIMITS).unwrap();
+        for word in 0..words.len() {
+            let original = words[word];
+            for nasty in NASTY {
+                words[word] = nasty.to_le();
+                if let Ok(value) = ValidatedValue::load(bytemuck::cast_slice(&words), LIMITS) {
+                    let mut heap = Heap::new();
+                    let x = value.import(&mut heap);
+                    assert_eq!(value, check(&mut heap, &x));
+                }
+            }
+            words[word] = original;
+        }
+    }
 }

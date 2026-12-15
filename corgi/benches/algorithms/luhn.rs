@@ -1,7 +1,7 @@
 //! The Luhn checksum of a digit string.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::Value;
 
 fn reference(s: &[u8]) -> i64 {
     if s.is_empty() {
@@ -43,7 +43,7 @@ pub fn run(cfg: &Cfg) {
         numbers.push(s);
     }
     let input = bytes_col(&numbers);
-    let expected = Value::i64(numbers.iter().map(|s| reference(s)).collect());
+    let expected = col::ints(numbers.iter().map(|s| reference(s)).collect());
     let rust = || numbers.iter().map(|s| reference(s)).collect::<Vec<i64>>();
     run_case(cfg, "luhn", "digit strings of 12-19 digits, half valid", include_str!("../../algorithms/luhn.col"), input, expected, rust);
 }

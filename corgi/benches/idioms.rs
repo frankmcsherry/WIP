@@ -9,7 +9,10 @@
 //! with `cargo bench --bench idioms`, or name some: `cargo bench --bench idioms -- sum_map find`.
 //! `dispatch` reports ns per run of a tiny program instead: the guard on small batches.
 
-use corgi::{Bounds, Program, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{Program};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -51,7 +54,7 @@ fn corgi(src: &str) -> Program {
 }
 
 /// ns per row for one run of `p` on `input` (cloned outside the timer, an `Arc` bump).
-fn corgi_t(rows: usize, p: &Program, input: &Value) -> f64 {
+fn corgi_t(rows: usize, p: &Program, input: &col::Root) -> f64 {
     best(rows, || {
         black_box(p.run(black_box(input.clone())));
     })
@@ -73,21 +76,21 @@ fn tags(rows: usize, pct: i64, rng: &mut Rng) -> Vec<usize> {
 
 /// `Result<i64, i64>` rows and the same rows as a corgi sum (Ok in lane 0, Err in lane 1). Values
 /// are at least 10, so `x - 1` stays positive.
-fn results(rows: usize, pct: i64, modulus: i64, rng: &mut Rng) -> (Vec<Result<i64, i64>>, Value) {
+fn results(rows: usize, pct: i64, modulus: i64, rng: &mut Rng) -> (Vec<Result<i64, i64>>, col::Root) {
     let t = tags(rows, pct, rng);
     let vals: Vec<i64> = (0..rows).map(|_| rng.next() % modulus + 10).collect();
     let rs: Vec<Result<i64, i64>> = t.iter().zip(&vals).map(|(&t, &v)| if t == 0 { Ok(v) } else { Err(v) }).collect();
-    let lane = |want: usize| Value::i64(t.iter().zip(&vals).filter(|(t, _)| **t == want).map(|(_, v)| *v).collect());
-    (rs, Value::sum(t.clone(), vec![lane(0), lane(1)]))
+    let lane = |want: usize| col::ints(t.iter().zip(&vals).filter(|(t, _)| **t == want).map(|(_, v)| *v).collect());
+    (rs, col::sum(t.clone(), vec![lane(0), lane(1)]))
 }
 
 /// a column of one row holding `inner` as a list.
-fn one_row(rows: usize, inner: Value) -> Value {
-    Value::list(Bounds::offsets(vec![rows]), inner)
+fn one_row(rows: usize, inner: col::Root) -> col::Root {
+    col::list(vec![rows], inner)
 }
 
 /// `Vec<Vec<i64>>` rows of random length `0..=max`, and the same rows as a corgi list column.
-fn lists(rows: usize, max: i64, rng: &mut Rng) -> (Vec<Vec<i64>>, Value) {
+fn lists(rows: usize, max: i64, rng: &mut Rng) -> (Vec<Vec<i64>>, col::Root) {
     let ls: Vec<Vec<i64>> = (0..rows)
         .map(|_| {
             let l = rng.next() % (max + 1);
@@ -99,7 +102,7 @@ fn lists(rows: usize, max: i64, rng: &mut Rng) -> (Vec<Vec<i64>>, Value) {
         flat.extend_from_slice(l);
         ends.push(flat.len());
     }
-    (ls, Value::list(Bounds::offsets(ends), Value::i64(flat)))
+    (ls, col::list(ends, col::ints(flat)))
 }
 
 fn report(case: &str, rows: usize, param: &str, rust: f64, corgi: f64, what: &str) {
@@ -161,7 +164,7 @@ fn shapes(rows: usize) {
             }
         }
     }
-    let input = Value::sum(t, vec![Value::f64(r), Value::prod(vec![Value::f64(w), Value::f64(h)])]);
+    let input = col::sum(t, vec![col::floats(r), col::prod(vec![col::floats(w), col::floats(h)])]);
     let p = corgi("input match (0 (r -> ((r, r) mul, 3.14159) mul), 1 ((w, h) -> (w, h) mul))");
     let rt = best(rows, || {
         black_box(black_box(&shapes).iter().map(|s| match *s { Shape::Circle(r) => r * r * 3.14159, Shape::Rect(w, h) => w * h }).collect::<Vec<f64>>());
@@ -191,8 +194,8 @@ fn field_sum(rows: usize) {
     let data: Vec<Row> = (0..rows)
         .map(|_| Row { _a: rng.next(), _b: rng.next(), c: rng.next() % 1000, _d: rng.next(), _e: rng.next(), _f: rng.next(), _g: rng.next(), _h: rng.next() })
         .collect();
-    let cols: Vec<Value> = (0..8).map(|k| Value::i64(data.iter().map(|r| if k == 2 { r.c } else { r._a }).collect())).collect();
-    let input = one_row(rows, Value::prod(cols));
+    let cols: Vec<col::Root> = (0..8).map(|k| col::ints(data.iter().map(|r| if k == 2 { r.c } else { r._a }).collect())).collect();
+    let input = one_row(rows, col::prod(cols));
     let p = corgi("input map (r -> r.2) fold_add");
     let r = best(rows, || {
         black_box(black_box(&data).iter().map(|r| r.c).sum::<i64>());
@@ -212,8 +215,8 @@ fn sum_wide(rows: usize, pct: i64, param: &str) {
     let t = tags(rows, pct, &mut rng);
     let msgs: Vec<Msg> = t.iter().map(|&t| if t == 0 { Msg::Small(rng.next() % 1000) } else { Msg::Big([rng.next(); 7]) }).collect();
     let small: Vec<i64> = msgs.iter().filter_map(|m| if let Msg::Small(x) = m { Some(*x) } else { None }).collect();
-    let big: Vec<Value> = (0..7).map(|k| Value::i64(msgs.iter().filter_map(|m| if let Msg::Big(a) = m { Some(a[k]) } else { None }).collect())).collect();
-    let input = Value::sum(t, vec![Value::i64(small), Value::prod(big)]);
+    let big: Vec<col::Root> = (0..7).map(|k| col::ints(msgs.iter().filter_map(|m| if let Msg::Big(a) = m { Some(a[k]) } else { None }).collect())).collect();
+    let input = col::sum(t, vec![col::ints(small), col::prod(big)]);
     let p = corgi("input map_variant 0 (x -> (x, 1) add)");
     let mut v = msgs.clone();
     let r = best(rows, || {
@@ -274,7 +277,7 @@ fn sort_results(rows: usize) {
 fn distinct_pairs(rows: usize) {
     let mut rng = Rng(0x5eed);
     let pairs: Vec<(i64, i64)> = (0..rows).map(|_| (rng.next() % 1000, rng.next() % 1000)).collect();
-    let input = one_row(rows, Value::prod(vec![Value::i64(pairs.iter().map(|p| p.0).collect()), Value::i64(pairs.iter().map(|p| p.1).collect())]));
+    let input = one_row(rows, col::prod(vec![col::ints(pairs.iter().map(|p| p.0).collect()), col::ints(pairs.iter().map(|p| p.1).collect())]));
     let p = corgi("input dedup len");
     let r = best(rows, || {
         black_box(black_box(&pairs).iter().collect::<std::collections::HashSet<_>>().len());
@@ -290,7 +293,7 @@ fn find(rows: usize, sorted: bool, param: &str) {
     if sorted {
         needles.sort_unstable();
     }
-    let input = Value::prod(vec![one_row(needles.len(), Value::i64(needles.clone())), one_row(rows, Value::i64(hay.clone()))]);
+    let input = col::prod(vec![one_row(needles.len(), col::ints(needles.clone())), one_row(rows, col::ints(hay.clone()))]);
     let p = corgi("let (n, h) = input in (n, h) find");
     let n = needles.len();
     let r = best(n, || {
@@ -303,7 +306,7 @@ fn find(rows: usize, sorted: bool, param: &str) {
 /// ns per run of a chain of `k` in-place adds on a one-element column: the per-run and per-op
 /// cost a small batch pays. No Rust side; this is a guard, not a comparison.
 fn dispatch() {
-    let input = Value::i64(vec![1]);
+    let input = col::ints(vec![1]);
     let mut line = String::from("dispatch       k ops   ns per run:");
     for k in [1usize, 2, 4, 8, 16, 32] {
         let mut src = String::from("let x = input in ");

@@ -1,7 +1,7 @@
 //! Levenshtein edit distance between two byte strings.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::Value;
 
 fn reference(a: &[u8], b: &[u8]) -> i64 {
     let mut prev: Vec<i64> = (0..=b.len() as i64).collect();
@@ -24,11 +24,11 @@ pub fn run(cfg: &Cfg) {
             (rng.string(n1, b"abcd"), rng.string(n2, b"abcd"))
         })
         .collect();
-    let input = Value::prod(vec![
+    let input = col::prod(vec![
         bytes_col(&pairs.iter().map(|p| &p.0).collect::<Vec<_>>()),
         bytes_col(&pairs.iter().map(|p| &p.1).collect::<Vec<_>>()),
     ]);
-    let expected = Value::i64(pairs.iter().map(|(a, b)| reference(a, b)).collect());
+    let expected = col::ints(pairs.iter().map(|(a, b)| reference(a, b)).collect());
     let rust = || pairs.iter().map(|(a, b)| reference(a, b)).collect::<Vec<i64>>();
     run_case(cfg, "levenshtein", "two strings of 0-15 bytes over 4 letters", include_str!("../../algorithms/levenshtein.col"), input, expected, rust);
 }

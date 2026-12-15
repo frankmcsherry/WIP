@@ -4,15 +4,18 @@
 //! The round-trip law `weave(unweave x) = x` was corpus program 33; it moves here now that `weave`
 //! is off the surface and can no longer be written as a `.col`.
 
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
 use corgi::Op::*;
-use corgi::{eval_graph, Builder, NumOp, Value};
+use corgi::{eval_graph, Builder, NumOp};
 
 #[test]
 fn weave_unweaves_round_trip() {
     // a heterogeneous sum column in one list row: tags [0,1,0,1], lane 0 and lane 1 each Int.
     let inner =
-        Value::sum(vec![0, 1, 0, 1], vec![Value::i64(vec![10, 30]), Value::i64(vec![20, 40])]);
-    let x = Value::list(vec![4].into(), inner);
+        col::sum(vec![0, 1, 0, 1], vec![col::ints(vec![10, 30]), col::ints(vec![20, 40])]);
+    let x = col::list(vec![4], inner);
 
     // Input -> Unweave -> Weave reconstructs the input exactly (the List⊗Sum iso, kernel side).
     let mut b = Builder::<NumOp>::default();
@@ -28,17 +31,17 @@ fn weave_unweaves_round_trip() {
 /// tags held as bytes do.
 #[test]
 fn weave_reads_tags_at_any_storage() {
-    let weave = |tags: Value| {
-        let lane = |xs: Vec<i64>| Value::list(vec![2].into(), Value::i64(xs));
+    let weave = |tags: col::Root| {
+        let lane = |xs: Vec<i64>| col::list(vec![2], col::ints(xs));
         let mut b = Builder::<NumOp>::default();
         let i = b.input();
         let w = b.add(Weave, vec![i]);
         let g = b.finish(w);
-        eval_graph(&g, Value::prod(vec![Value::list(vec![4].into(), tags), lane(vec![10, 30]), lane(vec![20, 40])]))
+        eval_graph(&g, col::prod(vec![col::list(vec![4], tags), lane(vec![10, 30]), lane(vec![20, 40])]))
     };
-    let expect = Value::list(vec![4].into(), Value::sum(vec![0, 1, 0, 1], vec![Value::i64(vec![10, 30]), Value::i64(vec![20, 40])]));
-    assert_eq!(weave(Value::u8(vec![0, 1, 0, 1])), expect);
-    assert_eq!(weave(Value::i64(vec![0, 1, 0, 1])), expect);
+    let expect = col::list(vec![4], col::sum(vec![0, 1, 0, 1], vec![col::ints(vec![10, 30]), col::ints(vec![20, 40])]));
+    assert_eq!(weave(col::bytes(vec![0, 1, 0, 1])), expect);
+    assert_eq!(weave(col::ints(vec![0, 1, 0, 1])), expect);
 }
 
 /// The stride fast path in the indexed sort's `List` arm must produce the SAME sort as the general structural
@@ -47,15 +50,12 @@ fn weave_reads_tags_at_any_storage() {
 /// sort each, and require identical results. A silent wrong-order regression fails here.
 #[test]
 fn stride_sort_matches_offsets() {
-    use corgi::Bounds;
     let (n, k) = (500usize, 8usize);
     let bytes: Vec<u8> = (0..n * k).map(|i| i.wrapping_mul(37).wrapping_add(11) as u8).collect();
     // one outer row of `n` width-`k` records; only the inner bounds representation differs.
-    let one_row = |inner: Bounds| {
-        Value::list(vec![n].into(), Value::list(inner, Value::u8(bytes.clone())))
-    };
-    let strided = one_row(Bounds::uniform_rows(k, n));
-    let offsets = one_row(Bounds::offsets((1..=n).map(|r| r * k).collect()));
+    let values = col::bytes(bytes);
+    let strided = col::list(vec![n], col::stride(k, n, values.clone()));
+    let offsets = col::list(vec![n], col::list((1..=n).map(|r| r * k).collect(), values));
 
     let g = corgi::parse_ml("input sort").unwrap();
 
@@ -77,13 +77,13 @@ fn raw_zip_and_chunk_are_total() {
         let o = b.add(op, vec![i]);
         b.finish(o)
     };
-    let a = Value::list(vec![2, 5].into(), Value::i64(vec![1, 2, 3, 4, 5]));
-    let b = Value::list(vec![1, 4].into(), Value::i64(vec![10, 20, 30, 40]));
-    let zipped = eval_graph(&one(Zip), Value::prod(vec![a, b]));
-    let expect = Value::list(vec![1, 4].into(), Value::prod(vec![Value::i64(vec![1, 3, 4, 5]), Value::i64(vec![10, 20, 30, 40])]));
+    let a = col::list(vec![2, 5], col::ints(vec![1, 2, 3, 4, 5]));
+    let b = col::list(vec![1, 4], col::ints(vec![10, 20, 30, 40]));
+    let zipped = eval_graph(&one(Zip), col::prod(vec![a, b]));
+    let expect = col::list(vec![1, 4], col::prod(vec![col::ints(vec![1, 3, 4, 5]), col::ints(vec![10, 20, 30, 40])]));
     assert_eq!(zipped, expect);
-    let rows = Value::list(vec![5, 9].into(), Value::i64((0..9).collect()));
+    let rows = col::list(vec![5, 9], col::ints((0..9).collect()));
     let chunked = eval_graph(&one(Chunk(2)), rows);
-    let expect = Value::list(vec![2, 4].into(), Value::list(corgi::Bounds::uniform_rows(2, 4), Value::i64(vec![0, 1, 2, 3, 5, 6, 7, 8])));
+    let expect = col::list(vec![2, 4], col::stride(2, 4, col::ints(vec![0, 1, 2, 3, 5, 6, 7, 8])));
     assert_eq!(chunked, expect);
 }

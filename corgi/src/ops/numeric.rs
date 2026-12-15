@@ -16,7 +16,7 @@ use super::cmp::CmpOp;
 use super::core::Op;
 use super::text::TextOp;
 use crate::graph::{Graph, OpLike};
-use crate::value::Scalar;
+use crate::Scalar;
 
 /// the named monoid reductions — `List<Int> -> Int` or `List<Float> -> Float` per row, each a
 /// one-pass horizontal fold (the fast paths a general `fold` over the same monoid would be ~20x

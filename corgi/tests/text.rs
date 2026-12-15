@@ -2,25 +2,28 @@
 //! adjacent delimiters, overflow — since `Split` and `ParseInt` claim totality over every
 //! well-typed input, not over the happy corpus.
 
-use corgi::{shape_of_value, show, Program, Shape, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{show, Program, Shape};
 
-fn run(src: &str, arg: &Value) -> String {
+fn run(src: &str, arg: &col::Root) -> String {
     let p = Program::compile_ml(src).expect("parse error");
     let out = p.run(arg.clone());
-    let inferred = p.shape(&shape_of_value(arg)).expect("type error");
-    assert_eq!(inferred, shape_of_value(&out), "typer disagrees with evaluator");
+    let inferred = p.shape(&arg.root().shape()).expect("type error");
+    assert_eq!(inferred, out.root().shape(), "typer disagrees with evaluator");
     show(&out)
 }
 
 /// a column of strings: one row of bytes per `&str`.
-fn strings(rows: &[&str]) -> Value {
+fn strings(rows: &[&str]) -> col::Root {
     let mut ends = Vec::new();
     let mut bytes = Vec::new();
     for r in rows {
         bytes.extend_from_slice(r.as_bytes());
         ends.push(bytes.len());
     }
-    Value::list(ends.into(), Value::u8(bytes))
+    col::list(ends, col::bytes(bytes))
 }
 
 #[test]

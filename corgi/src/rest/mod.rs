@@ -8,6 +8,8 @@ mod format;
 mod heap;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod storage_tests;
 
 /// Resource ceilings for one frame. Rows count all nodes, including virtual lanes.
 /// Loaded bytes cover the retained frame, directory and derived or copied data.
@@ -89,13 +91,31 @@ pub use heap::write;
 mod field;
 pub use field::Field;
 
-pub(crate) type Literal = std::sync::Arc<ValidatedValue<'static>>;
+pub(crate) type Root = std::sync::Arc<ValidatedValue<'static>>;
 
-/// Compiler-owned values have already been constructed in memory.
-pub(crate) fn literal(h: &mut crate::Heap, v: crate::Handle) -> Result<Literal> {
+/// Publish a locally constructed root, consuming the handle even on error.
+pub(crate) fn publish(h: &mut crate::Heap, v: crate::Handle) -> Result<Root> {
     let limits = Limits { input_bytes: usize::MAX, nodes: usize::MAX, rows: usize::MAX,
         loaded_bytes: usize::MAX, depth: 128 };
     let words = write(h, &v, limits);
     h.release(v);
     Ok(std::sync::Arc::new(ValidatedValue::from_words(words?, limits)?))
+}
+
+/// Human-readable rendering used by tests and demos.
+pub fn show(v: &ValidatedValue) -> String {
+    use crate::Shape;
+    fn render(v: Field, s: &Shape) -> String {
+        let children = |fs: &[Shape]| fs.iter().enumerate()
+            .map(|(i, s)| render(v.child(i).unwrap(), s)).collect::<Vec<_>>().join(", ");
+        match s {
+            Shape::Int => format!("{:?}", v.integers()),
+            Shape::Float => format!("{:?}", v.floats()),
+            Shape::Unit => format!("()x{}", v.len()),
+            Shape::Prod(fs) => format!("({})", children(fs)),
+            Shape::Sum(fs) => format!("Sum tags={:?} [{}]", v.tags(), children(fs)),
+            Shape::List(s) => format!("List ends={:?} <{}>", v.ends(), render(v.child(0).unwrap(), s)),
+        }
+    }
+    render(v.root(), &v.root().shape())
 }

@@ -8,8 +8,6 @@
 //! whole sum it builds and the merge ops (`Unwrap`, `Select`, `Find`'s two lists) simply
 //! require equality. Lengths/strata are a separate pass.
 
-use crate::value::Value;
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Shape {
@@ -24,19 +22,6 @@ pub enum Shape {
 /// the note on a shape error whose operand is a one-field tuple of what was wanted: the trap of
 /// writing `(e)` for `e`, as parentheses build a tuple wherever they appear.
 pub(crate) const ONE_FIELD: &str = " (a one-field tuple: parentheses build a tuple, so `(e)` is not `e`)";
-
-/// the structural shape of a concrete value.
-// Transitional Value entry point, removed in PR 3.
-pub fn shape_of_value(v: &Value) -> Shape {
-    match v.view() {
-        crate::View::Int => Shape::Int,
-        crate::View::Float => Shape::Float,
-        crate::View::Prod(cols) => Shape::Prod(cols.iter().map(shape_of_value).collect()),
-        crate::View::Sum(_, variants) => Shape::Sum(variants.iter().map(shape_of_value).collect()),
-        crate::View::List(_, vals) => Shape::List(Box::new(shape_of_value(vals))),
-        crate::View::Unit => Shape::Unit,
-    }
-}
 
 impl std::fmt::Display for Shape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

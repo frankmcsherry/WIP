@@ -254,7 +254,7 @@ pub(crate) fn rewrite_demand(
                         let mut h = crate::Heap::new();
                         let v = value.import(&mut h);
                         let out = h.project(need, v)?;
-                        let lit = crate::rest::literal(&mut h, out)?;
+                        let lit = crate::rest::publish(&mut h, out)?;
                         (b.add(Op::Lit(lit), vec![root]), need.clone())
                     }
                     NumOp::Core(Op::Enlist) => {

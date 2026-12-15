@@ -1,5 +1,7 @@
 //! Hash rows by their logical contents across storage widths.
 
+#[cfg(test)]
+use crate::columns as col;
 use crate::flat::col::{key, ColRef};
 use crate::flat::heap::{Heap, NodeKind, NONE};
 use super::foldhash;
@@ -110,22 +112,21 @@ fn combine(acc: u64, x: u64) -> u64 { (acc ^ mix64(x)).wrapping_mul(K) }
 /// Regression examples for this implementation. Refresh them if the hash changes.
 #[test]
 fn row_hash_examples() {
-    use crate::{Bounds, Value};
-    fn hashes(v: Value) -> Vec<i64> {
+    fn hashes(v: col::Root) -> Vec<i64> {
         let mut h = Heap::new();
-        let x = crate::flat::bridge::view(&mut h, &v);
+        let x = v.import(&mut h);
         let out = h.hash_rows(x);
         h.ints(&out).into_owned()
     }
-    let list = |xs: Value| Value::list(Bounds::uniform_rows(xs.len(), 1), xs);
-    assert_eq!(hashes(Value::i64(vec![0, 1, 2])), [0, 6238072747940578789, -2606959012126976886]);
-    assert_eq!(hashes(list(Value::i64(vec![-1, 256]))), [-5193106994115025428]);
+    let list = |xs: col::Root| col::stride(xs.len(), 1, xs);
+    assert_eq!(hashes(col::ints(vec![0, 1, 2])), [0, 6238072747940578789, -2606959012126976886]);
+    assert_eq!(hashes(list(col::ints(vec![-1, 256]))), [-5193106994115025428]);
     for (bytes, expected) in [
         (vec![], 3531106307585754724),
         (b"a".to_vec(), -7312222324543573766),
         (b"abcdefgh".to_vec(), -6315088062626254325),
         ((0..=255).collect(), 4077148437932887628),
     ] {
-        assert_eq!(hashes(list(Value::u8(bytes))), [expected]);
+        assert_eq!(hashes(list(col::bytes(bytes))), [expected]);
     }
 }
