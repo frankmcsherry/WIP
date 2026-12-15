@@ -101,7 +101,7 @@ use super::{resolve, retired, takes_num};
 use crate::graph::{Builder, Graph, Node, NodeKind};
 use crate::ops::{CmpOp, NumOp, Op, Pattern, Pred};
 use crate::shape::Shape;
-use crate::{Heap, Handle, Scalar, rest::{Literal, literal}};
+use crate::{Heap, Handle, Scalar, rest::{Root, publish}};
 use std::collections::HashMap;
 
 // ----- tokens ------------------------------------------------------------
@@ -334,7 +334,7 @@ enum Const {
 
 enum E {
     Var(String, String), // the name, and its source position for errors
-    Lit(Literal),          // a typed constant or a string, filled to the length of its scope's input
+    Lit(Root),          // a typed constant or a string, filled to the length of its scope's input
     Tuple(Vec<E>),
     Let(Pat, Box<E>, Box<E>),
     Pipe(Box<E>, Apply),
@@ -968,7 +968,7 @@ impl<'a> P<'a> {
                 let n = bytes.len();
                 let data = h.u8(bytes);
                 let list = h.list_stride(n, 1, data)?;
-                Ok(E::Lit(literal(&mut h, list)?))
+                Ok(E::Lit(publish(&mut h, list)?))
             }
             Some(&Tok::Num(n)) => {
                 self.bump();
@@ -984,7 +984,7 @@ impl<'a> P<'a> {
                 })?;
                 let mut h = Heap::new();
                 let v = column(&mut h, &[&list], &shape);
-                Ok(E::Lit(literal(&mut h, v)?))
+                Ok(E::Lit(publish(&mut h, v)?))
             }
             other => Err(format!("expected an expression, found {other:?}")),
         }
@@ -1131,14 +1131,14 @@ impl Const {
     }
 }
 
-fn scalar(x: Scalar) -> Literal {
+fn scalar(x: Scalar) -> Root {
     let mut h = Heap::new();
     let v = match x {
         Scalar::Int(n) if u8::try_from(n).is_ok() => h.u8(vec![n as u8]),
         Scalar::Int(n) => h.i64(vec![n]),
         Scalar::Float(k) => h.f64(vec![crate::flat::col::f64_of_key(k)]),
     };
-    literal(&mut h, v).expect("one scalar fits the literal format")
+    publish(&mut h, v).expect("one scalar fits the literal format")
 }
 
 /// Store fitting integer columns as bytes, so [97, 98] and "ab" agree.

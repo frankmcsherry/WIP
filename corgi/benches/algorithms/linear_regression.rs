@@ -1,7 +1,7 @@
 //! Least-squares slope and intercept of each row's points, in `f64`.
 
+use crate::columns as col;
 use crate::common::{run_case, Cfg, Rng};
-use corgi::Value;
 
 fn fit(pts: &[(f64, f64)]) -> (f64, f64) {
     if pts.is_empty() {
@@ -38,11 +38,11 @@ pub fn run(cfg: &Cfg) {
         }
         ends.push(xs.len());
     }
-    let input = Value::list(ends.into(), Value::prod(vec![Value::f64(xs), Value::f64(ys)]));
+    let input = col::list(ends, col::prod(vec![col::floats(xs), col::floats(ys)]));
     let out: Vec<(f64, f64)> = rows.iter().map(|r| fit(r)).collect();
-    let expected = Value::prod(vec![
-        Value::f64(out.iter().map(|o| o.0).collect()),
-        Value::f64(out.iter().map(|o| o.1).collect()),
+    let expected = col::prod(vec![
+        col::floats(out.iter().map(|o| o.0).collect()),
+        col::floats(out.iter().map(|o| o.1).collect()),
     ]);
     let rust = || rows.iter().map(|r| fit(r)).collect::<Vec<_>>();
     run_case(cfg, "linear_regression", "0-32 points, float", include_str!("../../algorithms/linear_regression.col"), input.clone(), expected.clone(), rust);

@@ -1,6 +1,7 @@
+use crate::columns as col;
 use super::*;
 use crate::ops::NumOp;
-use crate::{eval_graph, shape_of, Builder, Value};
+use crate::{eval_graph, shape_of, Builder};
 
 /// `repeat(x, k) -> [(x, i) for i in 0..k]`: a one-to-many kernel.
 struct Repeat { input: Shape, output: Shape }
@@ -46,12 +47,11 @@ fn a_host_kernel_types_runs_and_checks() {
     assert_eq!(shape_of(&g, &input_shape).unwrap(), Shape::List(Box::new(Shape::Prod(vec![p.clone(), p.clone()]))));
     // A mismatched input is a type error.
     assert!(shape_of(&g, &p).is_err());
-    let v = eval_graph(&g, Value::prod(vec![Value::i64(vec![7, 9]), Value::i64(vec![2, 0])]));
-    let (bounds, vals) = v.into_list("test").unwrap();
-    assert_eq!(bounds.to_vec(), vec![2, 2]);
-    let cols = vals.into_prod("test").unwrap();
-    assert_eq!(&*cols[0].as_i64("t").unwrap(), &[7, 7]);
-    assert_eq!(&*cols[1].as_i64("t").unwrap(), &[0, 1]);
+    let v = eval_graph(&g, col::prod(vec![col::ints(vec![7, 9]), col::ints(vec![2, 0])]));
+    assert_eq!(&*v.root().ends(), &[2, 2]);
+    let cols = v.root().child(0).unwrap();
+    assert_eq!(&*cols.child(0).unwrap().integers(), &[7, 7]);
+    assert_eq!(&*cols.child(1).unwrap().integers(), &[0, 1]);
 }
 
 /// Input or output shapes holding an empty product, at any depth, are type errors at typing time.

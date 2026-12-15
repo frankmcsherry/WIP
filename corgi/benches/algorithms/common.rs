@@ -1,6 +1,7 @@
 //! What every algorithm case shares: random inputs, column builders, timing, and the report line.
 
-use corgi::{dce, immediates, parse_ml, Graph, NumOp, Program, Value};
+use crate::columns as col;
+use corgi::{dce, immediates, parse_ml, Graph, NumOp, Program};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -55,23 +56,23 @@ impl Rng {
 }
 
 /// a text column, one row per string: a `List<Int>` of its bytes, held as bytes.
-pub fn bytes_col<B: AsRef<[u8]>>(rows: &[B]) -> Value {
-    list_col(rows, |xs| Value::u8(xs.iter().flat_map(|r| r.as_ref().iter().copied()).collect()))
+pub fn bytes_col<B: AsRef<[u8]>>(rows: &[B]) -> col::Root {
+    list_col(rows, |xs| col::bytes(xs.iter().flat_map(|r| r.as_ref().iter().copied()).collect()))
 }
 
 /// a `List<Int>` column.
-pub fn int_lists<B: AsRef<[i64]>>(rows: &[B]) -> Value {
-    list_col(rows, |xs| Value::i64(xs.iter().flat_map(|r| r.as_ref().iter().copied()).collect()))
+pub fn int_lists<B: AsRef<[i64]>>(rows: &[B]) -> col::Root {
+    list_col(rows, |xs| col::ints(xs.iter().flat_map(|r| r.as_ref().iter().copied()).collect()))
 }
 
-fn list_col<B, T: AsRef<[B]>>(rows: &[T], values: impl FnOnce(&[T]) -> Value) -> Value {
+fn list_col<B, T: AsRef<[B]>>(rows: &[T], values: impl FnOnce(&[T]) -> col::Root) -> col::Root {
     let mut ends = Vec::with_capacity(rows.len());
     let mut end = 0;
     for r in rows {
         end += r.as_ref().len();
         ends.push(end);
     }
-    Value::list(ends.into(), values(rows))
+    col::list(ends, values(rows))
 }
 
 /// the graph a `Program` runs for `src`: constants as immediates, dead nodes dropped.
@@ -96,7 +97,7 @@ pub fn best(mut f: impl FnMut()) -> Duration {
 /// run one case: compile, check corgi's output against the reference's, then (unless `check`)
 /// time both and print one line. `expected` is the reference's output as a corgi value; `rust`
 /// recomputes it in plain Rust for timing.
-pub fn run_case<R>(cfg: &Cfg, name: &str, what: &str, src: &str, input: Value, expected: Value, mut rust: impl FnMut() -> R) {
+pub fn run_case<R>(cfg: &Cfg, name: &str, what: &str, src: &str, input: col::Root, expected: col::Root, mut rust: impl FnMut() -> R) {
     if !cfg.names.is_empty() && !cfg.names.iter().any(|n| name.contains(n.as_str())) {
         return;
     }

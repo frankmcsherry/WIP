@@ -8,6 +8,8 @@
 //! graph; `--profile` prints time per op; `--optimize` runs `corgi::optimize` on each program first;
 //! `--scale K` makes the lists of numbers K times longer in K times fewer rows.
 
+#[path = "../../support/columns.rs"]
+pub mod columns;
 mod common;
 mod common_data;
 

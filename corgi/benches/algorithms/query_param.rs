@@ -1,7 +1,7 @@
 //! Look up a parameter in a URL query string.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::Value;
 
 fn reference(q: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     for p in q.split(|&c| c == b'&') {
@@ -39,8 +39,8 @@ pub fn run(cfg: &Cfg) {
     let tags = found.iter().map(|f| f.is_none() as usize).collect();
     let values: Vec<&Vec<u8>> = found.iter().flatten().collect();
     let missing = found.iter().filter(|f| f.is_none()).count();
-    let expected = Value::sum(tags, vec![bytes_col(&values), Value::unit(missing)]);
-    let input = Value::prod(vec![
+    let expected = col::sum(tags, vec![bytes_col(&values), col::unit(missing)]);
+    let input = col::prod(vec![
         bytes_col(&rows.iter().map(|r| &r.0).collect::<Vec<_>>()),
         bytes_col(&rows.iter().map(|r| &r.1).collect::<Vec<_>>()),
     ]);

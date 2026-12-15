@@ -61,12 +61,11 @@ impl Demand {
     /// Compact a value at this request, using its original field positions.
     /// Unread product fields are dropped; list bounds and sum tags
     /// are retained. A shape mismatch is an error.
-    // Transitional Value entry point, removed in PR 3.
-    pub fn project(&self, value: crate::Value) -> Result<crate::Value, String> {
+    pub fn project(&self, value: crate::rest::Root) -> Result<crate::rest::Root, String> {
         let mut h = crate::Heap::new();
-        let v = crate::flat::bridge::view(&mut h, &value);
+        let v = value.import(&mut h);
         let out = h.project(self, v)?;
-        Ok(crate::flat::bridge::into_corgi(h, &value, out))
+        crate::rest::publish(&mut h, out).map_err(String::from)
     }
 
     /// Normalize equivalent identity requests without changing product presence.

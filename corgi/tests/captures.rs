@@ -1,15 +1,18 @@
 //! Shared rows inside an evaluation. Flat routes a captured or gathered list rather than copying
 //! it, and reads through the route; these tests pin that the answers are those of the copies.
 
-use corgi::{eval_graph, parse_ml, show, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{eval_graph, parse_ml, show};
 
-fn run(src: &str, input: Value) -> Value {
+fn run(src: &str, input: col::Root) -> col::Root {
     let g = parse_ml(src).unwrap_or_else(|e| panic!("parse {src:?}: {e}"));
     eval_graph(&g, input)
 }
 
-fn seed(n: i64) -> Value {
-    Value::i64(vec![n])
+fn seed(n: i64) -> col::Root {
+    col::ints(vec![n])
 }
 
 /// a list captured as the context of every element answers as gathering from the list.
@@ -33,13 +36,13 @@ fn cap_list_of_a_list_agrees_with_gather() {
 /// read.
 #[test]
 fn a_miss_survives_gathering_lists_twice() {
-    let at = |n: i64| Value::list(vec![1].into(), Value::i64(vec![n]));
+    let at = |n: i64| col::list(vec![1], col::ints(vec![n]));
     // one row holding the lists [7] and [9]
-    let h = Value::list(vec![2].into(), Value::list(vec![1, 2].into(), Value::i64(vec![7, 9])));
-    let input = Value::prod(vec![at(1), at(1), h]);
+    let h = col::list(vec![2], col::list(vec![1, 2], col::ints(vec![7, 9])));
+    let input = col::prod(vec![at(1), at(1), h]);
     let routed = run("let (p, q, h) = input in (q, (p, h) gather) gather", input.clone());
     let copied = run("let (p, q, h) = input in (q, (p, h) gather clone) gather", input);
-    let empty = Value::list(vec![1].into(), Value::list(vec![0].into(), Value::i64(vec![])));
+    let empty = col::list(vec![1], col::list(vec![0], col::ints(vec![])));
     assert_eq!(routed, copied);
     assert_eq!(routed, empty);
 }

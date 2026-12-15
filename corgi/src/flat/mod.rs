@@ -8,8 +8,7 @@
 //! - [`kernels`]: the ops, one file per family.
 //! - [`eval`]: programs of ops, and the evaluator that runs them.
 //! - `inspect` provides plain vectors and text for tests.
-//! - [`bridge`]: corgi graphs and values into the flat engine, and flat values back as corgi
-//!   values.
+//! - [`bridge`]: logical shapes and graph translation.
 
 // `with_int_slice` compiles one loop per storage, reading each element through `i64::from`; for
 // the `i64` storage that conversion is the identity, which is what the loop is written to allow.
@@ -21,22 +20,12 @@ pub mod kernels;
 pub mod eval;
 #[cfg(test)]
 mod inspect;
-pub use crate::value::bridge;
+pub mod bridge;
 
 #[cfg(test)]
 mod tests;
 
-use crate::{Graph, NumOp, Shape, Value};
-
-/// Run `g` on `arg` with the flat evaluator: `arg`'s columns borrowed into an arena, the result
-/// read back out as a `Value`. The `Err` is a shape error.
-// Transitional Value entry point, removed in PR 3.
-pub(crate) fn run(g: &Graph<NumOp>, arg: &Value) -> Result<Value, String> {
-    let mut h = heap::Heap::new();
-    let x = bridge::view(&mut h, arg);
-    let out = h.eval(g, x)?;
-    Ok(bridge::into_corgi(h, arg, out))
-}
+use crate::{Graph, NumOp, Shape};
 
 /// The output shape of `g` on input of shape `input`, by running it on zero rows.
 pub(crate) fn shape(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
@@ -44,6 +33,3 @@ pub(crate) fn shape(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
     let out = eval::Eval::default().shape_of(p, &bridge::flat_shape(input)).map_err(|e| e.0)?;
     Ok(bridge::corgi_shape(&out))
 }
-
-#[cfg(test)]
-mod readout;

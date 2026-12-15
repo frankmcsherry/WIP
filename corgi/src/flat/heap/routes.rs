@@ -22,8 +22,10 @@ impl<'a> Heap<'a> {
 
     /// [`Heap::flat`] at every node of `v`, so that no route remains anywhere in it: for reading out
     /// columns as plain slices at any depth.
+    #[cfg(test)]
     pub(crate) fn flat_all(&mut self, v: &V) { self.flat_all_node(v.0) }
 
+    #[cfg(test)]
     fn flat_all_node(&mut self, n: usize) {
         self.flat_node(n);
         match self.hdrs[n].kind {

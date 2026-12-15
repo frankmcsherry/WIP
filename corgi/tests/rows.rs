@@ -1,6 +1,9 @@
-use corgi::{rows::*, Run, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{rows::*, Run};
 
-fn ints(xs: &[i64]) -> Value { Value::i64(xs.to_vec()) }
+fn ints(xs: &[i64]) -> col::Root { col::ints(xs.to_vec()) }
 
 #[test]
 fn stable_sort_starts_a_run_at_a_segment_boundary_even_on_a_tie() {
@@ -22,7 +25,7 @@ fn sorted_runs_and_column_operations() {
     assert_eq!(gather_lanes(&[Some(&a), None, Some(&b)], &[2, 0, 2], &[1, 3, 3]), ints(&[2, 4, 3]));
     assert_eq!(gather(&a, &[3, 1, 1]), ints(&[4, 1, 1]));
     assert_eq!(equal_idx(&a, &b, &[2, 1, 3], &[1, 2, 3]), [0, 1, 1]);
-    assert_eq!(hashes, hash(&Value::u8(vec![1, 1, 2, 4])));
+    assert_eq!(hashes, hash(&col::bytes(vec![1, 1, 2, 4])));
 }
 
 #[test]

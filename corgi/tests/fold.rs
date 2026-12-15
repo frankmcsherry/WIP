@@ -4,7 +4,10 @@
 //! already longest-first, ragged, one row much longer than the rest) and whatever the state's shape
 //! (a leaf, a tuple, a list, a sum, a sum of lists, references, and unit).
 
-use corgi::{eval_graph, parse_ml, Bounds, Builder, Graph, NumOp, Op, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{eval_graph, parse_ml, Builder, Graph, NumOp, Op, Partition};
 
 use corgi::rows::{gather, gather_lanes};
 
@@ -23,7 +26,7 @@ fn ends(lens: &[usize]) -> Vec<usize> {
 }
 
 /// the row-length patterns, each as the list's bounds.
-fn patterns(next: &mut impl FnMut() -> u64) -> Vec<(&'static str, Bounds)> {
+fn patterns(next: &mut impl FnMut() -> u64) -> Vec<(&'static str, Partition)> {
     let mut lens = |n: usize, lo: u64, hi: u64| -> Vec<usize> { (0..n).map(|_| (lo + next() % (hi - lo)) as usize).collect() };
     let ragged = lens(40, 0, 9);
     let full = lens(25, 1, 9);
@@ -31,23 +34,22 @@ fn patterns(next: &mut impl FnMut() -> u64) -> Vec<(&'static str, Bounds)> {
     descending.sort_by(|a, b| b.cmp(a));
     let one = lens(1, 0, 12);
     vec![
-        ("no rows", Bounds::offsets(vec![])),
-        ("all empty", Bounds::offsets(vec![0; 5])),
-        ("all empty, stride", Bounds::uniform_rows(0, 4)),
-        ("one row", Bounds::offsets(ends(&one))),
-        ("one row, long", Bounds::offsets(vec![37])),
-        ("uniform, offsets", Bounds::offsets(ends(&[4; 7]))),
-        ("uniform, stride", Bounds::uniform_rows(4, 7)),
-        ("one each, offsets", Bounds::offsets(ends(&[1; 9]))),
-        ("one each, stride", Bounds::uniform_rows(1, 9)),
-        ("longest first", Bounds::offsets(ends(&descending))),
-        ("longest first, then empty rows", Bounds::offsets(ends(&[5, 3, 3, 1, 0, 0]))),
-        ("uniform, then empty rows", Bounds::offsets(ends(&[4, 4, 4, 0, 0]))),
-        ("shortest first", Bounds::offsets(ends(&(0..9).collect::<Vec<_>>()))),
-        ("ragged", Bounds::offsets(ends(&ragged))),
-        ("ragged, compacted", ends(&ragged).into()),
-        ("ragged, no empty rows", Bounds::offsets(ends(&full))),
-        ("one long row among short", Bounds::offsets(ends(&[2, 0, 30, 1, 3]))),
+        ("no rows", Partition::Ends(vec![])),
+        ("all empty", Partition::Ends(vec![0; 5])),
+        ("all empty, stride", Partition::Stride(0, 4)),
+        ("one row", Partition::Ends(ends(&one))),
+        ("one row, long", Partition::Ends(vec![37])),
+        ("uniform, offsets", Partition::Ends(ends(&[4; 7]))),
+        ("uniform, stride", Partition::Stride(4, 7)),
+        ("one each, offsets", Partition::Ends(ends(&[1; 9]))),
+        ("one each, stride", Partition::Stride(1, 9)),
+        ("longest first", Partition::Ends(ends(&descending))),
+        ("longest first, then empty rows", Partition::Ends(ends(&[5, 3, 3, 1, 0, 0]))),
+        ("uniform, then empty rows", Partition::Ends(ends(&[4, 4, 4, 0, 0]))),
+        ("shortest first", Partition::Ends(ends(&(0..9).collect::<Vec<_>>()))),
+        ("ragged", Partition::Ends(ends(&ragged))),
+        ("ragged, no empty rows", Partition::Ends(ends(&full))),
+        ("one long row among short", Partition::Ends(ends(&[2, 0, 30, 1, 3]))),
     ]
 }
 
@@ -56,22 +58,22 @@ fn ints(next: &mut impl FnMut() -> u64, n: usize, m: u64) -> Vec<i64> {
 }
 
 /// a `List<Int>` of `n` rows, each 0..3 elements.
-fn short_lists(next: &mut impl FnMut() -> u64, n: usize) -> Value {
+fn short_lists(next: &mut impl FnMut() -> u64, n: usize) -> col::Root {
     let lens: Vec<usize> = (0..n).map(|_| (next() % 4) as usize).collect();
     let total = lens.iter().sum();
-    Value::list(ends(&lens).into(), Value::i64(ints(next, total, 100)))
+    col::list(ends(&lens), col::ints(ints(next, total, 100)))
 }
 
-fn norm(v: Value) -> Value {
+fn norm(v: col::Root) -> col::Root {
     eval_graph(&parse_ml("input clone").unwrap(), v)
 }
 
 /// a two-lane sum over `n` rows with random tags; `lane(k)` builds a lane of `k` rows.
-fn two_lanes(next: &mut impl FnMut() -> u64, n: usize, mut lane: impl FnMut(&mut dyn FnMut() -> u64, usize) -> Value) -> Value {
+fn two_lanes(next: &mut impl FnMut() -> u64, n: usize, mut lane: impl FnMut(&mut dyn FnMut() -> u64, usize) -> col::Root) -> col::Root {
     let tags: Vec<usize> = (0..n).map(|_| (next() % 2) as usize).collect();
     let ones = tags.iter().filter(|&&t| t == 1).count();
     let lanes = vec![lane(next, n - ones), lane(next, ones)];
-    Value::sum(tags, lanes)
+    col::sum(tags, lanes)
 }
 
 fn fold_graph(body: &Graph<NumOp>, scan: bool) -> Graph<NumOp> {
@@ -84,20 +86,18 @@ fn fold_graph(body: &Graph<NumOp>, scan: bool) -> Graph<NumOp> {
 
 /// the reference: per row, the body over one row at a time. The row's final state, and (for a
 /// scan) its outputs in order.
-fn per_row(body: &Graph<NumOp>, seed: &Value, list: &Value, scan: bool) -> Vec<(Value, Vec<Value>)> {
-    let Some((bounds, vals)) = list.as_list() else { panic!("the fold's list") };
+fn per_row(body: &Graph<NumOp>, seed: &col::Root, list: &col::Root, scan: bool) -> Vec<(col::Root, Vec<col::Root>)> {
+    let vals = col::child(list, 0);
     let mut start = 0;
-    bounds
-        .to_vec()
-        .into_iter()
+    list.root().ends().iter().map(|&x| x as usize)
         .enumerate()
         .map(|(r, end)| {
             let mut acc = gather(seed, &[r]);
             let mut outs = Vec::new();
             for p in start..end {
-                let out = eval_graph(body, Value::prod(vec![acc, gather(vals, &[p])]));
+                let out = eval_graph(body, col::prod(vec![acc, gather(&vals, &[p])]));
                 if scan {
-                    let [state, o]: [Value; 2] = out.into_prod("scan body").unwrap().try_into().unwrap();
+                    let [state, o] = [0, 1].map(|i| col::child(&out, i));
                     acc = state;
                     outs.push(o);
                 } else {
@@ -112,12 +112,12 @@ fn per_row(body: &Graph<NumOp>, seed: &Value, list: &Value, scan: bool) -> Vec<(
 
 /// run `body` as a Fold and as a FoldScan over `list` from `seed`, and compare every row with the
 /// per-row reference.
-fn check(what: &str, body_src: &str, scan: bool, seed: &Value, list: &Value) {
+fn check(what: &str, body_src: &str, scan: bool, seed: &col::Root, list: &col::Root) {
     let body = parse_ml(body_src).unwrap_or_else(|e| panic!("{body_src}: {e}"));
-    let out = eval_graph(&fold_graph(&body, scan), Value::prod(vec![seed.clone(), list.clone()]));
+    let out = eval_graph(&fold_graph(&body, scan), col::prod(vec![seed.clone(), list.clone()]));
     let expect = per_row(&body, seed, list, scan);
     let (state, outs) = if scan {
-        let [s, o]: [Value; 2] = out.into_prod("FoldScan output").unwrap().try_into().unwrap();
+        let [s, o] = [0, 1].map(|i| col::child(&out, i));
         (s, Some(o))
     } else {
         (out, None)
@@ -127,12 +127,11 @@ fn check(what: &str, body_src: &str, scan: bool, seed: &Value, list: &Value) {
         assert_eq!(norm(gather(&state, &[r])), norm(acc), "{what}: row {r}'s state");
         if let Some(o) = &outs {
             let got = norm(gather(o, &[r]));
-            let Some((b, vals)) = got.as_list() else { panic!("{what}: FoldScan output is a list") };
-            assert_eq!(b.to_vec(), vec![routs.len()], "{what}: row {r}'s output count");
+            assert_eq!(&*got.root().ends(), &[routs.len() as i64], "{what}: row {r}'s output count");
             if !routs.is_empty() {
                 let srcs: Vec<_> = routs.iter().map(Some).collect();
                 let want = gather_lanes(&srcs, &(0..routs.len()).collect::<Vec<_>>(), &vec![0; routs.len()]);
-                assert_eq!(*vals, norm(want), "{what}: row {r}'s outputs");
+                assert_eq!(col::child(&got, 0), norm(want), "{what}: row {r}'s outputs");
             }
         }
     }
@@ -143,23 +142,30 @@ fn fold_and_foldscan_match_a_per_row_reference() {
     let mut next = rng(0x9E37_79B9_7F4A_7C15);
     let pats = patterns(&mut next);
     for (pattern, bounds) in pats {
-        let n = bounds.to_vec().len();
-        let list = Value::list(bounds.clone(), Value::i64(ints(&mut next, bounds.to_vec().last().copied().unwrap_or(0), 10)));
+        let (n, total) = match &bounds {
+            Partition::Stride(k, n) => (*n, k * n),
+            Partition::Ends(xs) => (xs.len(), xs.last().copied().unwrap_or(0)),
+        };
+        let wrap = |v| match &bounds {
+            Partition::Stride(k, n) => col::stride(*k, *n, v),
+            Partition::Ends(xs) => col::list(xs.clone(), v),
+        };
+        let list = wrap(col::ints(ints(&mut next, total, 10)));
         let refs = |next: &mut dyn FnMut() -> u64| {
             let mut g = || next();
-            Value::prod(vec![short_lists(&mut g, n), short_lists(&mut g, n)])
+            col::prod(vec![short_lists(&mut g, n), short_lists(&mut g, n)])
         };
         // (state, seed, fold body, foldscan body): the scan body returns (state, output).
-        let cases: Vec<(&str, Value, &str, &str)> = vec![
+        let cases: Vec<(&str, col::Root, &str, &str)> = vec![
             (
                 "a leaf",
-                Value::i64(ints(&mut next, n, 100)),
+                col::ints(ints(&mut next, n, 100)),
                 "let (a, x) = input in ((a, 3) mul, x) add",
                 "let (a, x) = input in let b = ((a, 3) mul, x) add in (b, (b, x))",
             ),
             (
                 "a tuple",
-                Value::prod(vec![Value::i64(ints(&mut next, n, 100)), Value::i64(ints(&mut next, n, 100))]),
+                col::prod(vec![col::ints(ints(&mut next, n, 100)), col::ints(ints(&mut next, n, 100))]),
                 "let ((s, c), x) = input in (((s, 3) mul, x) add, (c, 1) add)",
                 "let ((s, c), x) = input in ((((s, 3) mul, x) add, (c, 1) add), s)",
             ),
@@ -177,7 +183,7 @@ fn fold_and_foldscan_match_a_per_row_reference() {
             ),
             (
                 "a sum",
-                two_lanes(&mut next, n, |g, k| Value::i64((0..k).map(|_| (g() % 100) as i64).collect())),
+                two_lanes(&mut next, n, |g, k| col::ints((0..k).map(|_| (g() % 100) as i64).collect())),
                 "enum E = Even int | Odd int in let (a, x) = input in \
                  let v = ((a unwrap, 3) mul, x) add in (x and 1, v inject Odd, v inject Even) select",
                 "enum E = Even int | Odd int in let (a, x) = input in \
@@ -199,16 +205,16 @@ fn fold_and_foldscan_match_a_per_row_reference() {
             ),
             (
                 "unit",
-                Value::unit(n),
+                col::unit(n),
                 "let (a, x) = input in a",
                 "let (a, x) = input in (a, x)",
             ),
             (
                 "a leaf, a list and a sum",
-                Value::prod(vec![
-                    Value::i64(ints(&mut next, n, 100)),
+                col::prod(vec![
+                    col::ints(ints(&mut next, n, 100)),
                     short_lists(&mut next, n),
-                    two_lanes(&mut next, n, |g, k| Value::i64((0..k).map(|_| (g() % 100) as i64).collect())),
+                    two_lanes(&mut next, n, |g, k| col::ints((0..k).map(|_| (g() % 100) as i64).collect())),
                 ]),
                 "enum E = Even int | Odd int in let ((s, l, e), x) = input in \
                  (((s, 3) mul, x) add, (l, x enlist) append, (x and 1, s inject Odd, e unwrap inject Even) select)",
@@ -221,8 +227,8 @@ fn fold_and_foldscan_match_a_per_row_reference() {
             check(&format!("{pattern}, {state} (foldscan)"), scan, true, seed, &list);
         }
         // the elements themselves lists: each round gathers whole rows of the payload.
-        let nested = Value::list(bounds.clone(), short_lists(&mut next, bounds.to_vec().last().copied().unwrap_or(0)));
-        let seed = Value::i64(ints(&mut next, n, 100));
+        let nested = wrap(short_lists(&mut next, total));
+        let seed = col::ints(ints(&mut next, n, 100));
         check(&format!("{pattern}, list elements"), "let (a, x) = input in ((a, 3) mul, x fold_add) add", false, &seed, &nested);
         check(
             &format!("{pattern}, list elements (foldscan)"),

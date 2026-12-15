@@ -2,7 +2,10 @@
 //! built row by row from the tags and the values. These pin the paths that read a sum's `u8`
 //! discriminants in place (lanes of leaves and of products of leaves, one list row or many).
 
-use corgi::{Bounds, Program, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{Program};
 
 struct Rng(u64);
 impl Rng {
@@ -12,13 +15,13 @@ impl Rng {
     }
 }
 
-fn run(src: &str, input: Value) -> Value {
+fn run(src: &str, input: col::Root) -> col::Root {
     Program::compile_ml(src).unwrap().run(input)
 }
 
 /// a sum of `lanes` lanes over `rows` rows; lane `l` holds (row index, row index * 10 + l), as a
 /// product when `prod`, else just the row index. Returns the sum and each row's (tag, payload).
-fn sum(rows: usize, lanes: usize, prod: bool, rng: &mut Rng) -> (Value, Vec<(usize, i64)>) {
+fn sum(rows: usize, lanes: usize, prod: bool, rng: &mut Rng) -> (col::Root, Vec<(usize, i64)>) {
     let tags: Vec<usize> = (0..rows).map(|_| (rng.next() % lanes as u64) as usize).collect();
     let mut cols: Vec<(Vec<i64>, Vec<i64>)> = vec![(Vec::new(), Vec::new()); lanes];
     for (r, &t) in tags.iter().enumerate() {
@@ -27,10 +30,10 @@ fn sum(rows: usize, lanes: usize, prod: bool, rng: &mut Rng) -> (Value, Vec<(usi
     }
     let variants = cols
         .into_iter()
-        .map(|(a, b)| if prod { Value::prod(vec![Value::i64(a), Value::i64(b)]) } else { Value::i64(a) })
+        .map(|(a, b)| if prod { col::prod(vec![col::ints(a), col::ints(b)]) } else { col::ints(a) })
         .collect();
     let rows_out = tags.iter().enumerate().map(|(r, &t)| (t, r as i64)).collect();
-    (Value::sum(tags, variants), rows_out)
+    (col::sum(tags, variants), rows_out)
 }
 
 #[test]
@@ -44,9 +47,9 @@ fn unwrap_reads_each_row_from_its_lane() {
                 let firsts: Vec<i64> = want.iter().map(|&(_, r)| r).collect();
                 let expect = if prod {
                     let seconds: Vec<i64> = want.iter().map(|&(t, r)| r * 10 + t as i64).collect();
-                    Value::prod(vec![Value::i64(firsts), Value::i64(seconds)])
+                    col::prod(vec![col::ints(firsts), col::ints(seconds)])
                 } else {
-                    Value::i64(firsts)
+                    col::ints(firsts)
                 };
                 assert_eq!(got, expect, "lanes {lanes}, rows {rows}, prod {prod}");
             }
@@ -67,11 +70,11 @@ fn unweave_counts_each_rows_elements_per_lane() {
             if rows > 0 {
                 ends.push(total);
             }
-            let input = Value::list(Bounds::offsets(ends.clone()), inner);
+            let input = col::list(ends.clone(), inner);
             let got = run("input unweave", input);
             let mut expect = Vec::new();
             let tag_list: Vec<u8> = want.iter().map(|&(t, _)| t as u8).collect();
-            expect.push(Value::list(Bounds::offsets(ends.clone()), Value::u8(tag_list)));
+            expect.push(col::list(ends.clone(), col::bytes(tag_list)));
             for l in 0..lanes {
                 let (mut lb, mut vals, mut start) = (Vec::new(), Vec::new(), 0);
                 for &end in &ends {
@@ -79,9 +82,9 @@ fn unweave_counts_each_rows_elements_per_lane() {
                     lb.push(vals.len());
                     start = end;
                 }
-                expect.push(Value::list(Bounds::offsets(lb), Value::i64(vals)));
+                expect.push(col::list(lb, col::ints(vals)));
             }
-            assert_eq!(got, Value::prod(expect), "lanes {lanes}, rows {rows}");
+            assert_eq!(got, col::prod(expect), "lanes {lanes}, rows {rows}");
         }
     }
 }

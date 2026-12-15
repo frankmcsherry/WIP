@@ -1,29 +1,28 @@
-use crate::Value;
+use crate::columns as col;
 use crate::OpLike;
 use super::*;
 use crate::frontend::parse_ml;
 
 #[test]
 fn range_gather_preserves_padding_empty_ranges_and_recursive_payloads() {
-    use crate::Bounds;
-    let ints = Value::i64((0..21).collect());
-    let lists = Value::list(Bounds::uniform_rows(1, 21), ints.clone());
+    let ints = col::ints((0..21).collect());
+    let lists = col::stride(1, 21, ints.clone());
     let payloads = vec![
-        ints.clone(), Value::u8((0..21).collect()), Value::f64((0..21).map(|i| i as f64).collect()),
-        Value::unit(21), Value::prod(vec![ints.clone(), lists.clone()]), lists.clone(),
-        Value::sum(vec![0; 21], vec![ints, Value::unit(0)]),
+        ints.clone(), col::bytes((0..21).collect()), col::floats((0..21).map(|i| i as f64).collect()),
+        col::unit(21), col::prod(vec![ints.clone(), lists.clone()]), lists.clone(),
+        col::sum(vec![0; 21], vec![ints, col::unit(0)]),
     ];
     let graph = parse_ml("input map (((lo, hi), xs) -> ((lo, hi) range, xs) gather)").unwrap();
     let fused = crate::optimize(&graph);
     assert!(any_node(&fused, &|k| matches!(k, NodeKind::Op(NumOp::Core(Op::GatherRange)))));
     assert!(!any_node(&fused, &|k| matches!(k, NodeKind::Op(NumOp::Core(Op::Range)))));
     for payload in payloads {
-        let data = Value::list(vec![0, 1, 3, 3, 7, 10, 21].into(), payload);
-        let input = Value::list(Bounds::uniform_rows(7, 1), Value::prod(vec![
-            Value::prod(vec![Value::i64(vec![-3, -1, 0, 1, 4, 3, 5]), Value::i64(vec![2, -3, 4, 8, 4, 1, 9])]), data,
+        let data = col::list(vec![0, 1, 3, 3, 7, 10, 21], payload);
+        let input = col::stride(7, 1, col::prod(vec![
+            col::prod(vec![col::ints(vec![-3, -1, 0, 1, 4, 3, 5]), col::ints(vec![2, -3, 4, 8, 4, 1, 9])]), data,
         ]));
         assert_eq!(crate::eval_graph(&fused, input.clone()), crate::eval_graph(&graph, input.clone()));
-        let shape = crate::shape_of_value(&input);
+        let shape = input.root().shape();
         assert_eq!(crate::shape_of(&fused, &shape), crate::shape_of(&graph, &shape));
     }
 }
@@ -80,7 +79,7 @@ fn immediates_keep_wide_literals() {
 
 #[test]
 fn checked_patterns_include_dead_code_and_nested_bodies() {
-    use crate::{eval_graph, parse_ml, shape_of, Shape, Value};
+    use crate::{eval_graph, parse_ml, shape_of, Shape};
     let mut b = Builder::<NumOp>::default();
     let x = b.input();
     b.add(Op::Pattern(Pattern::List(Box::new(Pattern::Any))), vec![x]);
@@ -100,8 +99,8 @@ fn checked_patterns_include_dead_code_and_nested_bodies() {
     assert_eq!(clean.input(), &shape);
     no_patterns(clean.graph());
     assert_eq!(shape_of(clean.graph(), &shape), shape_of(&g, &shape));
-    let input = Value::list(vec![0, 2].into(), Value::prod(vec![
-        Value::i64(vec![3, 4]), Value::i64(vec![5, 6]),
+    let input = col::list(vec![0, 2], col::prod(vec![
+        col::ints(vec![3, 4]), col::ints(vec![5, 6]),
     ]));
     assert_eq!(eval_graph(clean.graph(), input.clone()), eval_graph(&g, input));
 }

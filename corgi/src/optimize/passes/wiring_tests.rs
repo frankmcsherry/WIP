@@ -1,4 +1,4 @@
-use crate::Value;
+use crate::columns as col;
 use super::*;
 use crate::{compile, eval_graph, parse_ml, shape_of, Shape};
 
@@ -21,7 +21,7 @@ fn tuple_eta_uses_checked_arity_and_unit_fields() {
 fn unit_field_becomes_unit() {
     let g = compiled("input.1", &Shape::Prod(vec![Shape::Int, Shape::Unit]));
     assert!(matches!(g.nodes[g.output].kind, NodeKind::Op(NumOp::Core(Op::Unit))));
-    assert_eq!(eval_graph(&g, Value::prod(vec![Value::i64(vec![7,8]), Value::unit(2)])), Value::unit(2));
+    assert_eq!(eval_graph(&g, col::prod(vec![col::ints(vec![7,8]), col::unit(2)])), col::unit(2));
 }
 
 #[test]

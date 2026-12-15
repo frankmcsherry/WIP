@@ -8,9 +8,11 @@
 //! The cases are `survey`, `sort`, `bare`, `pairs`, `hash`, `compare`, `positions`, `select` and
 //! `lanes`. `LANES_RUN=1` makes `lanes` take single rows from alternating sources.
 
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
 use corgi::rows::{gather, gather_lanes, group_bounds, sort_rows, survey};
 use corgi::rows::equal_idx;
-use corgi::{Bounds, Value};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -41,7 +43,7 @@ enum Leaf { Bytes, Words }
 
 /// `rows` lists: row `r` is word `word(r)` of a dictionary of `distinct` words, each of `len`
 /// elements (or `1..=len` when `ragged`), sharing a prefix of `shared` elements.
-fn lists(rng: &mut Rng, rows: usize, distinct: usize, len: usize, shared: usize, ragged: bool, leaf: Leaf, word: impl Fn(usize, &mut Rng) -> usize) -> Value {
+fn lists(rng: &mut Rng, rows: usize, distinct: usize, len: usize, shared: usize, ragged: bool, leaf: Leaf, word: impl Fn(usize, &mut Rng) -> usize) -> col::Root {
     let dict: Vec<Vec<u8>> = (0..distinct).map(|_| {
         let n = if ragged { shared.max(1) + rng.below(len - shared.max(1) + 1) } else { len };
         (0..n).map(|p| if p < shared { b'a' } else { b'a' + rng.below(26) as u8 }).collect()
@@ -52,13 +54,13 @@ fn lists(rng: &mut Rng, rows: usize, distinct: usize, len: usize, shared: usize,
         ends.push(flat.len());
     }
     let vals = match leaf {
-        Leaf::Bytes => Value::u8(flat),
-        Leaf::Words => Value::i64(flat.into_iter().map(|b| b as i64 * 1_000_003).collect()),
+        Leaf::Bytes => col::bytes(flat),
+        Leaf::Words => col::ints(flat.into_iter().map(|b| b as i64 * 1_000_003).collect()),
     };
-    Value::list(ends.into(), vals)
+    if ragged { col::list(ends, vals) } else { col::stride(len, rows, vals) }
 }
 
-fn sorted(v: &Value) -> Value { gather(v, &sort_rows(v, &[]).0) }
+fn sorted(v: &col::Root) -> col::Root { gather(v, &sort_rows(v, &[]).0) }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
@@ -73,7 +75,7 @@ fn main() {
         let keys: Vec<i64> = (0..rows).map(|r| (r / group) as i64).collect();
         let distinct = if same { rows / group } else { rows };
         let text = lists(rng, rows, distinct, len, shared, ragged, leaf, |r, _| if same { r / group } else { r });
-        Value::prod(vec![Value::i64(keys), text])
+        col::prod(vec![col::ints(keys), text])
     };
     for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
         for (same, sname) in [(true, "equal text in a key"), (false, "distinct text")] {
@@ -113,10 +115,10 @@ fn main() {
         // rows of 24 against rows of 24, by explicit pairs and by neighbours, under a stride and
         // under ragged bounds (one more row, empty, that no pair names).
         let a = lists(&mut rng, n, 1024, 24, 0, false, Leaf::Bytes, |_, rng| rng.below(1024));
-        let Some((_, vals)) = a.as_list() else { unreachable!() };
+        let vals = col::child(&a, 0);
         let mut ends: Vec<usize> = (1..=n).map(|i| i * 24).collect();
         ends.push(n * 24);
-        let loose = Value::list(Bounds::offsets(ends), vals.clone());
+        let loose = col::list(ends, vals);
         let (ia, ib): (Vec<usize>, Vec<usize>) = (0..n).map(|_| (rng.below(n), rng.below(n))).unzip();
         for (name, v) in [("fixed 24", &a), ("ragged bounds, rows of 24", &loose)] {
             let t = best(reps, n, || { black_box(equal_idx(black_box(v), black_box(v), &ia, &ib)); });
@@ -139,8 +141,8 @@ fn main() {
     if want("compare") {
         // row against row of two lists of the same text, one held as bytes and one as words.
         let a = lists(&mut rng, n, n, 24, 0, true, Leaf::Bytes, |r, _| r);
-        let Some((bounds, vals)) = a.as_list() else { unreachable!() };
-        let wide = Value::list(bounds.clone(), Value::i64(vals.as_i64("x").unwrap().to_vec()));
+        let ends = a.root().ends().iter().map(|&x| x as usize).collect();
+        let wide = col::list(ends, col::ints(a.root().child(0).unwrap().integers().into_owned()));
         let idx: Vec<usize> = (0..n).collect();
         for (name, b) in [("equality bytes with bytes", &a), ("equality bytes with words", &wide)] {
             let t = best(reps, n, || { black_box(equal_idx(black_box(&a), black_box(b), &idx, &idx)); });
@@ -152,8 +154,8 @@ fn main() {
         let p = corgi::Program::compile_ml("let (at, hay) = input in (at, hay) gather").expect("gather");
         let hay = lists(&mut rng, n, 1024, 16, 0, false, Leaf::Words, |_, rng| rng.below(1024));
         let at: Vec<u8> = (0..n * 8).map(|_| rng.below(16) as u8).collect();
-        for (name, vals) in [("words", Value::i64(at.iter().map(|&x| x as i64).collect())), ("bytes", Value::u8(at.clone()))] {
-            let input = Value::prod(vec![Value::list(Bounds::uniform_rows(8, n), vals), hay.clone()]);
+        for (name, vals) in [("words", col::ints(at.iter().map(|&x| x as i64).collect())), ("bytes", col::bytes(at.clone()))] {
+            let input = col::prod(vec![col::stride(8, n, vals), hay.clone()]);
             let t = best(reps, n, || { black_box(p.run(black_box(input.clone()))); });
             println!("{:<52} {t:8.2} ns/row", format!("gather 8 positions a row, held as {name}"));
         }
@@ -169,8 +171,8 @@ fn main() {
             };
             for k in [2usize, 4, 16, 64] {
                 let mut side = || lists(&mut rng, n, 1024, k, 0, false, Leaf::Bytes, |_, rng| rng.below(1024));
-                let rows = Value::prod(vec![Value::u8(mask.clone()), side(), side()]);
-                let input = Value::list(vec![n].into(), rows);
+                let rows = col::prod(vec![col::bytes(mask.clone()), side(), side()]);
+                let input = col::list(vec![n], rows);
                 let t = best(reps, n, || { black_box(p.run(black_box(input.clone()))); });
                 println!("{:<52} {t:8.2} ns/row", format!("select bytes, fixed {k}, {sname}"));
             }
@@ -191,17 +193,20 @@ fn main() {
         }
         for k in [2usize, 4, 16, 64] {
             for (leaf, lname) in [(Leaf::Bytes, "bytes"), (Leaf::Words, "words")] {
-                let srcs: Vec<Value> = at.iter().map(|&rows| lists(&mut rng, rows, 1024, k, 0, false, leaf, |_, rng| rng.below(1024))).collect();
-                assert_eq!(srcs[0].as_list().unwrap().0.strided(), Some(k));
+                let srcs: Vec<col::Root> = at.iter().map(|&rows| lists(&mut rng, rows, 1024, k, 0, false, leaf, |_, rng| rng.below(1024))).collect();
+                let mut heap = corgi::Heap::new();
+                let list = srcs[0].import(&mut heap);
+                let (partition, elems) = heap.split_list(list);
+                heap.release(elems);
+                assert_eq!(partition, corgi::Partition::Stride(k, at[0]));
                 let refs: Vec<_> = srcs.iter().map(Some).collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });
                 println!("{:<52} {t:8.2} ns/row", format!("lanes  {lname}, fixed {k}"));
                 // the same rows under ragged bounds: one more row of another length in each source.
-                let ragged: Vec<Value> = srcs.iter().zip(at).map(|(s, rows)| {
-                    let Some((_, v)) = s.as_list() else { unreachable!() };
+                let ragged: Vec<col::Root> = srcs.iter().zip(at).map(|(s, rows)| {
                     let mut ends: Vec<usize> = (1..=rows).map(|i| i * k).collect();
                     ends.push(rows * k);
-                    Value::list(Bounds::offsets(ends), v.clone())
+                    col::list(ends, col::child(s, 0))
                 }).collect();
                 let refs: Vec<_> = ragged.iter().map(Some).collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });

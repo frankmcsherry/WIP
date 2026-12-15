@@ -2,7 +2,6 @@
 use super::format::{Record, MAGIC};
 use super::*;
 use crate::flat::{
-    bridge,
     col::ColRef,
     heap::{BoundsIn, Heap, NodeKind, Slot, NONE, V},
 };
@@ -11,13 +10,6 @@ impl ValidatedValue<'_> {
     /// Import into an existing arena. Reverse order makes every child available before its parent.
     pub fn import<'h>(&'h self, h: &mut Heap<'h>) -> V {
         self.root().import(h)
-    }
-
-    // Transitional Value entry point, removed in PR 3.
-    pub fn from_value(value: &crate::Value, limits: Limits) -> Result<ValidatedValue<'static>> {
-        let mut heap = Heap::new();
-        let v = bridge::view(&mut heap, value);
-        Self::from_words(write(&mut heap, &v, limits)?, limits)
     }
 }
 

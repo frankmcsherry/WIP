@@ -18,11 +18,14 @@
 //! eye; 8 K rows (64 KB) is a control that proves dispatch is amortized — NOT a target. Run:
 //! `cargo bench --bench gaps`.
 
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
 use corgi::rows;
 
-use corgi::{Bounds,
+use corgi::{
     eval_graph, parse_ml, ArithOp, BinOp, Builder, Graph, NumOp,
-    Op, Program, Scalar, Value,
+    Op, Program, Scalar,
 };
 use std::env;
 use std::hint::black_box;
@@ -32,7 +35,7 @@ use std::time::{Duration, Instant};
 
 /// best-of-`reps` wall time for one whole-graph `eval` of a surface graph (see `compile`). The arg
 /// is cloned (Arc bump) outside the timer, matching a pipeline that hands an owned column to each op.
-fn corgi_t(g: &Graph<NumOp>, arg: &Value, reps: u32) -> Duration {
+fn corgi_t(g: &Graph<NumOp>, arg: &col::Root, reps: u32) -> Duration {
     // run through `Program`, the path a user's program takes (optimized, as `compile_ml` does, and
     // on branches that have one, the program's buffer pool kept from run to run).
     let p = Program::from_graph(corgi::optimize(g));
@@ -51,7 +54,7 @@ fn corgi_t(g: &Graph<NumOp>, arg: &Value, reps: u32) -> Duration {
 }
 
 /// the graph as given, without `Program`'s rewrites: the H safety and I pointer-chase controls.
-fn corgi_raw_t(g: &Graph<NumOp>, arg: &Value, reps: u32) -> Duration {
+fn corgi_raw_t(g: &Graph<NumOp>, arg: &col::Root, reps: u32) -> Duration {
     let mut best = Duration::MAX;
     for _ in 0..reps {
         let a = arg.clone();
@@ -145,21 +148,21 @@ fn scrambled(n: usize) -> Vec<i64> {
         .collect()
 }
 
-fn leaf(n: usize) -> Value {
-    Value::i64(scrambled(n))
+fn leaf(n: usize) -> col::Root {
+    col::ints(scrambled(n))
 }
 
 /// one big `List<Int>` of a single `n`-wide row — per-row ops (reduce/sort/filter/group/scan) fold the
 /// whole column in one bulk pass.
-fn one_list(n: usize) -> Value {
-    Value::list(vec![n].into(), Value::i64(scrambled(n)))
+fn one_list(n: usize) -> col::Root {
+    col::list(vec![n], col::ints(scrambled(n)))
 }
 
 /// a SORTED big `List<Int>` (one `n`-wide row of `0..n`) — the equi-join feeds find/slices a haystack
 /// already in key order, so the measurement isolates the join primitives from a sort cost.
-fn sorted_list(n: usize) -> Value {
-    Value::list(
-        vec![n].into(), Value::i64((0..n as i64).collect()))
+fn sorted_list(n: usize) -> col::Root {
+    col::list(
+        vec![n], col::ints((0..n as i64).collect()))
 }
 
 fn compile(src: &str) -> Graph<NumOp> {
@@ -181,7 +184,7 @@ fn word5(mut v: i64) -> [u8; 5] {
 /// a space-separated text of `m` words drawn from `vocab` distinct words, returned BOTH as a one-row
 /// `List<Int>` of bytes (corgi's input) and as the raw bytes (so the Rust ceiling splits and sorts the
 /// same ragged words — no fixed-width-array advantage over corgi's structural string sort).
-fn words_text(m: usize, vocab: i64) -> (Value, Vec<u8>) {
+fn words_text(m: usize, vocab: i64) -> (col::Root, Vec<u8>) {
     let src = scrambled(m);
     let mut bytes = Vec::with_capacity(m * 6);
     for (i, &v) in src.iter().enumerate() {
@@ -191,7 +194,7 @@ fn words_text(m: usize, vocab: i64) -> (Value, Vec<u8>) {
         bytes.extend_from_slice(&word5(v % vocab));
     }
     (
-        Value::list(vec![bytes.len()].into(), Value::u8(bytes.clone())),
+        col::list(vec![bytes.len()], col::bytes(bytes.clone())),
         bytes,
     )
 }
@@ -199,7 +202,7 @@ fn words_text(m: usize, vocab: i64) -> (Value, Vec<u8>) {
 /// a comma-separated CSV of `m` small integers, returned BOTH as a one-row `List<Int>` of bytes and as
 /// the raw bytes (so the Rust ceiling does the SAME split + atoi work corgi does, not a pre-parsed
 /// sum). All fields parse cleanly (the Err lane stays empty).
-fn csv_text(m: usize) -> (Value, Vec<u8>) {
+fn csv_text(m: usize) -> (col::Root, Vec<u8>) {
     let nums = scrambled(m);
     let mut bytes = Vec::with_capacity(m * 6);
     for (i, &v) in nums.iter().enumerate() {
@@ -209,7 +212,7 @@ fn csv_text(m: usize) -> (Value, Vec<u8>) {
         bytes.extend_from_slice((v % 100_000).to_string().as_bytes());
     }
     (
-        Value::list(vec![bytes.len()].into(), Value::u8(bytes.clone())),
+        col::list(vec![bytes.len()], col::bytes(bytes.clone())),
         bytes,
     )
 }
@@ -545,7 +548,7 @@ fn family_e(n: usize, reps: u32) {
         "find (per-probe search)+slices vs two-pointer merge, both materializing",
     );
 
-    // E2 gather — random permutation. corgi: `resolve_indices` (scalar, +bounds assert) then `Prim::gather`.
+    // E2 gather — random permutation of a leaf.
     let g = compile(&format!(
         "let h = input in (h map (e -> e and {mask}), h) gather"
     ));
@@ -712,7 +715,7 @@ fn family_g(m: usize, reps: u32) {
 /// ceilings return the same materialized products (permutations/comparisons/columns).
 fn family_arrange(n: usize, reps: u32) {
     let src = scrambled(n);
-    let col = Value::i64(src.clone());
+    let col = col::ints(src.clone());
 
     let c = rust_t(reps, || {
         black_box(rows::sort_rows(black_box(&col), &[]).0);
@@ -742,7 +745,7 @@ fn family_arrange(n: usize, reps: u32) {
         let payload: Vec<i64> = scrambled(n).into_iter().map(|x| x ^ 0x5bd1e995).collect();
         let mut lanes: Vec<Vec<i64>> = vec![Vec::new(); 4];
         for (i, &t) in tags.iter().enumerate() { lanes[t].push(payload[i]); }
-        let col = Value::sum(tags.clone(), lanes.into_iter().map(Value::i64).collect());
+        let col = col::sum(tags.clone(), lanes.into_iter().map(col::ints).collect());
         let c = rust_t(reps, || {
             black_box(rows::sort_rows(black_box(&col), &[]).0);
         });
@@ -760,7 +763,7 @@ fn family_arrange(n: usize, reps: u32) {
         let mut total = 0;
         for &l in &lens { total += l; ends.push(total); }
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
-        let col = Value::list(Bounds::offsets(ends.clone()), Value::i64(elems.clone()));
+        let col = col::list(ends.clone(), col::ints(elems.clone()));
         let c = rust_t(reps, || {
             black_box(rows::sort_rows(black_box(&col), &[]).0);
         });
@@ -783,7 +786,7 @@ fn family_arrange(n: usize, reps: u32) {
         let payload: Vec<i64> = scrambled(n).into_iter().map(|x| x ^ 0x5bd1e995).collect();
         let mut lanes: Vec<Vec<i64>> = vec![Vec::new(); 4];
         for (i, &t) in tags.iter().enumerate() { lanes[t].push(payload[i]); }
-        let col = Value::sum(tags.clone(), lanes.into_iter().map(Value::i64).collect());
+        let col = col::sum(tags.clone(), lanes.into_iter().map(col::ints).collect());
         let rows = n / 4;
         let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
@@ -805,7 +808,7 @@ fn family_arrange(n: usize, reps: u32) {
         let mut total = 0;
         for &l in &lens { total += l; ends.push(total); }
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
-        let col = Value::list(Bounds::offsets(ends.clone()), Value::i64(elems.clone()));
+        let col = col::list(ends.clone(), col::ints(elems.clone()));
         let rows = n / 4;
         let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
@@ -827,7 +830,7 @@ fn family_arrange(n: usize, reps: u32) {
     let right: Vec<i64> = (0..(n / 2) as i64).map(|x| x * 2 + 1).collect();
     let tags: Vec<usize> = (0..n).map(|i| i & 1).collect();
     let offsets: Vec<usize> = (0..n).map(|i| i >> 1).collect();
-    let (left_col, right_col) = (Value::i64(left.clone()), Value::i64(right.clone()));
+    let (left_col, right_col) = (col::ints(left.clone()), col::ints(right.clone()));
     let c = rust_t(reps, || {
         black_box(rows::gather_lanes(
             &[Some(black_box(&left_col)), Some(black_box(&right_col))],
@@ -873,9 +876,9 @@ fn bench_gather(
     (checked, plain): (&Graph<NumOp>, &Graph<NumOp>),
     arith: fn(i64) -> i64,
 ) {
-    let arg = Value::prod(vec![
-        Value::list(vec![n].into(), Value::i64(idx.to_vec())),
-        Value::list(vec![n].into(), Value::i64(hay.to_vec())),
+    let arg = col::prod(vec![
+        col::list(vec![n], col::ints(idx.to_vec())),
+        col::list(vec![n], col::ints(hay.to_vec())),
     ]);
     let cs = corgi_t(checked, &arg, reps);
     let cr = corgi_t(plain, &arg, reps);
@@ -960,9 +963,9 @@ fn family_chase(r: usize, d: usize, n: usize, reps: u32) {
         cur = b.add(NumOp::Core(Op::Gather), vec![pair]);
     }
     let g = b.finish(cur);
-    let arg = Value::prod(vec![
-        Value::list(vec![r].into(), Value::i64(start.clone())),
-        Value::list(vec![n].into(), Value::i64(h.clone())),
+    let arg = col::prod(vec![
+        col::list(vec![r], col::ints(start.clone())),
+        col::list(vec![n], col::ints(h.clone())),
     ]);
     let craw = corgi_raw_t(&g, &arg, reps);
     let csafe = corgi_t(&g, &arg, reps);

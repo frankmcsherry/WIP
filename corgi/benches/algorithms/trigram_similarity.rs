@@ -1,7 +1,7 @@
 //! pg_trgm-style trigram similarity of two strings.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::Value;
 
 fn grams(s: &[u8]) -> Vec<[u8; 3]> {
     let mut p = b"  ".to_vec();
@@ -27,11 +27,11 @@ pub fn run(cfg: &Cfg) {
             (rng.string(n1, b"abcdeABCDE"), rng.string(n2, b"abcdeABCDE"))
         })
         .collect();
-    let input = Value::prod(vec![
+    let input = col::prod(vec![
         bytes_col(&pairs.iter().map(|p| &p.0).collect::<Vec<_>>()),
         bytes_col(&pairs.iter().map(|p| &p.1).collect::<Vec<_>>()),
     ]);
-    let expected = Value::f64(pairs.iter().map(|(a, b)| reference(a, b)).collect());
+    let expected = col::floats(pairs.iter().map(|(a, b)| reference(a, b)).collect());
     let rust = || pairs.iter().map(|(a, b)| reference(a, b)).collect::<Vec<f64>>();
     run_case(cfg, "trigram_similarity", "two strings of 0-16 bytes over 5 letters, mixed case", include_str!("../../algorithms/trigram_similarity.col"), input, expected, rust);
 }

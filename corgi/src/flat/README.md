@@ -24,7 +24,7 @@ A node owns nothing; every field is an index.
 - `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison and `rows`'s monoids.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
 - `eval`: programs of ops and the evaluator.
-- `bridge`: corgi graphs and values into the flat engine, and flat values back as corgi values (`to_corgi`, temporary while hosts hold `corgi::Value`); the only module that depends on the rest of corgi, with `mod.rs`'s `run` and `shape`, which `corgi::eval_graph` and `corgi::shape_of` call.
+- `bridge` translates graphs and shapes. The `rest` module imports validated frames into the heap and publishes results.
   The bridge translates immediate arithmetic, bitwise operations and min/max to `BinK` and immediate comparisons to `CmpK`.
   The ordinary `bin` kernel also recognizes constant integer columns and calls `bin_k`.
 - Evaluation and output typing cache a graph's translation.

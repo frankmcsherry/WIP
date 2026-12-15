@@ -11,7 +11,10 @@
 //!
 //! Run: `cargo bench --bench fold`. `--smoke` runs every case once on tiny inputs.
 
-use corgi::{Bounds, Program, Value};
+#[path = "../support/columns.rs"]
+pub mod columns;
+use crate::columns as col;
+use corgi::{Program};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -33,7 +36,7 @@ fn best(units: usize, batches: usize, mut f: impl FnMut()) -> f64 {
     b
 }
 
-fn run(p: &Program, input: &Value, units: usize, batches: usize) -> f64 {
+fn run(p: &Program, input: &col::Root, units: usize, batches: usize) -> f64 {
     best(units, batches, || {
         black_box(p.run(black_box(input.clone())));
     })
@@ -51,11 +54,11 @@ fn rng(seed: u64) -> impl FnMut() -> u64 {
 }
 
 /// a `List<Int>` with the given row lengths, values small (mod 1000).
-fn list(lens: &[usize]) -> (Value, Vec<i64>) {
+fn list(lens: &[usize]) -> (col::Root, Vec<i64>) {
     let total: usize = lens.iter().sum();
     let vals: Vec<i64> = (0..total as u64).map(|x| (x.wrapping_mul(2654435761) % 1000) as i64).collect();
     let ends: Vec<usize> = lens.iter().scan(0, |e, &l| { *e += l; Some(*e) }).collect();
-    (Value::list(Bounds::offsets(ends), Value::i64(vals.clone())), vals)
+    (col::list(ends, col::ints(vals.clone())), vals)
 }
 
 fn compile(src: &str) -> Program {
@@ -79,7 +82,7 @@ fn main() {
     for &(n, k) in shapes {
         let lens = vec![k; n];
         let (offsets, vals) = list(&lens);
-        let stride = Value::list(Bounds::uniform_rows(k, n), Value::i64(vals.clone()));
+        let stride = col::stride(k, n, col::ints(vals.clone()));
         let e = n * k;
         let rust = best(e, batches, || {
             let v = black_box(&vals);
@@ -142,9 +145,9 @@ fn main() {
         let ps: Vec<(Vec<u8>, Vec<u8>)> = (0..pairs).map(|_| (string(), string())).collect();
         let column = |xs: Vec<&Vec<u8>>| {
             let ends: Vec<usize> = xs.iter().scan(0, |e, x| { *e += x.len(); Some(*e) }).collect();
-            Value::list(ends.into(), Value::u8(xs.into_iter().flatten().copied().collect()))
+            col::list(ends, col::bytes(xs.into_iter().flatten().copied().collect()))
         };
-        let input = Value::prod(vec![
+        let input = col::prod(vec![
             column(ps.iter().map(|p| &p.0).collect()),
             column(ps.iter().map(|p| &p.1).collect()),
         ]);

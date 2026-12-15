@@ -1,3 +1,4 @@
+use crate::columns as col;
 use crate::flat::col::{parcel_lane, ColData, Kind};
 use crate::flat::heap::{BoundsIn, Heap, Shape, TagsIn, V};
 use std::sync::Arc;
@@ -510,35 +511,36 @@ mod eval_tests {
         assert!(matches!(crate::flat::bridge::op_of(&op), Op::Call(c) if c.0.name() == "bit_length"));
     }
 
-    /// `bridge::view` borrows a corgi value's columns and reads as `to_flat`'s copy does.
+    /// Import borrows native columns and reads like an independent frame copy.
     #[test]
-    fn view_borrows_and_reads_as_the_copy() {
-        use crate::{Bounds, Value};
+    fn import_borrows_and_reads_as_the_copy() {
+        use crate::columns as col;
         let text = |rows: &[&str]| {
             let (mut ends, mut bytes) = (Vec::new(), Vec::new());
             for r in rows { bytes.extend_from_slice(r.as_bytes()); ends.push(bytes.len()); }
-            Value::list(ends.into(), Value::u8(bytes))
+            col::list(ends, col::bytes(bytes))
         };
         let values = vec![
-            Value::i64(vec![3, -1, 7]),
-            Value::f64(vec![1.5, -0.0, f64::NAN]),
+            col::ints(vec![3, -1, 7]),
+            col::floats(vec![1.5, -0.0, f64::NAN]),
             text(&["ab", "", "abc"]),
-            Value::prod(vec![Value::i64(vec![1, 2]), text(&["x", "yz"])]),
-            Value::list(Bounds::uniform_rows(2, 3), Value::i64(vec![1, 2, 3, 4, 5, 6])),
-            Value::sum(vec![1, 0, 1], vec![Value::i64(vec![9]), text(&["p", "q"])]),
-            Value::sum(vec![0, 0], vec![Value::i64(vec![4, 5]), Value::i64(Vec::new())]),
+            col::prod(vec![col::ints(vec![1, 2]), text(&["x", "yz"])]),
+            col::stride(2, 3, col::ints(vec![1, 2, 3, 4, 5, 6])),
+            col::sum(vec![1, 0, 1], vec![col::ints(vec![9]), text(&["p", "q"])]),
+            col::sum(vec![0, 0], vec![col::ints(vec![4, 5]), col::ints(Vec::new())]),
         ];
         for v in &values {
+            let copy = crate::ValidatedValue::copy_from(v.image().unwrap(), col::LIMITS).unwrap();
             let (mut a, mut b) = (Heap::new(), Heap::new());
-            let x = crate::flat::bridge::view(&mut a, v);
-            let y = crate::flat::bridge::to_flat(&mut b, v);
+            let x = v.import(&mut a);
+            let y = copy.import(&mut b);
             assert_eq!(a.plain(&x), b.plain(&y), "{v:?}");
         }
         // The leaf is the corgi column itself.
-        let v = Value::i64(vec![5, 6, 7]);
-        let ptr = v.borrowed_i64().unwrap().as_ptr();
+        let v = col::ints(vec![5, 6, 7]);
+        let ptr = v.root().dense_i64().unwrap().as_ptr();
         let mut h = Heap::new();
-        let x = crate::flat::bridge::view(&mut h, &v);
+        let x = v.import(&mut h);
         assert_eq!(h.ints(&x).as_ptr(), ptr);
     }
 
@@ -2628,35 +2630,33 @@ fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
 #[test]
 fn a_list_literal_compare_translates() {
     // The literal is routed to every row for the comparison.
-    use crate::Value;
     let g = crate::optimize(&crate::parse_ml("(input, [1, 2]) eq").unwrap());
     let prog = crate::flat::bridge::translate(&g);
-    let input = Value::list(vec![2, 2, 4, 6].into(), Value::i64(vec![1, 2, 1, 2, 2, 1]));
+    let input = col::list(vec![2, 2, 4, 6], col::ints(vec![1, 2, 1, 2, 2, 1]));
     let mut h = Heap::new();
-    let x = crate::flat::bridge::view(&mut h, &input);
+    let x = input.import(&mut h);
     let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
     assert_eq!(h.ints(&out).to_vec(), vec![1, 0, 1, 0]);
 }
 
 #[test]
-fn to_corgi_puts_sum_lanes_in_row_order() {
+fn publication_puts_sum_lanes_in_row_order() {
     // Rows: lane 1 at 2, lane 0 at 1, lane 1 at 0; lane 0 holds a row no tag names.
     use crate::flat::heap::TagsIn;
     let mut h = Heap::new();
     let (l0, l1) = (ints(&mut h, &[10, 11]), ints(&mut h, &[20, 21, 22]));
     let s = h.sum(TagsIn::Column { tags: vec![1, 0, 1], offs: vec![2, 1, 0] }, [l0, l1]);
-    let want = crate::Value::sum(vec![1, 0, 1], vec![crate::Value::i64(vec![11]), crate::Value::i64(vec![22, 20])]);
-    assert_eq!(crate::flat::bridge::to_corgi(&mut h, &s), want);
+    let want = col::sum(vec![1, 0, 1], vec![col::ints(vec![11]), col::ints(vec![22, 20])]);
+    assert_eq!(col::finish(&mut h, s), want);
 }
 
 #[test]
-fn float_results_survive_both_readback_paths() {
-    // A computed NaN loses its sign and payload on both paths; inputs keep every bit.
-    use crate::Value;
+fn publication_preserves_computed_float_bits() {
+    // Compare the working column to the published result, including NaN payloads.
     let specials = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN, -f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
     let (a, b): (Vec<f64>, Vec<f64>) = specials.iter().flat_map(|&x| specials.iter().map(move |&y| (x, y))).unzip();
-    let pairs = Value::prod(vec![Value::f64(a.clone()), Value::f64(b)]);
-    let lists = Value::list(vec![3, 6, 9, 12, 15, 18, 21, 24, 27].into(), Value::f64(a[..27].to_vec()));
+    let pairs = col::prod(vec![col::floats(a.clone()), col::floats(b)]);
+    let lists = col::list(vec![3, 6, 9, 12, 15, 18, 21, 24, 27], col::floats(a[..27].to_vec()));
     for (src, input) in [
         ("let (x, y) = input in (x, y) add", &pairs), ("let (x, y) = input in (x, y) sub", &pairs),
         ("let (x, y) = input in (x, y) mul", &pairs), ("let (x, y) = input in (x, y) div", &pairs),
@@ -2668,9 +2668,15 @@ fn float_results_survive_both_readback_paths() {
         let want = crate::eval_graph(&g, input.clone());
         let prog = crate::flat::bridge::translate(&g);
         let mut h = Heap::new();
-        let x = crate::flat::bridge::view(&mut h, input);
+        let x = input.import(&mut h);
         let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
-        assert_eq!(crate::flat::bridge::to_corgi(&mut h, &out), want, "{src}");
+        let (column, field) = if src.contains(" scan_") {
+            (h.split_list(out).1, want.root().child(0).unwrap())
+        } else {
+            (out, want.root())
+        };
+        let bits = |xs: &[f64]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(h.floats(&column)), bits(field.floats()), "{src}");
     }
 }
 
@@ -2678,17 +2684,16 @@ fn float_results_survive_both_readback_paths() {
 fn ranges_and_limits_at_the_edges_of_i64() {
     // A range near `i64::MAX` on a row that does not start at element 0 overflowed; a sort limit of
     // `usize::MAX` overflowed. Check the actual rows, including defaults on misses.
-    use crate::Value;
     let (min, max) = (i64::MIN, i64::MAX);
     let lists = |rows: &[&[i64]]| {
         let mut ends = Vec::new();
         let mut xs = Vec::new();
         for r in rows { xs.extend_from_slice(r); ends.push(xs.len()); }
-        Value::list(ends.into(), Value::i64(xs))
+        col::list(ends, col::ints(xs))
     };
-    let triple = |lo: &[i64], hi: &[i64], l: Value| Value::prod(vec![Value::i64(lo.to_vec()), Value::i64(hi.to_vec()), l]);
+    let triple = |lo: &[i64], hi: &[i64], l: col::Root| col::prod(vec![col::ints(lo.to_vec()), col::ints(hi.to_vec()), l]);
     let gr = "((input.0, input.1) range, input.2) gather";
-    let cases: Vec<(String, Value)> = vec![
+    let cases: Vec<(String, col::Root)> = vec![
         (gr.into(), triple(&[0, max - 2, -3, 5], &[1, max, 2, 3], lists(&[&[1, 2], &[3, 4], &[5], &[6]]))),
         (gr.into(), triple(&[min, 0], &[min + 3, 1], lists(&[&[1, 2], &[3, 4]]))),
         (gr.into(), triple(&[max - 1], &[max], lists(&[&[1, 2]]))),
@@ -2699,7 +2704,7 @@ fn ranges_and_limits_at_the_edges_of_i64() {
         lists(&[&[1], &[0, 0], &[0, 0, 0, 5, 0], &[]]),
         lists(&[&[0, 0, 0], &[3]]),
         lists(&[&[0]]),
-        Value::i64(vec![1, 0, 5]),
+        col::ints(vec![1, 0, 5]),
         lists(&[&[1, 2, 3], &[], &[4, 5]]),
     ];
     for ((src, input), want) in cases.into_iter().zip(answers) {
@@ -2801,7 +2806,7 @@ fn survey_shared_prefix_can_end_inside_a_repeated_value() {
 /// Unweave exposes the same local column as a leaf and as the original sum's tags.
 #[test]
 fn graph_returns_tags_alongside_the_sum_that_uses_them() {
-    use crate::{Builder, NumOp, Op, Value};
+    use crate::{Builder, NumOp, Op};
     let mut inner = Builder::<NumOp>::default();
     let x = inner.input();
     let pair = inner.tuple(vec![x, x]);
@@ -2814,10 +2819,10 @@ fn graph_returns_tags_alongside_the_sum_that_uses_them() {
     let tags = b.add(Op::Field(0), vec![split]);
     let both = b.tuple(vec![tags, sums]);
     let graph = b.finish(both);
-    let input = Value::list(vec![2].into(), Value::i64(vec![0, 1]));
-    let list = |xs| Value::list(vec![2].into(), xs);
-    let sums = Value::sum(vec![0, 1], vec![Value::i64(vec![0]), Value::i64(vec![1])]);
-    assert_eq!(crate::eval_graph(&graph, input), Value::prod(vec![list(Value::u8(vec![0, 1])), list(sums)]));
+    let input = col::list(vec![2], col::ints(vec![0, 1]));
+    let list = |xs| col::list(vec![2], xs);
+    let sums = col::sum(vec![0, 1], vec![col::ints(vec![0]), col::ints(vec![1])]);
+    assert_eq!(crate::eval_graph(&graph, input), col::prod(vec![list(col::bytes(vec![0, 1])), list(sums)]));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Balanced brackets of three kinds, with a stack.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::Value;
 
 fn reference(s: &[u8]) -> i64 {
     let mut stack = Vec::new();
@@ -44,7 +44,7 @@ pub fn run(cfg: &Cfg) {
     let mut rng = Rng::new(14);
     let rows: Vec<Vec<u8>> = (0..cfg.rows).map(|_| gen(&mut rng)).collect();
     let input = bytes_col(&rows);
-    let expected = Value::i64(rows.iter().map(|r| reference(r)).collect());
+    let expected = col::ints(rows.iter().map(|r| reference(r)).collect());
     let rust = || rows.iter().map(|r| reference(r)).collect::<Vec<_>>();
     let what = "0-50 bytes, nested ([{ with letters, half broken";
     run_case(cfg, "balanced_brackets", what, include_str!("../../algorithms/balanced_brackets.col"), input.clone(), expected.clone(), rust);

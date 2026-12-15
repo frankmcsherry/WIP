@@ -1,7 +1,7 @@
 //! Run-length encoding of a byte string.
 
+use crate::columns as col;
 use crate::common::{bytes_col, run_case, Cfg, Rng};
-use corgi::{Bounds, Value};
 
 fn reference(s: &[u8]) -> Vec<(u8, i64)> {
     let mut runs: Vec<(u8, i64)> = Vec::new();
@@ -38,7 +38,7 @@ pub fn run(cfg: &Cfg) {
         counts.extend(r.iter().map(|x| x.1));
         ends.push(bytes.len());
     }
-    let expected = Value::list(Bounds::offsets(ends), Value::prod(vec![Value::u8(bytes), Value::i64(counts)]));
+    let expected = col::list(ends, col::prod(vec![col::bytes(bytes), col::ints(counts)]));
     let rust = || inputs.iter().map(|s| reference(s)).collect::<Vec<_>>();
     let what = "strings of 0-24 bytes in runs of 1-4";
     run_case(cfg, "run_length_encode", what, include_str!("../../algorithms/run_length_encode.col"), bytes_col(&inputs), expected.clone(), rust);

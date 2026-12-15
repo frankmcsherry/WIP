@@ -1,7 +1,7 @@
 //! Days since 1970-01-01 and weekday of a civil date (Howard Hinnant's `days_from_civil`).
 
+use crate::columns as col;
 use crate::common::{run_case, Cfg, Rng};
-use corgi::Value;
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -21,15 +21,15 @@ pub fn run(cfg: &Cfg) {
     let mut rng = Rng::new(10);
     let dates: Vec<(i64, i64, i64)> =
         (0..cfg.rows).map(|_| (1900 + rng.below(201), 1 + rng.below(12), 1 + rng.below(28))).collect();
-    let input = Value::prod(vec![
-        Value::i64(dates.iter().map(|d| d.0).collect()),
-        Value::i64(dates.iter().map(|d| d.1).collect()),
-        Value::i64(dates.iter().map(|d| d.2).collect()),
+    let input = col::prod(vec![
+        col::ints(dates.iter().map(|d| d.0).collect()),
+        col::ints(dates.iter().map(|d| d.1).collect()),
+        col::ints(dates.iter().map(|d| d.2).collect()),
     ]);
     let days: Vec<i64> = dates.iter().map(|&(y, m, d)| days_from_civil(y, m, d)).collect();
-    let expected = Value::prod(vec![
-        Value::i64(days.clone()),
-        Value::i64(days.iter().map(|&z| weekday(z)).collect()),
+    let expected = col::prod(vec![
+        col::ints(days.clone()),
+        col::ints(days.iter().map(|&z| weekday(z)).collect()),
     ]);
     let rust = || dates.iter().map(|&(y, m, d)| { let z = days_from_civil(y, m, d); (z, weekday(z)) }).collect::<Vec<_>>();
     run_case(cfg, "days_from_civil", "dates in 1900-2100", include_str!("../../algorithms/days_from_civil.col"), input, expected, rust);

@@ -12,3 +12,11 @@ pub use self::cmp::{CmpOp, Pred};
 pub use self::core::{Op, Pattern};
 pub use self::numeric::{ArithOp, BinOp, BitOp, NumOp, Red, ShiftOp};
 pub use self::text::TextOp;
+
+/// a one-row constant an immediate op carries: an integer, or a float as its total-order key
+/// (a key, not an `f64`, so that ops holding it are `Eq` and `Hash`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scalar {
+    Int(i64),
+    Float(u64),
+}
