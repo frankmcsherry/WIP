@@ -1,0 +1,259 @@
+//! The boundary with the working heap. No borrowed slot escapes into the image.
+use super::format::{Record, MAGIC};
+use super::*;
+use crate::flat::{
+    bridge,
+    col::ColRef,
+    heap::{BoundsIn, Heap, NodeKind, Slot, NONE, V},
+};
+
+impl ValidatedValue<'_> {
+    /// Import into an existing arena. Reverse order makes every child available before its parent.
+    pub fn import<'h>(&'h self, h: &mut Heap<'h>) -> V {
+        let mut handles: Vec<Option<V>> = (0..self.nodes.len()).map(|_| None).collect();
+        for (i, node) in self.nodes.iter().enumerate().rev() {
+            let rows = node.rows;
+            let mut take = |child: usize| handles[child].take().unwrap();
+            let v = match node.kind {
+                Data::Leaf(k, Storage::Dense(at)) => h.leaf(self.lane(at, k, rows)),
+                Data::Leaf(k, Storage::Formula(f)) => h.affine_leaf(f, k),
+                Data::Prod { count: 0, .. } => h.unit(rows),
+                Data::Prod { first, count } => h.prod((first..first + count).map(take)),
+                Data::List { child, ends } => {
+                    let bounds = match ends {
+                        Ends::Stride(k) => BoundsIn::Stride { k, rows },
+                        Ends::Column(at) => BoundsIn::Ends(self.lane(at, Kind::I64, rows).into()),
+                    };
+                    h.list(bounds, take(child))
+                }
+                Data::Sum { first, count, tags } => {
+                    let (t, o) = match tags {
+                        Tags::Constant(t) => {
+                            (h.push_affine(Affine::constant(t as i64, rows)), h.push_affine(Affine::iota(rows)))
+                        }
+                        Tags::Columns(t, o) => (
+                            h.push_col(Slot::Borrowed(self.lane(t, Kind::U8, rows))),
+                            h.push_col(Slot::Borrowed(self.lane(o, Kind::I64, rows))),
+                        ),
+                    };
+                    h.finish_sum(rows, t, o, (first..first + count).map(take), true)
+                }
+            };
+            handles[i] = Some(v);
+        }
+        handles[0].take().unwrap()
+    }
+
+    /// Temporary adapter until DDIR produces at-rest values directly.
+    pub fn from_value(value: &crate::Value, limits: Limits) -> Result<ValidatedValue<'static>> {
+        let mut heap = Heap::new();
+        let v = bridge::view(&mut heap, value);
+        Self::from_words(write(&mut heap, &v, limits)?, limits)
+    }
+}
+
+/// Write one complete frame. Words hold the wire bytes in memory.
+/// Routes may be resolved in place. The caller retains the root.
+/// Input bytes bound the emitted frame. The loaded-byte limit only applies at load time.
+pub fn write(h: &mut Heap, root: &V, limits: Limits) -> Result<Vec<u64>> {
+    let mut temporary = Vec::new();
+    let result = pack(h, root, limits, &mut temporary);
+    for v in temporary {
+        h.release(v);
+    }
+    result
+}
+
+fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Result<Vec<u64>> {
+    let mut queue = vec![(root.id(), 0)];
+    let mut records = Vec::new();
+    let mut out = vec![MAGIC, h.rows(root) as u64];
+    let mut budget = limits.rows;
+    let mut payload = 0usize;
+    let mut i = 0;
+    while i < queue.len() {
+        let (id, depth) = queue[i];
+        if depth > limits.depth.min(128) || queue.len() > limits.nodes {
+            return Err(LIMIT);
+        }
+        let rows = h.hdrs[id].rows;
+        budget = budget.checked_sub(rows).ok_or(LIMIT)?;
+        // Resolve at the frontier, so shared subtrees count against the
+        // expanded size limit before descending through all their children.
+        if matches!(h.hdrs[id].kind, NodeKind::Select { .. }) {
+            let handle = h.handle(id);
+            h.flat(&handle);
+            h.release(handle);
+        }
+        let mut children = |n: usize| -> Result<()> {
+            if n > 0 && depth >= limits.depth.min(128) {
+                return Err(LIMIT);
+            }
+            if n > limits.nodes - queue.len() {
+                return Err(LIMIT);
+            }
+            queue.try_reserve(n).map_err(|_| LIMIT)
+        };
+        let rec = match h.hdrs[id].kind {
+            NodeKind::Leaf { col, kind } => {
+                if col == NONE {
+                    if rows != 0 {
+                        return Err(INVALID);
+                    }
+                    Record::Dense(kind)
+                } else {
+                    let lane = h.col(col);
+                    if lane.len() != rows {
+                        return Err(INVALID);
+                    }
+                    match lane {
+                        ColRef::Affine(f) if kind.is_int() => Record::Formula(kind, f.a, f.b),
+                        _ if lane.kind() == kind => Record::Dense(kind),
+                        _ => return Err(INVALID),
+                    }
+                }
+            }
+            NodeKind::Prod { start, n } => {
+                children(n)?;
+                for &child in &h.kids[start..start + n] {
+                    if h.hdrs[child].rows != rows {
+                        return Err(INVALID);
+                    }
+                    queue.push((child, depth + 1));
+                }
+                Record::Prod(n)
+            }
+            NodeKind::List { ends, elems } => {
+                children(1)?;
+                queue.push((elems, depth + 1));
+                let total = h.hdrs[elems].rows;
+                let c = h.col(ends);
+                if c.len() != rows {
+                    return Err(INVALID);
+                }
+                if let Some(f) = c.affine() {
+                    Record::Formula(Kind::I64, f.a, f.b).check(rows)?;
+                }
+                if let Some(f) = c.affine().filter(|f| f.a == f.b && f.a >= 0) {
+                    if rows.checked_mul(f.a as usize) != Some(total) {
+                        return Err(INVALID);
+                    }
+                    Record::Stride(f.a as usize)
+                } else {
+                    let mut wide = false;
+                    let end = lengths(c, |len| wide |= len > 255)?;
+                    if end != total {
+                        return Err(INVALID);
+                    }
+                    Record::Lengths(wide)
+                }
+            }
+            NodeKind::Sum { start, n, in_order, tags, offs } => {
+                if !(1..=256).contains(&n) || h.col(tags).len() != rows || h.col(offs).len() != rows {
+                    return Err(INVALID);
+                }
+                children(n)?;
+                let lanes = &h.kids[start..start + n];
+                if in_order {
+                    queue.extend(lanes.iter().map(|&c| (c, depth + 1)));
+                } else {
+                    let (ts, os) = h.tag_columns(id);
+                    if ts.iter().zip(&os).any(|(&t, &o)| t >= n || o >= h.hdrs[lanes[t]].rows) {
+                        return Err(INVALID);
+                    }
+                    let children = lanes.to_vec();
+                    h.ordered_lanes(&children, &ts, &os, |_, v| {
+                        queue.push((v.id(), depth + 1));
+                        temporary.push(v);
+                    });
+                }
+                match h.const_tag(id) {
+                    Some(t) => Record::Constant(n, t),
+                    None => Record::Tags(n),
+                }
+            }
+            NodeKind::Select { .. } => unreachable!(),
+        };
+        rec.check(rows)?;
+        rec.emit(&mut out);
+        let words = match rec {
+            Record::Dense(Kind::U8) | Record::Lengths(false) | Record::Tags(_) => rows.div_ceil(8),
+            Record::Dense(_) | Record::Lengths(true) => rows,
+            _ => 0,
+        };
+        payload = payload.checked_add(words).ok_or(OVERFLOW)?;
+        if out.len().checked_add(payload).ok_or(OVERFLOW)? > limits.input_bytes / 8 {
+            return Err(LIMIT);
+        }
+        records.push(rec);
+        i += 1;
+    }
+    for word in &mut out {
+        *word = word.to_le();
+    }
+    out.try_reserve_exact(payload).map_err(|_| LIMIT)?;
+    for (&(id, _), rec) in queue.iter().zip(records) {
+        let rows = h.hdrs[id].rows;
+        match (rec, h.hdrs[id].kind) {
+            (Record::Lengths(true), NodeKind::List { ends, .. }) => {
+                lengths(h.col(ends), |n| out.push((n as u64).to_le()))?;
+            }
+            (Record::Lengths(false), NodeKind::List { ends, .. }) => {
+                let dst = bytes(&mut out, rows);
+                let mut i = 0;
+                lengths(h.col(ends), |n| {
+                    dst[i] = n as u8;
+                    i += 1;
+                })?;
+            }
+            (Record::Tags(_), NodeKind::Sum { tags, .. }) => {
+                let dst = bytes(&mut out, rows);
+                match h.col(tags) {
+                    ColRef::U8(s) => dst.copy_from_slice(s),
+                    c => crate::flat::col::with_ints!(c, |read| for (i, t) in dst.iter_mut().enumerate() {
+                        *t = read(i).try_into().map_err(|_| INVALID)?;
+                    }),
+                }
+            }
+            _ => {}
+        }
+    }
+    for (id, _) in queue {
+        if let NodeKind::Leaf { col, .. } = h.hdrs[id].kind {
+            if col == NONE {
+                continue;
+            }
+            match h.col(col) {
+                ColRef::U8(s) => bytes(&mut out, s.len()).copy_from_slice(s),
+                ColRef::I64(s) => wide(&mut out, bytemuck::cast_slice(s)),
+                ColRef::F64(s) => wide(&mut out, bytemuck::cast_slice(s)),
+                ColRef::Affine(_) => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn bytes(out: &mut Vec<u64>, n: usize) -> &mut [u8] {
+    let start = out.len();
+    out.resize(start + n.div_ceil(8), 0);
+    &mut bytemuck::cast_slice_mut(&mut out[start..])[..n]
+}
+
+fn lengths(c: ColRef, mut emit: impl FnMut(usize)) -> Result<usize> {
+    let mut prev = 0;
+    crate::flat::col::with_ints!(c, |read| for i in 0..c.len() {
+        let end = usize::try_from(read(i)).map_err(|_| INVALID)?;
+        emit(end.checked_sub(prev).ok_or(INVALID)?);
+        prev = end;
+    });
+    Ok(prev)
+}
+
+fn wide(out: &mut Vec<u64>, words: &[u64]) {
+    if cfg!(target_endian = "little") {
+        out.extend_from_slice(words);
+    } else {
+        out.extend(words.iter().map(|x| x.to_le()));
+    }
+}

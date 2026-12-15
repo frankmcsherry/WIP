@@ -214,11 +214,15 @@ impl<'s> ColRef<'s> {
 /// or `f64` lane is cast with bytemuck, which cannot fail. Lanes are read-only, so they may share
 /// words.
 pub fn parcel<'a>(buf: &'a [i64], lanes: &[(Kind, Range<usize>, usize)]) -> Vec<Lane<'a>> {
-    lanes.iter().map(|(kind, words, len)| by_kind!(*kind, T => {
-        let elems: &[T] = bytemuck::cast_slice(&buf[words.clone()]);
-        assert!(*len <= elems.len(), "parcel: lane length does not fit its words");
-        T::lane(&elems[..*len])
-    })).collect()
+    lanes.iter().map(|(kind, words, len)| parcel_lane(&buf[words.clone()], *kind, *len)).collect()
+}
+
+pub(crate) fn parcel_lane(buf: &[i64], kind: Kind, len: usize) -> Lane<'_> {
+    by_kind!(kind, T => {
+        let elems: &[T] = bytemuck::cast_slice(buf);
+        assert!(len <= elems.len(), "parcel: lane length does not fit its words");
+        T::lane(&elems[..len])
+    })
 }
 
 
