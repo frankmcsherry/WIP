@@ -160,12 +160,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                     }
                     Record::Stride(f.a as usize)
                 } else {
-                    let mut wide = false;
-                    let end = lengths(c, |len| wide |= len > 255)?;
-                    if end != total {
-                        return Err(INVALID);
-                    }
-                    Record::Lengths(wide)
+                    Record::Lengths(length_width(c, total)?)
                 }
             }
             NodeKind::Sum { start, n, in_order, tags, offs } => {
@@ -216,15 +211,12 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
         let rows = h.hdrs[id].rows;
         match (rec, h.hdrs[id].kind) {
             (Record::Lengths(true), NodeKind::List { ends, .. }) => {
-                lengths(h.col(ends), |n| out.push((n as u64).to_le()))?;
+                let start = out.len();
+                out.resize(start + rows, 0);
+                write_lengths(h.col(ends), &mut out[start..], u64::to_le);
             }
             (Record::Lengths(false), NodeKind::List { ends, .. }) => {
-                let dst = bytes(&mut out, rows);
-                let mut i = 0;
-                lengths(h.col(ends), |n| {
-                    dst[i] = n as u8;
-                    i += 1;
-                })?;
+                write_lengths(h.col(ends), bytes(&mut out, rows), |n| n as u8);
             }
             (Record::Tags(_), NodeKind::Sum { tags, .. }) => {
                 let dst = bytes(&mut out, rows);
@@ -260,14 +252,34 @@ fn bytes(out: &mut Vec<u64>, n: usize) -> &mut [u8] {
     &mut bytemuck::cast_slice_mut(&mut out[start..])[..n]
 }
 
-fn lengths(c: ColRef, mut emit: impl FnMut(usize)) -> Result<usize> {
+/// A negative end sets its sign bit. Between nonnegative ends a decrease
+/// sets the sign bit of the wrapping difference. With neither, the last
+/// end bounds every end, and the union of length bits tells us the width.
+fn length_width(c: ColRef, total: usize) -> Result<bool> {
     let mut prev = 0;
+    let mut ends = 0;
+    let mut lengths = 0;
     crate::flat::col::with_ints!(c, |read| for i in 0..c.len() {
-        let end = usize::try_from(read(i)).map_err(|_| INVALID)?;
-        emit(end.checked_sub(prev).ok_or(INVALID)?);
+        let end = read(i) as u64;
+        ends |= end;
+        lengths |= end.wrapping_sub(prev);
         prev = end;
     });
-    Ok(prev)
+    if (ends | lengths) > i64::MAX as u64 || prev != total as u64 {
+        return Err(INVALID);
+    }
+    Ok(lengths > u8::MAX as u64)
+}
+
+/// The sizing pass has checked the ends and chosen the encoding.
+fn write_lengths<T>(c: ColRef, dst: &mut [T], encode: impl Fn(u64) -> T) {
+    assert_eq!(c.len(), dst.len());
+    let mut prev = 0;
+    crate::flat::col::with_ints!(c, |read| for (i, slot) in dst.iter_mut().enumerate() {
+        let end = read(i) as u64;
+        *slot = encode(end - prev);
+        prev = end;
+    });
 }
 
 fn wide(out: &mut Vec<u64>, words: &[u64]) {

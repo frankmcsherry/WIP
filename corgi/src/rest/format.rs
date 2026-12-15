@@ -111,7 +111,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn words(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+fn words(bytes: &[u8]) -> impl ExactSizeIterator<Item = u64> + '_ {
     bytes.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap()))
 }
 
@@ -151,11 +151,22 @@ impl Work {
         Ok(Range::Work(start))
     }
 
-    fn lengths(&mut self, xs: impl Iterator<Item = u64>) -> Result<usize> {
-        let mut end = 0i64;
-        for len in xs {
-            end = end.checked_add(len.try_into().map_err(|_| OVERFLOW)?).ok_or(OVERFLOW)?;
-            self.words.push(end as u64);
+    fn lengths(&mut self, xs: impl ExactSizeIterator<Item = u64>) -> Result<usize> {
+        let start = self.words.len();
+        self.words.resize(start + xs.len(), 0);
+        let mut end = 0u64;
+        let mut lengths = 0;
+        let mut ends = 0;
+        for (slot, len) in self.words[start..].iter_mut().zip(xs) {
+            end = end.wrapping_add(len);
+            lengths |= len;
+            ends |= end;
+            *slot = end;
+        }
+        // Two valid i64s sum without u64 wrap. The first invalid length or
+        // prefix sets the high bit, even if a later sum wraps back to zero.
+        if (lengths | ends) > i64::MAX as u64 {
+            return Err(OVERFLOW);
         }
         end.try_into().map_err(|_| OVERFLOW)
     }
