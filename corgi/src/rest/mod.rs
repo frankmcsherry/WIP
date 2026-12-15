@@ -91,10 +91,13 @@ pub use heap::write;
 mod field;
 pub use field::Field;
 
-pub(crate) type Root = std::sync::Arc<ValidatedValue<'static>>;
+/// An owned, shareable frame.
+pub type Root = std::sync::Arc<ValidatedValue<'static>>;
 
 /// Publish a locally constructed root, consuming the handle even on error.
-pub(crate) fn publish(h: &mut crate::Heap, v: crate::Handle) -> Result<Root> {
+/// This uses a depth limit of 128. Use [`write()`] with explicit [`Limits`]
+/// for a caller-specified budget or to retain the handle.
+pub fn publish(h: &mut crate::Heap, v: crate::Handle) -> Result<Root> {
     let limits = Limits { input_bytes: usize::MAX, nodes: usize::MAX, rows: usize::MAX,
         loaded_bytes: usize::MAX, depth: 128 };
     let words = write(h, &v, limits);
