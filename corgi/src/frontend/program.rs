@@ -42,7 +42,7 @@ impl Program {
         let mut heap = crate::flat::heap::Heap::new();
         let x = crate::flat::bridge::view(&mut heap, input);
         let mut eval = crate::flat::eval::Eval::profiled();
-        eval.run(&mut heap, self.graph.program().unwrap(), x);
+        eval.run(&mut heap, self.graph.program(), x);
         eval.report()
     }
 

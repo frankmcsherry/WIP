@@ -499,7 +499,7 @@ mod eval_tests {
     fn bridge_calls_the_host_ops_kernel() {
         use std::sync::Arc;
         let op = crate::NumOp::Host(crate::HostOp(Arc::new(bit_length())));
-        assert!(matches!(crate::flat::bridge::op_of(&op), Ok(Op::Call(c)) if c.0.name() == "bit_length"));
+        assert!(matches!(crate::flat::bridge::op_of(&op), Op::Call(c) if c.0.name() == "bit_length"));
     }
 
     /// `bridge::view` borrows a corgi value's columns and reads as `to_flat`'s copy does.
@@ -2622,7 +2622,7 @@ fn a_list_literal_compare_translates() {
     // The literal is routed to every row for the comparison.
     use crate::Value;
     let g = crate::optimize(&crate::parse_ml("(input, [1, 2]) eq").unwrap());
-    let prog = crate::flat::bridge::translate(&g).unwrap();
+    let prog = crate::flat::bridge::translate(&g);
     let input = Value::list(vec![2, 2, 4, 6].into(), Value::i64(vec![1, 2, 1, 2, 2, 1]));
     let mut h = Heap::new();
     let x = crate::flat::bridge::view(&mut h, &input);
@@ -2658,7 +2658,7 @@ fn float_results_survive_both_readback_paths() {
     ] {
         let g = crate::optimize(&crate::parse_ml(src).unwrap());
         let want = crate::eval_graph(&g, input.clone());
-        let prog = crate::flat::bridge::translate(&g).unwrap();
+        let prog = crate::flat::bridge::translate(&g);
         let mut h = Heap::new();
         let x = crate::flat::bridge::view(&mut h, input);
         let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);

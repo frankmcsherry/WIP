@@ -12,16 +12,16 @@ use crate::flat::kernels::wise::Bin;
 
 /// Each node emits one step in graph order, so edges and the output keep their indices.
 /// Closed bodies translate into their own programs.
-pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
+pub fn translate(g: &Graph<NumOp>) -> Program {
     let mut b = Builder::default();
     for node in g.nodes() {
         match node {
             NodeRef::Input => b.input(),
             NodeRef::Tuple(xs) => b.tuple(xs),
-            NodeRef::Op(op, x) => b.op(op_of(op)?, x),
+            NodeRef::Op(op, x) => b.op(op_of(op), x),
         };
     }
-    Ok(b.finish(g.output()))
+    b.finish(g.output())
 }
 
 pub fn bin(b: &BinOp) -> Bin {
@@ -90,8 +90,8 @@ fn stored_shape(v: &Value) -> FShape {
     }
 }
 
-pub fn op_of(op: &NumOp) -> Result<Op, String> {
-    Ok(match op {
+pub fn op_of(op: &NumOp) -> Op {
+    match op {
         NumOp::Core(c) => match c {
             COp::Field(i) => Op::Field(*i),
             COp::Lit(v) => Op::Lit(const_of(v, 0)),
@@ -120,10 +120,10 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             COp::Pattern(p) => Op::Check(p.clone()),
             COp::Clone => Op::Clone,
             COp::Len => ShapeOp::Len.into(),
-            COp::MapList(g) => Op::Map(translate(g)?),
-            COp::Fold(g) => Op::Fold(translate(g)?),
-            COp::FoldScan(g) => Op::FoldScan(translate(g)?),
-            COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| translate(g).map(|p| (*k, p))).collect::<Result<_, _>>()?),
+            COp::MapList(g) => Op::Map(translate(g)),
+            COp::Fold(g) => Op::Fold(translate(g)),
+            COp::FoldScan(g) => Op::FoldScan(translate(g)),
+            COp::MapSum(arms) => Op::MapSum(arms.iter().map(|(k, g)| (*k, translate(g))).collect()),
         },
         NumOp::Arith(a) => match a {
             ArithOp::Bin(b) => WiseOp::Bin(bin(b)).into(),
@@ -155,7 +155,7 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             TextOp::ParseInt => RowsOp::ParseInt.into(),
         },
         NumOp::Host(k) => Op::Call(k.clone()),
-    })
+    }
 }
 
 
