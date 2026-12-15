@@ -1,6 +1,6 @@
 //! Translate graphs and move values between the public representation and flat arenas.
 
-use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Scalar, Shape, TextOp};
+use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Scalar, Shape, TextOp};
 use crate::flat::col::{f64_of_key, ColData, ColRef, Kind, Store};
 use crate::value::{Value, Prim, Storage, Repr, Partition, Assignment, Bounds, Tags};
 use crate::flat::eval::{Builder, Op, Program};
@@ -10,34 +10,18 @@ use crate::flat::kernels::wise::Bin;
 
 // ---- translation ---------------------------------------------------------------------------
 
-/// A corgi graph as a flat program.
+/// Each node emits one step in graph order, so edges and the output keep their indices.
+/// Closed bodies translate into their own programs.
 pub fn translate(g: &Graph<NumOp>) -> Result<Program, String> {
-    translate_nodes(g).map(|(program, _)| program)
-}
-
-/// Also return the step that produces each source node, in increasing order.
-pub(crate) fn translate_nodes(g: &Graph<NumOp>) -> Result<(Program, Vec<usize>), String> {
     let mut b = Builder::default();
-    // Each corgi node's flat node: one corgi op may take several flat ones.
-    let mut at: Vec<usize> = Vec::with_capacity(g.node_count());
     for node in g.nodes() {
-        let n = match node {
+        match node {
             NodeRef::Input => b.input(),
-            NodeRef::Tuple(xs) => b.tuple(&xs.iter().map(|&x| at[x]).collect::<Vec<_>>()),
-            // `xs eq c` with `c` a constant list of leaves (corgi's optimizer makes it from
-            // `(xs, [..]) eq`): the list as a literal, which every row routes to, compared.
-            NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(ne, c)), x) => {
-                let elems = Value(Repr::Prim(c.clone()));
-                let list = Value(Repr::List(vec![elems.len()].into(), Box::new(elems)));
-                let lit = b.op(Op::Lit(const_of(&list, 0)), at[x]);
-                let pair = b.tuple(&[at[x], lit]);
-                b.op(WiseOp::Cmp(if *ne { Pred::Ne } else { Pred::Eq }), pair)
-            }
-            NodeRef::Op(op, x) => { let o = op_of(op)?; b.op(o, at[x]) }
+            NodeRef::Tuple(xs) => b.tuple(xs),
+            NodeRef::Op(op, x) => b.op(op_of(op)?, x),
         };
-        at.push(n);
     }
-    Ok((b.finish(at[g.output()]), at))
+    Ok(b.finish(g.output()))
 }
 
 pub fn bin(b: &BinOp) -> Bin {
@@ -165,7 +149,6 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             CmpOp::SortLimit(k) => OrderOp::SortLimit(*k).into(),
             CmpOp::Adjacent => OrderOp::Adjacent.into(),
             CmpOp::Find => OrderOp::Find.into(),
-            other => return Err(format!("{other:?}")),
         },
         NumOp::Text(t) => match t {
             TextOp::Split(d) => RowsOp::Split(*d).into(),

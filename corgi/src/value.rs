@@ -482,12 +482,10 @@ impl Value {
         if let Repr::List(b, xs) = &self.0 { Some((b, xs)) } else { None }
     }
 
-    /// The leaf operand of an immediate list comparison.
+    /// The primitive column if this value is a leaf.
     pub fn primitive(&self) -> Option<&Prim> {
         if let Repr::Prim(p) = &self.0 { Some(p) } else { None }
     }
-
-    pub fn from_primitive(p: Prim) -> Self { Value(Repr::Prim(p)) }
 
     /// Read a single integer without widening its neighbors.
     pub fn int_at(&self, row: usize) -> i64 {

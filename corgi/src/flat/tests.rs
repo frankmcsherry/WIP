@@ -2619,11 +2619,9 @@ fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
 
 #[test]
 fn a_list_literal_compare_translates() {
-    // corgi's optimizer makes `(xs, [..]) eq` one `ListImm` node, which flat runs as the literal,
-    // routed to every row, and the comparison.
-    use crate::{CmpOp, NodeRef, NumOp, Value};
+    // The literal is routed to every row for the comparison.
+    use crate::Value;
     let g = crate::optimize(&crate::parse_ml("(input, [1, 2]) eq").unwrap());
-    assert!(g.nodes().any(|n| matches!(n, NodeRef::Op(NumOp::Cmp(CmpOp::ListImm(..)), _))));
     let prog = crate::flat::bridge::translate(&g).unwrap();
     let input = Value::list(vec![2, 2, 4, 6].into(), Value::i64(vec![1, 2, 1, 2, 2, 1]));
     let mut h = Heap::new();
@@ -2752,15 +2750,14 @@ mod typing {
     }
 
     #[test]
-    fn expanded_comparison_and_dead_nodes() {
-        use crate::{Builder, NumOp, CmpOp, Op, Value};
+    fn node_shapes_include_and_check_dead_nodes() {
+        use crate::{Builder, NumOp, Op};
         let mut b = Builder::<NumOp>::default();
         let x = b.input();
-        let bytes = Value::u8(vec![1, 2]).primitive().unwrap().clone();
-        let eq = b.add(CmpOp::ListImm(false, bytes), vec![x]);
+        let len = b.add(Op::Len, vec![x]);
         b.tuple(vec![]);
         let list = C::List(Box::new(C::Int));
-        assert_eq!(crate::node_shapes(&b.finish(eq), &list).unwrap(), [list, C::Int, C::Unit]);
+        assert_eq!(crate::node_shapes(&b.finish(len), &list).unwrap(), [list, C::Int, C::Unit]);
 
         let mut b = Builder::<NumOp>::default();
         let x = b.input();
