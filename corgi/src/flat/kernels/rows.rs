@@ -1,6 +1,7 @@
 //! Family 4: kernels per list row. Folds, scans and splits walk the row ends and work on each
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
+use crate::Red;
 use crate::flat::col::{canon, key, ColData, ColRef};
 use crate::flat::col::with_int_slice;
 use crate::flat::heap::{slot_mut, Ends, Heap, NodeKind, Slot, TagsIn, V};
@@ -17,10 +18,6 @@ pub enum RowsOp {
     Range,
     Iota,
 }
-
-/// A monoid for per-row folds and scans.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Red { Add, Mul, Min, Max, All, Any }
 
 impl<'a> Heap<'a> {
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).

@@ -5,7 +5,7 @@
 
 use crate::value::{Prim, Scalar};
 
-/// a relational predicate for the leaf compare-to-mask op [`CmpOp::Rel`].
+/// A relational predicate for [`CmpOp::Rel`], read from the sign of a three-way comparison.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Pred {
     Eq,
@@ -14,6 +14,20 @@ pub enum Pred {
     Le,
     Gt,
     Ge,
+}
+
+impl Pred {
+    /// Does the sign of the comparison satisfy this predicate?
+    pub fn test(self, sign: i8) -> bool {
+        match self {
+            Pred::Eq => sign == 0,
+            Pred::Ne => sign != 0,
+            Pred::Lt => sign < 0,
+            Pred::Le => sign <= 0,
+            Pred::Gt => sign > 0,
+            Pred::Ge => sign >= 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

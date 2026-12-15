@@ -6,31 +6,32 @@
 //! column in place when it is an `i64` column held alone. A constant operand is the same loop
 //! with one slice replaced by the value.
 
-use crate::flat::col::{canon, key, Affine, ColData, ColRef, Elem, Kind};
+use crate::{Pred, Scalar, ShiftOp};
+use crate::flat::col::{canon, f64_of_key, key, Affine, ColData, ColRef, Elem, Kind};
 use crate::flat::col::{with_int_slice, with_ints};
 use crate::flat::heap::{slot_mut, Ends, Heap, NodeKind, Slot, NONE, V};
 use crate::flat::heap::path::Path;
 use std::hint::select_unpredictable;
 
 /// The family's ops, as programs name them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WiseOp {
     /// Element-wise on leaves: two operands, or one and a constant (`x op k`, or `k op x` when
     /// the flag is set).
     Bin(Bin),
-    BinK(Bin, Num, bool),
+    BinK(Bin, Scalar, bool),
     Neg,
     ToFloat,
-    Shift(Shift, u32),
+    Shift(ShiftOp, u32),
     /// Structural comparison of two values, or of a leaf with a constant: a mask.
     Cmp(Pred),
-    CmpK(Pred, Num),
+    CmpK(Pred, Scalar),
     /// `(mask, then, else)`: per-row blend.
     Select,
 }
 
 /// A binary operation on numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bin {
     Add,
     Sub,
@@ -45,31 +46,6 @@ pub enum Bin {
     Or,
     Xor,
 }
-
-/// A comparison, read off the sign of a three-way compare.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pred { Eq, Ne, Lt, Le, Gt, Ge }
-
-impl Pred {
-    pub fn test(self, sign: i8) -> bool {
-        match self {
-            Pred::Eq => sign == 0,
-            Pred::Ne => sign != 0,
-            Pred::Lt => sign < 0,
-            Pred::Le => sign <= 0,
-            Pred::Gt => sign > 0,
-            Pred::Ge => sign >= 0,
-        }
-    }
-}
-
-/// A shift or rotate of the integer as its 64-bit word.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shift { Shl, Shr, Rotl, Rotr }
-
-/// A constant operand.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Num { I(i64), F(f64) }
 
 /// Run `$body` with `$f` bound to the integer function of `$op`, as a closure, so that each loop
 /// is compiled for its operation (a function pointer would be called once per element).
@@ -151,8 +127,9 @@ impl<'a> Heap<'a> {
                 }
             }
             WiseOp::BinK(b, k, _) => match (s.leaf(), k) {
-                (Some(x), Num::I(_)) if x.is_int() => Ok(()),
-                (Some(Kind::F64), Num::F(_)) if floats_allow(*b) => Ok(()),
+                (Some(x), Scalar::Int(_)) if x.is_int() => Ok(()),
+                (Some(Kind::F64), Scalar::Float(_)) if floats_allow(*b) => Ok(()),
+                (_, Scalar::Float(c)) => TypeError::expected(&format!("{b:?} with constant {}", f64_of_key(*c)), "a compatible float leaf", s),
                 _ => err(&format!("a leaf of the kind of {k:?}")),
             },
             WiseOp::Neg => if s.leaf().is_some() { Ok(()) } else { err("a leaf") },
@@ -160,11 +137,11 @@ impl<'a> Heap<'a> {
             WiseOp::Cmp(_) => if s.is_prod_of(2) && s.field(0).same_type(s.field(1)) { Ok(()) } else { err("two operands of one type") },
             // In corgi's words, which name the op as it reads in a program.
             WiseOp::CmpK(_, k) => match (s.leaf(), k) {
-                (Some(x), Num::I(_)) if x.is_int() => Ok(()),
-                (Some(Kind::F64), Num::F(_)) => Ok(()),
+                (Some(x), Scalar::Int(_)) if x.is_int() => Ok(()),
+                (Some(Kind::F64), Scalar::Float(_)) => Ok(()),
                 (None, _) => TypeError::expected("compare with a constant", "a leaf", s),
-                (Some(_), Num::I(c)) => Err(TypeError(format!("compare with a constant: {s:?} against Int({c})"))),
-                (Some(_), Num::F(c)) => Err(TypeError(format!("compare with a constant: {s:?} against Float({c})"))),
+                (Some(_), Scalar::Int(c)) => Err(TypeError(format!("compare with a constant: {s:?} against Int({c})"))),
+                (Some(_), Scalar::Float(c)) => Err(TypeError(format!("compare with a constant: {s:?} against Float({})", f64_of_key(*c)))),
             },
             WiseOp::Select => if s.is_prod_of(3) && s.field(0).is_int() && s.field(1).same_type(s.field(2)) { Ok(()) } else { err("(Int mask, T, T)") },
         }
@@ -235,8 +212,8 @@ impl<'a> Heap<'a> {
             return self.leaf(ColData::f64(out));
         }
         // An operand that is a constant is the op with a constant.
-        if let Some(k) = self.const_int(&b) { self.release(b); return self.bin_k(a, op, Num::I(k), false); }
-        if let Some(k) = self.const_int(&a) { self.release(a); return self.bin_k(b, op, Num::I(k), true); }
+        if let Some(k) = self.const_int(&b) { self.release(b); return self.bin_k(a, op, Scalar::Int(k), false); }
+        if let Some(k) = self.const_int(&a) { self.release(a); return self.bin_k(b, op, Scalar::Int(k), true); }
         if self.is_i64(&a) && self.is_i64(&b) { return with_int_op!(op, f => self.zip_i64(a, b, f)); }
         // Ops closed over bytes keep two byte columns as bytes: the result fits, and what follows
         // reads an eighth of the memory.
@@ -264,15 +241,16 @@ impl<'a> Heap<'a> {
     }
 
     /// `op` with a constant: `x op k`, or `k op x` when `left`.
-    pub fn bin_k(&mut self, a: V, op: Bin, k: Num, left: bool) -> V {
+    pub fn bin_k(&mut self, a: V, op: Bin, k: Scalar, left: bool) -> V {
         match k {
-            Num::F(k) => {
+            Scalar::Float(k) => {
+                let k = f64_of_key(k);
                 let xs = self.floats(&a);
                 let out: Vec<f64> = with_float_op!(op, f => if left { xs.iter().map(|&x| f(k, x)).collect() } else { xs.iter().map(|&x| f(x, k)).collect() });
                 self.release(a);
                 self.leaf(ColData::f64(out))
             }
-            Num::I(k) => {
+            Scalar::Int(k) => {
                 // By a constant, `div` and `rem` need no divide: a shift for a power of two, else a
                 // multiply-high (see `Divisor`). Both truncate toward zero, as `wrapping_div` does.
                 if !left && matches!(op, Bin::Div | Bin::Rem) && k.unsigned_abs() >= 2 && k != i64::MIN {
@@ -344,14 +322,14 @@ impl<'a> Heap<'a> {
         self.leaf(ColData::f64(out))
     }
 
-    pub fn shift(&mut self, a: V, s: Shift, n: u32) -> V {
+    pub fn shift(&mut self, a: V, s: ShiftOp, n: u32) -> V {
         let f = move |x: i64| -> i64 {
             let w = x as u64;
             (match s {
-                Shift::Shl => w.checked_shl(n).unwrap_or(0),
-                Shift::Shr => w.checked_shr(n).unwrap_or(0),
-                Shift::Rotl => w.rotate_left(n),
-                Shift::Rotr => w.rotate_right(n),
+                ShiftOp::ShlB64 => w.checked_shl(n).unwrap_or(0),
+                ShiftOp::ShrB64 => w.checked_shr(n).unwrap_or(0),
+                ShiftOp::RotlB64 => w.rotate_left(n),
+                ShiftOp::RotrB64 => w.rotate_right(n),
             }) as i64
         };
         if self.is_i64(&a) { return self.map_i64(a, f); }
@@ -361,10 +339,11 @@ impl<'a> Heap<'a> {
     }
 
     /// Rows compared with a constant: a mask of 0 and 1.
-    pub fn cmp_k(&mut self, a: V, p: Pred, k: Num) -> V {
+    pub fn cmp_k(&mut self, a: V, p: Pred, k: Scalar) -> V {
         let out: Vec<u8> = match k {
-            Num::I(k) => with_int_slice!(self.int_col(&a), |xs| with_pred!(p, t => xs.iter().map(|&x| t(i64::from(x).cmp(&k)) as u8).collect())),
-            Num::F(k) => { let xs = self.floats(&a); let k = key(k); with_pred!(p, t => xs.iter().map(|&x| t(key(x).cmp(&k)) as u8).collect()) }
+            Scalar::Int(k) => with_int_slice!(self.int_col(&a), |xs| with_pred!(p, t => xs.iter().map(|&x| t(i64::from(x).cmp(&k)) as u8).collect())),
+            // The immediate is already in the order used for comparisons.
+            Scalar::Float(k) => { let xs = self.floats(&a); with_pred!(p, t => xs.iter().map(|&x| t(key(x).cmp(&k)) as u8).collect()) }
         };
         self.release(a);
         self.leaf(ColData::u8(out))

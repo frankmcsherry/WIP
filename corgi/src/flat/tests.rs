@@ -399,7 +399,8 @@ mod eval_tests {
     use crate::flat::eval::{eval, Builder, Op, Program};
     use crate::flat::heap::{BoundsIn, Heap, V};
     use crate::flat::inspect::Plain;
-    use crate::flat::kernels::{rows::{Red, RowsOp}, shape::ShapeOp, wise::{Bin, Num, WiseOp}};
+    use crate::{HostOp, Red, Scalar};
+    use crate::flat::kernels::{rows::RowsOp, shape::ShapeOp, wise::{Bin, WiseOp}};
 
     /// A host kernel for the tests: its declared shapes and its function on columns.
     struct K { name: &'static str, input: crate::Shape, output: crate::Shape, f: fn(crate::Value) -> crate::Value }
@@ -436,9 +437,8 @@ mod eval_tests {
     /// A program calls host kernels on whole columns, through a route, and on no rows.
     #[test]
     fn call_runs_host_kernels() {
-        use crate::flat::eval::Call;
         use std::sync::Arc;
-        let one = |k: Arc<dyn crate::HostKernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(Call(k)), i); b.finish(c) };
+        let one = |k: Arc<dyn crate::HostKernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(HostOp(k)), i); b.finish(c) };
         let mut h = Heap::new();
         let x = h.leaf(ColData::f64(vec![4.0, 9.0, 2.25]));
         let out = eval(&mut h, &one(Arc::new(sqrt())), x);
@@ -482,13 +482,13 @@ mod eval_tests {
     /// rows give the declared output without calling the kernel.
     #[test]
     fn call_is_typed_from_declared_shapes() {
-        use crate::flat::eval::{Call, Eval};
+        use crate::flat::eval::Eval;
         use crate::flat::heap::Shape;
         use crate::flat::col::Kind;
         use std::sync::Arc;
         let mut b = Builder::default();
         let i = b.input();
-        let c = b.op(Op::Call(Call(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_| panic!("called") }))), i);
+        let c = b.op(Op::Call(HostOp(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_| panic!("called") }))), i);
         let p = b.finish(c);
         assert_eq!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::I64)).unwrap(), Shape::Leaf(Kind::F64));
         assert!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::F64)).is_err());
@@ -568,8 +568,8 @@ mod eval_tests {
     fn map_affine() -> Program {
         let mut body = Builder::default();
         let x = body.input();
-        let m = body.op(WiseOp::BinK(Bin::Mul, Num::I(3), false), x);
-        let a = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), m);
+        let m = body.op(WiseOp::BinK(Bin::Mul, Scalar::Int(3), false), x);
+        let a = body.op(WiseOp::BinK(Bin::Add, Scalar::Int(1), false), m);
         let body = body.finish(a);
         let mut b = Builder::default();
         let i = b.input();
@@ -656,7 +656,7 @@ mod eval_tests {
         let a1 = body.op(Op::Field(1), acc);
         let t = body.tuple(&[a0, x]);
         let s = body.op(WiseOp::Bin(Bin::Add), t);
-        let c = body.op(WiseOp::BinK(Bin::Add, Num::I(1), false), a1);
+        let c = body.op(WiseOp::BinK(Bin::Add, Scalar::Int(1), false), a1);
         let o = body.tuple(&[s, c]);
         let body = body.finish(o);
         let mut b = Builder::default();
@@ -672,7 +672,8 @@ mod eval_tests {
     /// in place. `LATTICE_N` sets the list's length, for measuring.
     #[test]
     fn times_below_each_time_in_linear_memory() {
-        use crate::flat::kernels::{moves::MoveOp, wise::Pred};
+        use crate::flat::kernels::moves::MoveOp;
+        use crate::Pred;
         let body2 = {
             let mut b = Builder::default();
             let p = b.input();
@@ -695,7 +696,7 @@ mod eval_tests {
             let e = b.input();
             let (ts, t) = (b.op(Op::Field(0), e), b.op(Op::Field(1), e));
             let a = b.op(Op::Field(0), t);
-            let z = b.op(WiseOp::BinK(Bin::Mul, Num::I(0), false), a);
+            let z = b.op(WiseOp::BinK(Bin::Mul, Scalar::Int(0), false), a);
             let seed = b.tuple(&[t, z]);
             let fi = b.tuple(&[seed, ts]);
             let r = b.op(Op::Fold(body2), fi);
@@ -1497,7 +1498,7 @@ mod sort_random {
         use crate::flat::col::{key, Affine, ColData, ColRef};
         use crate::flat::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
         use crate::Run;
-        use crate::flat::kernels::rows::Red;
+        use crate::Red;
 
         /// A row as plain Rust, ordered structurally by the derived `Ord`.
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1976,7 +1977,7 @@ fn find_merges_sorted_dense_needles() {
 #[test]
 fn scan_writes_in_place_only_into_an_unshared_list() {
     use crate::flat::heap::NodeKind;
-    use crate::flat::kernels::rows::Red;
+    use crate::Red;
     let list = |h: &mut Heap| { let e = h.leaf(ColData::i64(vec![1, 2, 3, 4, 5, 6])); h.list_with(vec![2, 2, 5, 6], e) };
     let mut h = Heap::new();
     let x = list(&mut h);
@@ -2599,7 +2600,8 @@ mod review_sort {
 
 #[test]
 fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
-    use crate::flat::kernels::wise::{Bin, Num};
+    use crate::flat::kernels::wise::Bin;
+    use crate::Scalar;
     let mut xs: Vec<i64> = vec![0, 1, -1, 2, -2, 59, 60, 61, -59, -60, -61, i64::MAX, i64::MIN, i64::MIN + 1, i64::MAX - 1];
     let mut r: u64 = 0x9E3779B97F4A7C15;
     for _ in 0..2000 { r ^= r << 13; r ^= r >> 7; r ^= r << 17; xs.push(r as i64); xs.push((r as i64) >> (r % 63)); }
@@ -2608,7 +2610,7 @@ fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
         for (op, f) in [(Bin::Div, i64::wrapping_div as fn(i64, i64) -> i64), (Bin::Rem, i64::wrapping_rem)] {
             let mut h = crate::flat::heap::Heap::new();
             let a = h.leaf(crate::flat::col::ColData::i64(xs.clone()));
-            let out = h.bin_k(a, op, Num::I(k), false);
+            let out = h.bin_k(a, op, Scalar::Int(k), false);
             let want: Vec<i64> = xs.iter().map(|&x| f(x, k)).collect();
             assert_eq!(h.ints(&out).to_vec(), want, "{op:?} by {k}");
         }
@@ -2811,4 +2813,28 @@ fn graph_returns_tags_alongside_the_sum_that_uses_them() {
     let list = |xs| Value::list(vec![2].into(), xs);
     let sums = Value::sum(vec![0, 1], vec![Value::i64(vec![0]), Value::i64(vec![1])]);
     assert_eq!(crate::eval_graph(&graph, input), Value::prod(vec![list(Value::u8(vec![0, 1])), list(sums)]));
+}
+
+#[test]
+fn float_immediates_preserve_order_keys() {
+    use crate::flat::col::{f64_of_key, key};
+    use crate::flat::kernels::wise::Bin;
+    use crate::{Pred, Scalar};
+
+    let nan = f64::from_bits(0x7ff8_0000_0000_0001);
+    let values = [-nan, f64::NEG_INFINITY, -0.0, 0.0, f64::INFINITY, f64::NAN, nan];
+    let mut h = Heap::new();
+    for c in values {
+        let k = Scalar::Float(key(c));
+        assert_eq!(f64_of_key(key(c)).to_bits(), c.to_bits());
+        let x = h.leaf(ColData::f64(values.to_vec()));
+        let mask = h.cmp_k(x, Pred::Lt, k);
+        assert_eq!(&*h.ints(&mask), &values.map(|x| x.total_cmp(&c).is_lt() as i64));
+        let x = h.leaf(ColData::f64(values.to_vec()));
+        let mins = h.bin_k(x, Bin::Min, k, false);
+        for (&got, x) in h.floats(&mins).iter().zip(values) {
+            let want = if x.total_cmp(&c).is_lt() { x } else { c };
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
 }

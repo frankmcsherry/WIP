@@ -8,6 +8,7 @@ pub mod bytes;
 #[path = "flat/bridge.rs"]
 pub mod bridge;
 
+use crate::flat::col::{f64_of_key, key};
 use crate::shape::{shape_of_value, Shape};
 use std::sync::Arc;
 
@@ -269,8 +270,6 @@ pub(crate) trait Elem: Copy + Ord + Default + std::fmt::Debug {
     fn word(self) -> u64;
 }
 
-const SIGN: u64 = 1 << 63;
-
 impl Elem for u8 {
     #[inline] fn word(self) -> u64 { self as u64 }
 }
@@ -279,19 +278,6 @@ impl Elem for i64 {
 }
 impl Elem for u64 {
     #[inline] fn word(self) -> u64 { self }
-}
-
-/// the order-preserving key of an `f64`: negatives flip every bit, the rest flip the sign bit, so
-/// the unsigned order of keys is `f64::total_cmp`. A float leaf stores these.
-pub(crate) fn f64_key(f: f64) -> u64 {
-    let b = f.to_bits();
-    if b >> 63 == 1 { !b } else { b ^ SIGN }
-}
-
-/// The float a `Leaf::F64Keys` word holds: corgi's own decoding, for a caller that reads
-/// the keys without copying them.
-pub(crate) fn f64_of_key(k: u64) -> f64 {
-    f64::from_bits(if k >> 63 == 1 { k ^ SIGN } else { !k })
 }
 
 /// a one-row constant an immediate op carries: an integer, or a float as its total-order key
@@ -547,7 +533,7 @@ impl Value {
     /// Integers held as `i64`s.
     pub fn i64(xs: Vec<i64>) -> Value { Value(Repr::Prim(Prim(Storage::I64(Arc::new(xs))))) }
     /// Floats.
-    pub fn f64(xs: Vec<f64>) -> Value { Value(Repr::Prim(Prim(Storage::F64(Arc::new(xs.into_iter().map(f64_key).collect()))))) }
+    pub fn f64(xs: Vec<f64>) -> Value { Value(Repr::Prim(Prim(Storage::F64(Arc::new(xs.into_iter().map(key).collect()))))) }
 
     /// a Sum from its discriminant `tags` (stored as a u8 leaf column — ≤256 variants) and the
     /// per-variant columns (every lane present; a variant no row carries is an empty column). The

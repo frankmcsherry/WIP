@@ -1,12 +1,12 @@
 //! Translate graphs and move values between the public representation and flat arenas.
 
-use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Red, Scalar, Shape, TextOp};
-use crate::flat::col::{ColData, ColRef, Kind, Store};
+use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Pred, Scalar, Shape, TextOp};
+use crate::flat::col::{f64_of_key, ColData, ColRef, Kind, Store};
 use crate::value::{Value, Prim, Storage, Repr, Partition, Assignment, Bounds, Tags};
-use crate::flat::eval::{Builder, Call, Op, Program};
+use crate::flat::eval::{Builder, Op, Program};
 use crate::flat::heap::{BoundsIn, Const, Heap, NodeKind, Shape as FShape, TagsIn, NONE, V};
-use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::{Red as R, RowsOp}, shape::ShapeOp, wise::WiseOp};
-use crate::flat::kernels::wise::{Bin, Num, Pred as P, Shift};
+use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
+use crate::flat::kernels::wise::Bin;
 
 // ---- translation ---------------------------------------------------------------------------
 
@@ -31,21 +31,13 @@ pub(crate) fn translate_nodes(g: &Graph<NumOp>) -> Result<(Program, Vec<usize>),
                 let list = Value(Repr::List(vec![elems.len()].into(), Box::new(elems)));
                 let lit = b.op(Op::Lit(const_of(&list, 0)), at[x]);
                 let pair = b.tuple(&[at[x], lit]);
-                b.op(WiseOp::Cmp(if *ne { P::Ne } else { P::Eq }), pair)
+                b.op(WiseOp::Cmp(if *ne { Pred::Ne } else { Pred::Eq }), pair)
             }
             NodeRef::Op(op, x) => { let o = op_of(op)?; b.op(o, at[x]) }
         };
         at.push(n);
     }
     Ok((b.finish(at[g.output()]), at))
-}
-
-pub fn num(s: &Scalar) -> Num {
-    match s {
-        Scalar::Int(k) => Num::I(*k),
-        // corgi holds a float constant as its order key; undo it.
-        Scalar::Float(k) => { let b = if k >> 63 == 1 { k ^ (1 << 63) } else { !k }; Num::F(f64::from_bits(b)) }
-    }
 }
 
 pub fn bin(b: &BinOp) -> Bin {
@@ -55,14 +47,6 @@ pub fn bin(b: &BinOp) -> Bin {
 pub fn bits(b: &crate::BitOp) -> Bin {
     use crate::BitOp as B;
     match b { B::AddB64 => Bin::Add, B::SubB64 => Bin::Sub, B::MulB64 => Bin::Mul, B::And => Bin::And, B::Or => Bin::Or, B::Xor => Bin::Xor }
-}
-
-pub fn red(r: &Red) -> R {
-    match r { Red::Add => R::Add, Red::Mul => R::Mul, Red::Min => R::Min, Red::Max => R::Max, Red::All => R::All, Red::Any => R::Any }
-}
-
-pub fn pred(p: &Pred) -> P {
-    match p { Pred::Eq => P::Eq, Pred::Ne => P::Ne, Pred::Lt => P::Lt, Pred::Le => P::Le, Pred::Gt => P::Gt, Pred::Ge => P::Ge }
 }
 
 pub fn flat_shape(s: &Shape) -> FShape {
@@ -159,27 +143,24 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
         },
         NumOp::Arith(a) => match a {
             ArithOp::Bin(b) => WiseOp::Bin(bin(b)).into(),
-            ArithOp::BinImm(b, k) => WiseOp::BinK(bin(b), num(k), false).into(),
-            ArithOp::ImmBin(k, b) => WiseOp::BinK(bin(b), num(k), true).into(),
+            ArithOp::BinImm(b, k) => WiseOp::BinK(bin(b), *k, false).into(),
+            ArithOp::ImmBin(k, b) => WiseOp::BinK(bin(b), *k, true).into(),
             ArithOp::Bits(b) => WiseOp::Bin(bits(b)).into(),
-            ArithOp::BitsImm(b, k) => WiseOp::BinK(bits(b), Num::I(*k), false).into(),
-            ArithOp::ImmBits(k, b) => WiseOp::BinK(bits(b), Num::I(*k), true).into(),
-            ArithOp::Shift(s, n) => WiseOp::Shift(match s {
-                crate::ShiftOp::ShlB64 => Shift::Shl, crate::ShiftOp::ShrB64 => Shift::Shr,
-                crate::ShiftOp::RotlB64 => Shift::Rotl, crate::ShiftOp::RotrB64 => Shift::Rotr,
-            }, *n).into(),
+            ArithOp::BitsImm(b, k) => WiseOp::BinK(bits(b), Scalar::Int(*k), false).into(),
+            ArithOp::ImmBits(k, b) => WiseOp::BinK(bits(b), Scalar::Int(*k), true).into(),
+            ArithOp::Shift(s, n) => WiseOp::Shift(*s, *n).into(),
             ArithOp::Neg => WiseOp::Neg.into(),
             ArithOp::ToFloat => WiseOp::ToFloat.into(),
-            ArithOp::Reduce(r) => RowsOp::Reduce(red(r)).into(),
-            ArithOp::Scan(r) => RowsOp::Scan(red(r)).into(),
+            ArithOp::Reduce(r) => RowsOp::Reduce(*r).into(),
+            ArithOp::Scan(r) => RowsOp::Scan(*r).into(),
         },
         NumOp::Cmp(c) => match c {
-            CmpOp::Rel(p) => WiseOp::Cmp(pred(p)).into(),
-            CmpOp::RelImm(p, k) => WiseOp::CmpK(pred(p), num(k)).into(),
+            CmpOp::Rel(p) => WiseOp::Cmp(*p).into(),
+            CmpOp::RelImm(p, k) => WiseOp::CmpK(*p, *k).into(),
             CmpOp::Min => WiseOp::Bin(Bin::Min).into(),
             CmpOp::Max => WiseOp::Bin(Bin::Max).into(),
-            CmpOp::MinImm(k) => WiseOp::BinK(Bin::Min, num(k), false).into(),
-            CmpOp::MaxImm(k) => WiseOp::BinK(Bin::Max, num(k), false).into(),
+            CmpOp::MinImm(k) => WiseOp::BinK(Bin::Min, *k, false).into(),
+            CmpOp::MaxImm(k) => WiseOp::BinK(Bin::Max, *k, false).into(),
             CmpOp::SortBy => OrderOp::SortBy.into(),
             CmpOp::SortLimit(k) => OrderOp::SortLimit(*k).into(),
             CmpOp::Adjacent => OrderOp::Adjacent.into(),
@@ -190,7 +171,7 @@ pub fn op_of(op: &NumOp) -> Result<Op, String> {
             TextOp::Split(d) => RowsOp::Split(*d).into(),
             TextOp::ParseInt => RowsOp::ParseInt.into(),
         },
-        NumOp::Host(k) => Op::Call(Call(k.0.clone())),
+        NumOp::Host(k) => Op::Call(k.clone()),
     })
 }
 
@@ -235,7 +216,7 @@ pub fn view<'a>(h: &mut Heap<'a>, v: &'a Value) -> V {
         Value(Repr::Prim(_)) => match v.borrowed_leaf() {
             Some(Leaf::I64(xs)) => h.leaf(Lane::I64(xs)),
             Some(Leaf::U8(xs)) => h.leaf(Lane::U8(xs)),
-            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().map(|&w| crate::f64_of_key(w)).collect())),
+            Some(Leaf::F64Keys(ks)) => h.leaf(ColData::f64(ks.iter().copied().map(f64_of_key).collect())),
             None => to_flat(h, v),
         },
         Value(Repr::Unit(n)) => h.unit(*n),
