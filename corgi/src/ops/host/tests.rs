@@ -50,9 +50,9 @@ fn a_host_kernel_types_runs_and_checks() {
     assert_eq!(&*cols[1].as_i64("t").unwrap(), &[0, 1]);
 }
 
-/// Input or output shapes that lose their row count are type errors, at typing time.
+/// Input or output shapes holding an empty product, at any depth, are type errors at typing time.
 #[test]
-fn shapes_without_a_row_count_are_type_errors() {
+fn shapes_with_empty_products_are_type_errors() {
     struct K(Shape, Shape);
     impl HostKernel for K {
         fn name(&self) -> &str { "k" }
@@ -74,7 +74,12 @@ fn shapes_without_a_row_count_are_type_errors() {
     assert!(typed(&p, &empty).is_err());
     assert!(typed(&p, &nested).is_err());
     assert_eq!(typed(&Shape::Unit, &p).unwrap(), p);
-    assert_eq!(typed(&Shape::Prod(vec![p.clone(), empty.clone()]), &p).unwrap(), p);
+    let later = Shape::Prod(vec![p.clone(), empty.clone()]);
+    assert!(typed(&later, &p).is_err());
+    assert!(typed(&p, &later).is_err());
+    assert!(typed(&p, &Shape::List(Box::new(empty.clone()))).is_err());
+    assert!(typed(&p, &Shape::Sum(vec![Shape::Unit, later.clone()])).is_err());
+    assert_eq!(typed(&Shape::Prod(vec![p.clone(), Shape::Unit]), &p).unwrap(), p);
 }
 
 /// Two calls of one kernel on one input merge under CSE; calls of two kernels do not.
