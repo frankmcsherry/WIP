@@ -1916,24 +1916,34 @@ fn find_floats_by_their_keys() {
 /// Find of integers whose needles are in order and dense, which merges them into the haystack, and
 /// the same needles shuffled, which searches: each needle's range against a plain model, with
 /// repeated needles, misses before, between and after the haystack's keys, runs in the haystack,
-/// and rows of several sizes, among them rows that search and rows that merge in one call.
+/// and rows of several sizes, among them rows that search and rows that merge in one call. A row
+/// that covers its haystack has unique keys and a needle at or beside nearly every key, some
+/// repeated, which merges; the others draw needles from fewer keys, which searches.
 #[test]
 fn find_merges_sorted_dense_needles() {
     use crate::flat::heap::NodeKind;
     let mut r = 0x2545_f491_4f6c_dd1du64;
     let mut next = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
-    // (haystack length, needles) per row.
-    let rows = [(500usize, 300usize), (32, 16), (5000, 15), (0, 20), (2000, 17), (100_000, 300), (40_000, 38_000), (70_000, 70_000), (33_000, 20_000)];
+    // (haystack length, needles, whether the needles cover the haystack) per row.
+    let rows = [(500usize, 300usize, false), (32, 16, false), (5000, 15, false), (0, 20, false), (2000, 17, false), (100_000, 300, false),
+        (40_000, 38_000, false), (40_000, 0, true), (70_000, 0, true), (33_000, 0, true), (64, 0, true)];
     for shuffle in [false, true] {
         let mut h = Heap::new();
         let (mut hv, mut he, mut nv, mut ne) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for &(hay_len, needles) in &rows {
-            // Keys spaced by three with runs; needles from the keys, one below and one above.
-            let mut row: Vec<i64> = (0..hay_len).map(|_| 3 * (next() % (hay_len as u64 / 2 + 1)) as i64).collect();
+        for &(hay_len, needles, cover) in &rows {
+            // Keys spaced by three, with runs unless the needles cover them; needles from the keys,
+            // one below and one above.
+            let mut row: Vec<i64> = match cover {
+                false => (0..hay_len).map(|_| 3 * (next() % (hay_len as u64 / 2 + 1)) as i64).collect(),
+                true => (0..hay_len as i64).map(|i| 3 * i).collect(),
+            };
             row.sort();
             hv.extend(&row);
             he.push(hv.len());
-            let mut xs: Vec<i64> = (0..needles).map(|_| 3 * (next() % (hay_len as u64 / 2 + 3)) as i64 + [0, 0, 1, -1][next() as usize % 4] - 3).collect();
+            let mut xs: Vec<i64> = match cover {
+                false => (0..needles).map(|_| 3 * (next() % (hay_len as u64 / 2 + 3)) as i64 + [0, 0, 1, -1][next() as usize % 4] - 3).collect(),
+                true => row.iter().flat_map(|&y| std::iter::repeat_n(y + [0, 0, 1, -1][next() as usize % 4], 1 + (next() % 10 == 0) as usize)).collect(),
+            };
             xs.sort();
             if shuffle { for i in (1..xs.len()).rev() { xs.swap(i, next() as usize % (i + 1)); } }
             nv.extend(xs);

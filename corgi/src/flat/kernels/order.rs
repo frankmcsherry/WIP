@@ -322,10 +322,10 @@ impl<'a> Heap<'a> {
 /// Every needle's `(lo, hi)` in its row of the haystack, relative to the row: whole groups of a
 /// row's needles share its span; the rest wait in a batch that takes needles from many rows.
 ///
-/// A long haystack row whose needles are in order and nearly as many as its rows (see
-/// [`merged`]) is merged into instead: one walk that gallops from each needle's range to the next,
-/// so the needles read the haystack about once. Checking the order costs one pass over the row's
-/// needles.
+/// A long haystack row whose needles are in order and nearly as many distinct values as it has
+/// positions (see [`merged`]) is merged into instead: one walk that gallops from each needle's
+/// range to the next, so the needles read the haystack about once. Checking the order and counting
+/// the distinct needles is one pass over the row's needles, made only when their count could pass.
 fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i64>, Vec<i64>) {
     let (mut lo, mut hi) = (vec![0i64; nv.len()], vec![0i64; nv.len()]);
     let mut batch = Batch { len: 0, k: [0; 16], x: [0; 16], start: [0; 16], span: [0; 16] };
@@ -335,7 +335,7 @@ fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i6
         if s < e {
             let row = &hv[s..e];
             let xs = &nv[a..z];
-            if merged(row.len(), xs.len()) && xs.windows(2).all(|w| w[0].word() <= w[1].word()) {
+            if merged(row.len(), xs.len()) && distinct_in_order(xs).is_some_and(|d| merged(row.len(), d)) {
                 merge(row, xs, &mut lo[a..z], &mut hi[a..z]);
                 a = z;
                 continue;
@@ -363,8 +363,11 @@ impl Word for i64 { #[inline] fn word(self) -> u64 { self as u64 ^ SIGN } }
 impl Word for u8 { #[inline] fn word(self) -> u64 { self as u64 } }
 impl Word for f64 { #[inline] fn word(self) -> u64 { key(self) } }
 
-/// Whether a haystack row of `n` positions with `k` needles in order is merged rather than searched:
-/// at least [`MERGE_MIN_ROWS`] positions, and needles for at least nine in ten of them.
+/// Whether a haystack row of `n` positions with `k` distinct needles in order is merged rather than
+/// searched: at least [`MERGE_MIN_ROWS`] positions, and distinct needles for at least nine in ten
+/// of them. Repeated needles do not count: needles drawn with repeats leave more of the haystack
+/// between distinct ones, the gaps the merge pays for. Applied first to the count of needles, which
+/// bounds the distinct count, to skip the pass that counts them.
 ///
 /// Tuned, not a bound. A merge costs about the same per needle at every haystack length but grows
 /// as needles thin out, since each needle's gallop over the rows it skips is a chain of dependent
@@ -375,6 +378,18 @@ impl Word for f64 { #[inline] fn word(self) -> u64 { key(self) } }
 /// 9.3 against 4.0 at 2^22; with needles for half the positions, the search won at every length up
 /// to 2^18 (5.6 against 9.3 there). Below 2^15 positions the merge never won by more than 10%.
 fn merged(n: usize, k: usize) -> bool { n >= MERGE_MIN_ROWS && 10 * k >= 9 * n }
+
+/// The number of distinct needles when they are in order (equal ones adjacent), or `None` at the
+/// first that descends.
+fn distinct_in_order<T: Word>(xs: &[T]) -> Option<usize> {
+    let mut d = (!xs.is_empty()) as usize;
+    for w in xs.windows(2) {
+        let (a, b) = (w[0].word(), w[1].word());
+        if a > b { return None; }
+        d += (a != b) as usize;
+    }
+    Some(d)
+}
 
 /// The shortest haystack row [`merged`] merges into.
 const MERGE_MIN_ROWS: usize = 1 << 15;
