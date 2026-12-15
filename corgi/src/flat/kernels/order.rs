@@ -111,9 +111,15 @@ impl<'a> Heap<'a> {
     /// dropped from the work set as soon as a column forms it, and later columns never read it.
     /// The positions past `limit` hold that segment's other rows in no particular order.
     fn sort_limited(&mut self, n: usize, ends: &Ends, emit: bool, limit: Option<usize>) -> (Vec<usize>, Vec<bool>, Option<V>) {
+        let m = ends.total();
+        // Rows already in order move nothing: a read of the leading leaf says so, and the sorted
+        // rows are the node itself.
+        if let Some(starts) = self.rows_in_order(n, ends) {
+            let sorted = emit.then(|| self.handle(n));
+            return ((0..m).collect(), starts, sorted);
+        }
         // A position's label is where its run starts: each segment holding rows is a run, and
         // those of more than one row are what the sort is given.
-        let m = ends.total();
         let mut ties = Vec::new();
         let mut a = 0;
         for z in ends.iter() { if z > a + 1 { ties.push((a, z)); } a = a.max(z); }
@@ -132,6 +138,31 @@ impl<'a> Heap<'a> {
         let (_, sorted) = self.sort_at(n, None, &mut sort::Order { labels: &mut labels, index: &mut index }, ties, sort::Ask { keep, emit, last: true });
         let starts = (0..m).map(|q| labels[q] as usize == q).collect();
         (index, starts, sorted)
+    }
+
+    /// Where each run of equal rows starts, if every segment of `ends` over node `n`'s rows is
+    /// already in order; `None` at the first pair out of order, or for a node not read here.
+    ///
+    /// Order is read from the leading leaf: the node itself, or a product's first field down to a
+    /// leaf. A leaf must not descend, and equal neighbours form a run. Below a product of more than
+    /// one field the leading leaf must strictly ascend, since later fields could reorder equal
+    /// leading values; every row is then its own run. The check is one read, stopping at the first
+    /// failure; a leaf with runs is read once more to find them.
+    fn rows_in_order(&self, n: usize, ends: &Ends) -> Option<Vec<bool>> {
+        let (mut x, mut strict) = (n, false);
+        let col = loop {
+            match self.hdrs[x].kind {
+                NodeKind::Prod { start, n: k } if k > 0 => { strict |= k > 1; x = self.kids[start]; }
+                NodeKind::Leaf { col, .. } if col != crate::flat::heap::NONE => break col,
+                _ => return None,
+            }
+        };
+        match self.col(col) {
+            ColRef::I64(w) => in_order(w, ends, strict),
+            ColRef::U8(w) => in_order(w, ends, strict),
+            ColRef::F64(w) => in_order(w, ends, strict),
+            ColRef::Affine(_) => None,
+        }
     }
 
     /// The ends of the runs of equal neighbouring rows in `v`: the last is `v`'s row count. A
@@ -354,6 +385,33 @@ fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i6
     }
     batch.flush(hv, &mut lo, &mut hi);
     (lo, hi)
+}
+
+/// [`Heap::rows_in_order`] on one column `w`, by order words: each segment of `ends` must not descend
+/// (with `strict`, must ascend). Where each run of equal words starts, or `None` at the first failure.
+/// The check reads only, so input that fails late costs one read of the column; the runs are
+/// written after it passes, in a second read, needed only for a leaf with a segment of more than one
+/// row (otherwise every row starts a run).
+fn in_order<T: Word>(w: &[T], ends: &Ends, strict: bool) -> Option<Vec<bool>> {
+    let (mut a, mut long) = (0, false);
+    for z in ends.iter() {
+        if z > a + 1 {
+            long = true;
+            let ws = &w[a..z];
+            let ok = if strict { ws.windows(2).all(|p| p[0].word() < p[1].word()) } else { ws.windows(2).all(|p| p[0].word() <= p[1].word()) };
+            if !ok { return None; }
+        }
+        a = a.max(z);
+    }
+    let mut starts = vec![true; ends.total()];
+    if !strict && long {
+        let mut a = 0;
+        for z in ends.iter() {
+            for q in a + 1..z.max(a + 1) { starts[q] = w[q - 1].word() != w[q].word(); }
+            a = a.max(z);
+        }
+    }
+    Some(starts)
 }
 
 /// An element find searches by its order word: integers and bytes as they order, floats by the key

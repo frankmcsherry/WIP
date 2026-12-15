@@ -2526,6 +2526,75 @@ mod review_sort {
             }
         }
     }
+
+    /// Sorting keys that are already sorted, which the sort answers from one pass over the leading
+    /// leaf when it can: the same rows, values and runs as sorting the keys from scratch.
+    #[test]
+    fn sort_by_of_sorted_keys_agrees_with_rust() {
+        let mut r = Rng(0x0bad_cafe_f00d_1234);
+        for case in 0..800 {
+            let (sk, sv) = (shape(&mut r, 2), shape(&mut r, 1));
+            let rows = 1 + r.below(10) as usize;
+            let mut h = Heap::new();
+            let (kl, kd) = shared_prefix_list(&mut h, &mut r, &sk, rows);
+            let total = h.ends(kl.id()).total();
+            let vals = value(&mut h, &mut r, &sv, total);
+            let vd: Vec<R> = (0..total).map(|e| row(&h, vals.id(), e)).collect();
+            let ke = h.elems_of(kl.id());
+            let ends: Vec<i64> = h.ends(kl.id()).iter().map(|z| z as i64).collect();
+            let (_, _, sorted) = h.sort_within(ke, &Ends::Col(&ends), true);
+            let pair = h.prod([sorted.unwrap(), vals]);
+            let x = h.list_like(kl.id(), pair);
+            h.release(kl);
+            let out = h.sort_by(x);
+            let (mut a, mut run, mut prev): (usize, i64, Option<R>) = (0, -1, None);
+            for (i, kr) in kd.iter().enumerate() {
+                let mut ks: Vec<R> = kr.clone();
+                ks.sort();
+                let els: Vec<(R, R)> = ks.into_iter().zip(vd[a..a + kr.len()].iter().cloned()).collect();
+                a += kr.len();
+                let mut exp = Vec::new();
+                for (j, (k, v)) in els.into_iter().enumerate() {
+                    if j == 0 || prev.as_ref() != Some(&k) { run += 1; }
+                    prev = Some(k.clone());
+                    exp.push(R::T(vec![k, v, R::I(run)]));
+                }
+                prev = None;
+                assert_eq!(row(&h, out.id(), i), R::L(exp), "case {case} {sk:?} {sv:?} row {i}");
+            }
+        }
+    }
+
+    /// Rows already in order come back as the node itself, with no permutation, when the leading
+    /// leaf says so: a leaf that does not descend within its segments, or a product whose leading
+    /// leaf ascends. Equal leading values under a second field, and a descent, take the sort.
+    #[test]
+    fn rows_in_order_move_nothing() {
+        let ends = [3i64, 3, 7];
+        let sorted = |h: &mut Heap, v: &V| { let (perm, starts, out) = h.sort_within(v.id(), &Ends::Col(&ends), true); (perm, starts, out.unwrap().id() == v.id()) };
+        let mut h = Heap::new();
+        // A leaf: rows 0..3 and 3..7, with equal neighbours, and the drop at the segment boundary.
+        let leaf = h.leaf(ColData::i64(vec![1, 2, 2, -5, 0, 0, 9]));
+        assert_eq!(sorted(&mut h, &leaf), ((0..7).collect(), vec![true, true, false, true, true, false, true], true));
+        let bytes = h.leaf(ColData::u8(vec![1, 1, 7, 0, 3, 200, 255]));
+        assert_eq!(sorted(&mut h, &bytes).2, true);
+        let floats = h.leaf(ColData::f64(vec![-0.0, 0.0, 1.0, f64::NEG_INFINITY, -1.0, 2.0, f64::NAN]));
+        assert_eq!(sorted(&mut h, &floats), ((0..7).collect(), vec![true; 7], true));
+        // A product whose leading leaf ascends: every row its own run, whatever the second field.
+        let (a, b) = (h.leaf(ColData::i64(vec![1, 2, 3, 0, 1, 2, 3])), h.leaf(ColData::i64(vec![9, 0, 5, 9, 0, 5, 1])));
+        let p = h.prod([a, b]);
+        assert_eq!(sorted(&mut h, &p), ((0..7).collect(), vec![true; 7], true));
+        // Equal leading values under a second field: sorted by the sort, here moving rows 1 and 2.
+        let (a, b) = (h.leaf(ColData::i64(vec![1, 2, 2, 0, 1, 2, 3])), h.leaf(ColData::i64(vec![0, 5, 4, 0, 0, 0, 0])));
+        let p = h.prod([a, b]);
+        let (perm, _, same) = sorted(&mut h, &p);
+        assert_eq!((perm, same), (vec![0, 2, 1, 3, 4, 5, 6], false));
+        // A descent inside a segment.
+        let down = h.leaf(ColData::i64(vec![1, 2, 3, 4, 6, 5, 7]));
+        let (perm, _, same) = sorted(&mut h, &down);
+        assert_eq!((perm, same), (vec![0, 1, 2, 3, 5, 4, 6], false));
+    }
+
 }
 
 #[test]
