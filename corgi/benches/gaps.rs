@@ -21,7 +21,6 @@
 #[path = "../support/columns.rs"]
 pub mod columns;
 use crate::columns as col;
-use corgi::rows;
 
 use corgi::{
     eval_graph, parse_ml, ArithOp, BinOp, Builder, Graph, NumOp,
@@ -718,7 +717,7 @@ fn family_arrange(n: usize, reps: u32) {
     let col = col::ints(src.clone());
 
     let c = rust_t(reps, || {
-        black_box(rows::sort_rows(black_box(&col), &[]).0);
+        black_box(col::sort_rows(black_box(&col), &[]).0);
     });
     let r = rust_t(reps, || {
         let s = black_box(&src);
@@ -747,7 +746,7 @@ fn family_arrange(n: usize, reps: u32) {
         for (i, &t) in tags.iter().enumerate() { lanes[t].push(payload[i]); }
         let col = col::sum(tags.clone(), lanes.into_iter().map(col::ints).collect());
         let c = rust_t(reps, || {
-            black_box(rows::sort_rows(black_box(&col), &[]).0);
+            black_box(col::sort_rows(black_box(&col), &[]).0);
         });
         let r = rust_t(reps, || {
             let (tags, payload) = (black_box(&tags), black_box(&payload));
@@ -765,7 +764,7 @@ fn family_arrange(n: usize, reps: u32) {
         let elems: Vec<i64> = scrambled(total).into_iter().map(|x| x % 1000).collect();
         let col = col::list(ends.clone(), col::ints(elems.clone()));
         let c = rust_t(reps, || {
-            black_box(rows::sort_rows(black_box(&col), &[]).0);
+            black_box(col::sort_rows(black_box(&col), &[]).0);
         });
         let r = rust_t(reps, || {
             let (ends, elems) = (black_box(&ends), black_box(&elems));
@@ -790,7 +789,7 @@ fn family_arrange(n: usize, reps: u32) {
         let rows = n / 4;
         let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
-            black_box(rows::sort_rows(black_box(&col), black_box(&segments)));
+            black_box(col::sort_rows(black_box(&col), black_box(&segments)));
         });
         let r = rust_t(reps, || {
             let (tags, payload) = (black_box(&tags), black_box(&payload));
@@ -812,7 +811,7 @@ fn family_arrange(n: usize, reps: u32) {
         let rows = n / 4;
         let segments: Vec<_> = (1..=rows).map(|r| (r * 4) as i64).collect();
         let c = rust_t(reps, || {
-            black_box(rows::sort_rows(black_box(&col), black_box(&segments)));
+            black_box(col::sort_rows(black_box(&col), black_box(&segments)));
         });
         let r = rust_t(reps, || {
             let (ends, elems) = (black_box(&ends), black_box(&elems));
@@ -832,7 +831,7 @@ fn family_arrange(n: usize, reps: u32) {
     let offsets: Vec<usize> = (0..n).map(|i| i >> 1).collect();
     let (left_col, right_col) = (col::ints(left.clone()), col::ints(right.clone()));
     let c = rust_t(reps, || {
-        black_box(rows::gather_lanes(
+        black_box(col::gather_lanes(
             &[Some(black_box(&left_col)), Some(black_box(&right_col))],
             black_box(&tags),
             black_box(&offsets),

@@ -11,8 +11,8 @@
 #[path = "../support/columns.rs"]
 pub mod columns;
 use crate::columns as col;
-use corgi::rows::{gather, gather_lanes, group_bounds, sort_rows, survey};
-use corgi::rows::equal_idx;
+use crate::columns::{gather, gather_lanes, group_bounds, sort_rows, survey};
+use crate::columns::equal_idx;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -132,7 +132,7 @@ fn main() {
             for len in [8, 64] {
                 let v = lists(&mut rng, n, 1024, len, 0, false, leaf, |_, rng| rng.below(1024));
                 let t = best(reps, n, || {
-                    black_box(corgi::rows::hash(black_box(&v)));
+                    black_box(col::hash(black_box(&v)));
                 });
                 println!("{:<52} {t:8.2} ns/row", format!("hash   {lname}, rows of {len}"));
             }

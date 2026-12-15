@@ -27,7 +27,6 @@
 pub(crate) mod demand;
 pub mod explain;
 pub(crate) mod flat;
-pub mod rows;
 pub(crate) mod rest;
 pub(crate) mod frontend;
 pub(crate) mod graph;
@@ -46,7 +45,7 @@ pub use shape::Shape;
 pub use ops::Scalar;
 pub use rest::show;
 
-/// A run in a survey of two sorted values (see [`rows::survey`]).
+/// A run in a survey of two sorted values (see [`Heap::survey`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {
     /// Rows `lo .. hi` of the first side, all below the second side's next row.
@@ -60,7 +59,7 @@ pub enum Run {
 mod batch;
 pub use batch::Partition;
 pub use flat::heap::{Heap, V as Handle, Lens};
-pub use rest::{Field, Limits, ValidatedValue, write};
+pub use rest::{Field, Limits, ValidatedValue, Root, publish, write};
 
 #[cfg(test)]
 extern crate self as corgi;

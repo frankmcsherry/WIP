@@ -9,7 +9,7 @@ pub mod columns;
 use crate::columns as col;
 use corgi::{eval_graph, parse_ml, Builder, Graph, NumOp, Op, Partition};
 
-use corgi::rows::{gather, gather_lanes};
+use crate::columns::{gather, gather_lanes};
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
     let mut s = seed | 1;
