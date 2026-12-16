@@ -1,6 +1,7 @@
 use crate::columns as col;
 use crate::flat::col::{parcel_lane, ColData, Kind};
-use crate::flat::heap::{BoundsIn, Heap, Shape, TagsIn, V};
+use crate::flat::heap::{BoundsIn, Heap, TagsIn, V};
+use crate::Shape;
 use std::sync::Arc;
 
 /// `v + k` on an `i64` leaf, and whether it was written in place.
@@ -277,11 +278,18 @@ fn weave_inverts_unweave() {
 
 #[test]
 fn an_empty_list_constant_keeps_its_element_shape() {
-    use crate::flat::heap::Const;
     use crate::flat::inspect::Plain;
     let mut h = Heap::new();
-    let text = Shape::List(Box::new(Shape::Leaf(Kind::I64)));
-    let c = h.constant(&Const::List(text, Vec::new()));
+    let bytes = h.u8(vec![]);
+    let text = h.list_stride(0, 0, bytes).unwrap();
+    let list = h.list_stride(0, 1, text).unwrap();
+    let literal = crate::publish(&mut h, list).unwrap();
+    let mut b = crate::Builder::<crate::NumOp>::default();
+    let input = b.input();
+    let x = b.add(crate::Op::Lit(literal), vec![input]);
+    let anchor = h.unit(1);
+    let c = h.eval(&b.finish(x), anchor).unwrap();
+    assert_eq!(h.sh(&c).elem().unwrap().elem().unwrap().leaf(), Some(Kind::U8));
     assert_eq!(h.plain(&c), Plain::List(vec![0], Box::new(Plain::List(vec![], Box::new(Plain::Ints(vec![]))))));
 }
 
@@ -340,11 +348,13 @@ fn an_arc_column_is_writable_only_when_held_alone() {
 #[test]
 fn empty_values_have_zero_rows_and_gather() {
     let mut h = Heap::new();
-    let text = Shape::List(Box::new(Shape::Leaf(Kind::U8)));
-    let shape = Shape::Sum(vec![Shape::Prod(vec![]), Shape::Prod(vec![Shape::Leaf(Kind::I64), text.clone()]), text]);
+    let text = Shape::List(Box::new(Shape::Int));
+    let shape = Shape::Sum(vec![Shape::Unit, Shape::Prod(vec![Shape::Int, text.clone()]), text]);
     let e = h.empty(&shape);
     assert_eq!(h.rows(&e), 0);
-    assert_eq!(h.headers(), shape.headers());
+    assert_eq!(h.headers(), 8);
+    assert_eq!(h.shape(&e), shape);
+    assert_eq!(h.sh(&e).lane(2).elem().unwrap().leaf(), Some(Kind::I64));
     let g = h.gather(&[&e], &[], &[]);
     assert_eq!(h.rows(&g), 0);
 }
@@ -492,15 +502,14 @@ mod eval_tests {
     #[test]
     fn call_is_typed_from_declared_shapes() {
         use crate::flat::eval::Eval;
-        use crate::flat::heap::Shape;
-        use crate::flat::col::Kind;
+        use crate::Shape;
         use std::sync::Arc;
         let mut b = Builder::default();
         let i = b.input();
         let c = b.op(Op::Call(HostOp(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_, _| panic!("called") }))), i);
         let p = b.finish(c);
-        assert_eq!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::I64)).unwrap(), Shape::Leaf(Kind::F64));
-        assert!(Eval::default().shape_of(&p, &Shape::Leaf(Kind::F64)).is_err());
+        assert_eq!(Eval::default().shape_of(&p, &Shape::Int).unwrap(), Shape::Float);
+        assert!(Eval::default().shape_of(&p, &Shape::Float).is_err());
     }
 
     /// The bridge carries corgi's host op into flat as a call of the same kernel.
@@ -2860,4 +2869,45 @@ fn profile_names_decode_float_immediates() {
     let lt = WiseOp::CmpK(Pred::Lt, Scalar::Float(key(-0.0)));
     assert_eq!(Op::Wise(mul).name(), "Wise(BinK(Mul, F(1.5), false))");
     assert_eq!(Op::Wise(lt).name(), "Wise(CmpK(Lt, F(-0.0)))");
+}
+
+#[test]
+fn literal_routes_retain_empty_byte_lanes_and_raw_bits() {
+    use crate::columns as col;
+    let payload = col::prod(vec![col::floats(vec![-0.0, f64::from_bits(0x7ff8000000000042)])]);
+    let sum = col::sum(vec![1, 2, 1], vec![col::bytes(vec![]), payload, col::unit(1)]);
+    let literal = col::list(vec![2], col::list(vec![1, 3], sum));
+    for rows in [0, 2] {
+        let mut h = Heap::new();
+        let mut b = crate::Builder::<crate::NumOp>::default();
+        let i = b.input();
+        let x = b.add(crate::Op::Lit(literal.clone()), vec![i]);
+        let arg = h.unit(rows);
+        let out = h.eval(&b.finish(x), arg).unwrap();
+        let sum = h.sh(&out).elem().unwrap().elem().unwrap();
+        assert_eq!(sum.lane(0).leaf(), Some(Kind::U8));
+        let result = crate::publish(&mut h, out).unwrap();
+        let sum = result.root().child(0).unwrap().child(0).unwrap();
+        assert_eq!(&*sum.tags(), &[1, 2, 1].repeat(rows));
+        let floats = sum.child(1).unwrap().child(0).unwrap().floats();
+        assert_eq!(floats.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   [(-0.0f64).to_bits(), 0x7ff8000000000042].repeat(rows));
+    }
+}
+
+#[test]
+fn inject_checks_declarations_before_building_empty_lanes() {
+    let check = |tag, lanes| {
+        let mut b = crate::Builder::<crate::NumOp>::default();
+        let i = b.input();
+        let x = b.add(crate::Op::Inject(tag, lanes), vec![i]);
+        crate::shape_of(&b.finish(x), &Shape::Unit)
+    };
+    for unit in [Shape::Unit, Shape::Prod(vec![])] {
+        assert_eq!(check(0, vec![Some(unit), Some(Shape::Int)]), Ok(Shape::Sum(vec![Shape::Unit, Shape::Int])));
+    }
+    assert!(check(0, vec![Some(Shape::Int)]).is_err());
+    assert!(check(0, vec![None, None]).is_err());
+    assert!(check(1, vec![None]).is_err());
+    assert!(check(0, vec![Some(Shape::Unit); 257]).is_err());
 }

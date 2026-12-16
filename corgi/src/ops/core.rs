@@ -209,7 +209,9 @@ pub enum Op<L> {
                     // each lane's row length (asserted); the lanes' flat storage is the Sum's.
 
     // ---- fused forms & producers -------------------------------------------------------------
-    Lit(std::sync::Arc<crate::ValidatedValue<'static>>),     // a constant element, filled to the input's length (anchored)
+    /// A one-entry dictionary. The frame must contain exactly one row.
+    /// Every row of the input references entry zero, so the input sets the output length.
+    Lit(crate::Root),
     Hash,           // X -> Int   content hash of each row (all 64 bits, read as an i64):
                     //        structural, by value, one pass; equal within a build, not across versions
                     // (the boundary id function — see flat's `Heap::hash_rows`). TOTAL over any shape.

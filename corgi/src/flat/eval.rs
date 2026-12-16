@@ -5,11 +5,12 @@
 //! that receives the only handle to a column may write it in place.
 
 use crate::{HostOp, Scalar};
-use crate::flat::col::{f64_of_key, Affine, ColData, Kind};
+use crate::flat::col::{f64_of_key};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use crate::flat::heap::TypeError;
-use crate::flat::heap::{Const, Heap, Shape, V};
+use crate::flat::heap::{Heap, V};
+use crate::{Root, Shape};
 use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 
 /// One operation on one input value: the structural core, one family of kernels, or a body.
@@ -20,7 +21,7 @@ pub enum Op {
     /// Field `i` of a product.
     Field(usize),
     /// A constant, one copy per row of the input.
-    Lit(Const),
+    Lit(Root),
     /// Forget the payload, keep the row count.
     Unit,
     /// The kernel families, each in its file under `kernels`.
@@ -158,7 +159,7 @@ impl Eval {
     /// The program's output shape on input of `shape`, or the first shape error: the program run
     /// on zero rows, which builds headers and no columns, as corgi types a graph by evaluating it
     /// on empty columns.
-    pub fn shape_of(&mut self, p: &Program, shape: &crate::flat::heap::Shape) -> Result<crate::flat::heap::Shape, TypeError> {
+    pub fn shape_of(&mut self, p: &Program, shape: &Shape) -> Result<Shape, TypeError> {
         let mut h = Heap::new();
         let x = h.empty(shape);
         let out = self.try_run(&mut h, p, x)?;
@@ -240,19 +241,7 @@ impl Eval {
             Op::Lit(c) => {
                 let rows = h.rows(&x);
                 h.release(x);
-                // An integer is an affine constant, with no buffer. A float fills a column. Anything
-                // else is one row, routed to every row by constant positions, or copied for a leaf.
-                match c {
-                    Const::Int(k, kind) => return Ok(h.affine_leaf(Affine::constant(*k, rows), *kind)),
-                    Const::Float(k) => return Ok(h.leaf(ColData::f64(vec![*k; rows]))),
-                    _ => {}
-                }
-                let one = h.constant(c);
-                let zeros = h.affine_leaf(Affine::constant(0, rows), Kind::I64);
-                let out = h.route_to(&one, &zeros);
-                h.release(one);
-                h.release(zeros);
-                out
+                c.literal(h, rows)
             }
             Op::Unit => { let rows = h.rows(&x); h.release(x); h.unit(rows) }
             Op::Shape(op) => h.apply_shape(op, x),
@@ -263,11 +252,11 @@ impl Eval {
             Op::Call(c) => {
                 let k = &c.0;
                 let rows = h.rows(&x);
-                let output = crate::flat::bridge::flat_shape(k.output());
+                let output = k.output();
                 // Typed from the declared output, without calling the kernel.
-                if rows == 0 { h.release(x); return Ok(h.empty(&output)); }
+                if rows == 0 { h.release(x); return Ok(h.empty(output)); }
                 let out = k.eval(h, x);
-                assert!(h.sh(&out).is_type(&output), "{}: declared output {}, returned {}", k.name(), k.output(), h.sh(&out));
+                assert!(h.sh(&out).is_type(output), "{}: declared output {}, returned {}", k.name(), k.output(), h.sh(&out));
                 assert_eq!(h.rows(&out), rows, "{}: {rows} rows in, {} rows out", k.name(), h.rows(&out));
                 out
             }
@@ -292,6 +281,7 @@ impl Eval {
     /// own type is checked when the body runs.
     fn check(h: &Heap<'_>, op: &Op, x: &V) -> Result<(), TypeError> {
         match op {
+            Op::Lit(v) if v.root().len() != 1 => Err(TypeError(format!("literal: expected one row, got {}", v.root().len()))),
             Op::Clone | Op::Lit(_) | Op::Unit => Ok(()),
             Op::Check(p) => p.check_sh(h.sh(x)).map_err(TypeError),
             Op::Field(i) => match h.sh(x).arity() {
@@ -306,7 +296,7 @@ impl Eval {
             Op::Call(c) => {
                 let k = &c.0;
                 crate::ops::host::check_declared(&**k).map_err(TypeError)?;
-                if h.sh(x).is_type(&crate::flat::bridge::flat_shape(k.input())) { Ok(()) }
+                if h.sh(x).is_type(k.input()) { Ok(()) }
                 else { TypeError::expected(k.name(), &format!("input {}", k.input()), h.sh(x)) }
             }
             Op::Map(_) | Op::FoldScan(_) | Op::MapSum(_) | Op::Fold(_) => h.check_body(op, x),
@@ -324,7 +314,7 @@ impl Eval {
                 Shape::Prod(fs) => Shape::Prod(fs.iter().map(peel).collect()),
                 Shape::Sum(ls) => Shape::Sum(ls.iter().map(peel).collect()),
                 Shape::List(e) => Shape::List(Box::new(peel(e))),
-                Shape::Leaf(k) => Shape::Leaf(*k),
+                Shape::Int | Shape::Float | Shape::Unit => s.clone(),
             }
         }
         if matches!(op, Op::Check(_)) { return e; }

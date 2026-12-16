@@ -50,11 +50,7 @@ pub(crate) fn op_name(op: &NumOp) -> String {
                 let tags: Vec<String> = arms.iter().map(|(t, _)| t.to_string()).collect();
                 format!("match[{}]", tags.join(","))
             }
-            Op::Lit(v) => {
-                let mut s = format!("{:?}", v.root().constant());
-                if s.len() > 40 { s.truncate(40); s.push('…'); }
-                format!("lit {s}")
-            }
+            Op::Lit(v) => format!("lit {}", v.root().preview()),
             Op::Inject(t, lanes) => format!("Inject({t} of {})", lanes.len()),
             other => format!("{other:?}"),
         },

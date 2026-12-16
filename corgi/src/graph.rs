@@ -126,13 +126,13 @@ pub fn shape_of(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
 /// References read as the rows they name. Closed bodies are checked in their own
 /// frames and their nodes do not appear in the enclosing graph's result.
 pub fn node_shapes(graph: &Graph<NumOp>, input: &Shape) -> Result<Vec<Shape>, String> {
-    use crate::flat::{bridge, eval::Eval, heap::Heap};
+    use crate::flat::{eval::Eval, heap::Heap};
     let program = graph.program();
     let mut shapes = Vec::with_capacity(graph.node_count());
     let mut heap = Heap::new();
-    let arg = heap.empty(&bridge::flat_shape(input));
+    let arg = heap.empty(input);
     Eval::default().run_steps(&mut heap, program, arg, |h, value| {
-        shapes.push(bridge::corgi_shape(&h.shape(value)));
+        shapes.push(h.shape(value));
     }).map_err(|e| e.0)?;
     debug_assert_eq!(shapes.len(), graph.node_count());
     Ok(shapes)

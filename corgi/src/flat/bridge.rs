@@ -1,9 +1,7 @@
-//! Translate logical shapes and graphs into flat programs.
+//! Translate graphs into flat programs.
 
-use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Scalar, Shape, TextOp};
-use crate::flat::col::Kind;
+use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op as COp, Scalar, TextOp};
 use crate::flat::eval::{Builder, Op, Program};
-use crate::flat::heap::Shape as FShape;
 use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::WiseOp};
 use crate::flat::kernels::wise::Bin;
 
@@ -32,34 +30,11 @@ pub fn bits(b: &crate::BitOp) -> Bin {
     match b { B::AddB64 => Bin::Add, B::SubB64 => Bin::Sub, B::MulB64 => Bin::Mul, B::And => Bin::And, B::Or => Bin::Or, B::Xor => Bin::Xor }
 }
 
-pub fn flat_shape(s: &Shape) -> FShape {
-    match s {
-        Shape::Int => FShape::Leaf(Kind::I64),
-        Shape::Float => FShape::Leaf(Kind::F64),
-        Shape::Unit => FShape::Prod(vec![]),
-        Shape::Prod(ss) => FShape::Prod(ss.iter().map(flat_shape).collect()),
-        Shape::Sum(ss) => FShape::Sum(ss.iter().map(flat_shape).collect()),
-        Shape::List(s) => FShape::List(Box::new(flat_shape(s))),
-    }
-}
-
-/// A flat shape as corgi's: integer leaves of any width are `Int`, and the empty product is `Unit`.
-pub fn corgi_shape(s: &FShape) -> Shape {
-    match s {
-        FShape::Leaf(k) if k.is_int() => Shape::Int,
-        FShape::Leaf(_) => Shape::Float,
-        FShape::Prod(fs) if fs.is_empty() => Shape::Unit,
-        FShape::Prod(fs) => Shape::Prod(fs.iter().map(corgi_shape).collect()),
-        FShape::Sum(ls) => Shape::Sum(ls.iter().map(corgi_shape).collect()),
-        FShape::List(e) => Shape::List(Box::new(corgi_shape(e))),
-    }
-}
-
 pub fn op_of(op: &NumOp) -> Op {
     match op {
         NumOp::Core(c) => match c {
             COp::Field(i) => Op::Field(*i),
-            COp::Lit(v) => Op::Lit(v.root().constant()),
+            COp::Lit(v) => Op::Lit(v.clone()),
             COp::Unit => Op::Unit,
             COp::Select => WiseOp::Select.into(),
             COp::Enlist => ShapeOp::Enlist.into(),
@@ -76,7 +51,7 @@ pub fn op_of(op: &NumOp) -> Op {
             COp::GatherRange => MoveOp::GatherRange.into(),
             COp::Range => RowsOp::Range.into(),
             COp::Iota => RowsOp::Iota.into(),
-            COp::Inject(t, shapes) => ShapeOp::Inject(*t, shapes.iter().map(|s| s.as_ref().map(flat_shape)).collect()).into(),
+            COp::Inject(t, shapes) => ShapeOp::Inject(*t, shapes.clone()).into(),
             COp::Branch(n) => MoveOp::Branch(*n).into(),
             COp::Unwrap => MoveOp::Unwrap.into(),
             COp::Weave => ShapeOp::Weave.into(),

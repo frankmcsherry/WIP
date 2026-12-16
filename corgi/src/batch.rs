@@ -1,7 +1,6 @@
 //! Batch operations on working values. Every handle belongs to one heap.
 //! Passing a handle by value transfers it, including on error.
 use crate::flat::{
-    bridge,
     col::{Affine, ColData, Lane},
     heap::{BoundsIn, Ends, NodeKind, TagsIn},
 };
@@ -85,8 +84,8 @@ impl<'h> Heap<'h> {
         Ok(self.sum(tags, lanes))
     }
 
-    pub fn empty_for(&mut self, shape: &Shape) -> V { self.empty(&bridge::flat_shape(shape)) }
-    pub fn logical_shape(&self, v: &V) -> Shape { bridge::corgi_shape(&self.shape(v)) }
+    pub fn empty_for(&mut self, shape: &Shape) -> V { self.empty(shape) }
+    pub fn logical_shape(&self, v: &V) -> Shape { self.shape(v) }
 
     pub fn default_row(&mut self, shape: &Shape) -> V {
         let empty = self.empty_for(shape);

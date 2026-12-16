@@ -30,6 +30,5 @@ use crate::{Graph, NumOp, Shape};
 /// The output shape of `g` on input of shape `input`, by running it on zero rows.
 pub(crate) fn shape(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
     let p = g.program();
-    let out = eval::Eval::default().shape_of(p, &bridge::flat_shape(input)).map_err(|e| e.0)?;
-    Ok(bridge::corgi_shape(&out))
+    eval::Eval::default().shape_of(p, input).map_err(|e| e.0)
 }

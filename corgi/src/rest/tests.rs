@@ -486,3 +486,19 @@ fn mutated_headers_never_panic() {
         }
     }
 }
+
+#[test]
+fn literals_require_one_row_even_during_typing() {
+    for literal in [col::unit(0), col::ints(vec![1, 2])] {
+        let mut b = crate::Builder::<crate::NumOp>::default();
+        let input = b.input();
+        let rows = literal.root().len();
+        let node = b.add(crate::Op::Lit(literal), vec![input]);
+        let g = b.finish(node);
+        let error = format!("literal: expected one row, got {rows}");
+        assert_eq!(crate::shape_of(&g, &crate::Shape::Unit), Err(error.clone()));
+        let mut h = crate::Heap::new();
+        let arg = h.unit(3);
+        assert_eq!(h.eval(&g, arg), Err(error));
+    }
+}

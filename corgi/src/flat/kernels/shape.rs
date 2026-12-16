@@ -4,7 +4,8 @@
 
 use crate::flat::col::ColData;
 use crate::flat::col::Affine;
-use crate::flat::heap::{BoundsIn, Ends, Heap, Lens, NodeKind, Shape, TagsIn, V};
+use crate::flat::heap::{BoundsIn, Ends, Heap, Lens, NodeKind, TagsIn, V};
+use crate::Shape;
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
