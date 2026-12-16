@@ -18,14 +18,28 @@ pub enum ShapeOp {
     Flatten,
     Chunk(usize),
     Cut,
-    /// Into lane `t` of a sum whose lanes have these shapes.
-    Inject(usize, Vec<Option<Shape>>),
     /// A list of sums as its tags and a list per lane, and back.
     Unweave,
     Weave,
 }
 
 impl<'a> Heap<'a> {
+    pub(crate) fn check_inject(&self, x: &V, t: usize, lanes: &[Option<Shape>]) -> Result<(), crate::flat::heap::TypeError> {
+        use crate::flat::heap::TypeError as E;
+        let s = self.sh(x);
+        if t >= lanes.len() || lanes.len() > 256 { return Err(E(format!("inject: lane {t} of {}", lanes.len()))); }
+        // The lane the payload fills may be undeclared, and takes the payload's shape; any
+        // other lane must be declared, as it is built empty.
+        for (l, lane) in lanes.iter().enumerate() {
+            match lane {
+                Some(d) if l == t && !s.is_type(d) => return Err(E(format!("Inject: lane {t} is declared {d}, got {s}"))),
+                None if l != t => return Err(E(format!("inject: lane {l} has no shape"))),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The shape rule of each op, read from the operand's headers (see `check_wise`).
     pub(crate) fn check_shape(&self, op: &ShapeOp, x: &V) -> Result<(), crate::flat::heap::TypeError> {
         use crate::flat::heap::TypeError as E;
@@ -40,19 +54,6 @@ impl<'a> Heap<'a> {
             ShapeOp::Flatten => ok(s.elem().and_then(|e| e.elem()).is_some(), "flatten", "a list of lists"),
             ShapeOp::Chunk(k) => { ok(s.elem().is_some(), "chunk", "a list")?; if *k == 0 { Err(E("chunk: the width must be positive".into())) } else { Ok(()) } }
             ShapeOp::Cut => ok(s.elem().is_some_and(|e| e.is_prod_of(2) && e.field(0).is_int()), "cut", "a list of (Int mask, X)"),
-            ShapeOp::Inject(t, lanes) => {
-                if *t >= lanes.len() || lanes.len() > 256 { return Err(E(format!("inject: lane {t} of {}", lanes.len()))); }
-                // The lane the payload fills may be undeclared, and takes the payload's shape; any
-                // other lane must be declared, as it is built empty.
-                for (l, lane) in lanes.iter().enumerate() {
-                    match lane {
-                        Some(d) if l == *t && !s.is_type(d) => return Err(E(format!("Inject: lane {t} is declared {d}, got {s}"))),
-                        None if l != *t => return Err(E(format!("inject: lane {l} has no shape"))),
-                        _ => {}
-                    }
-                }
-                Ok(())
-            }
             ShapeOp::Unweave => ok(s.elem().and_then(|e| e.lanes()).is_some(), "unweave", "a list of sums"),
             ShapeOp::Weave => ok(
                 s.arity().is_some_and(|n| (2..=257).contains(&n) && s.field(0).elem().is_some_and(|t| t.is_int()) && (1..n).all(|i| s.field(i).elem().is_some())),
@@ -72,7 +73,6 @@ impl<'a> Heap<'a> {
             ShapeOp::Flatten => self.flatten(x),
             ShapeOp::Chunk(k) => self.chunk(x, *k),
             ShapeOp::Cut => self.cut(x),
-            ShapeOp::Inject(t, lanes) => self.inject(x, *t, lanes),
             ShapeOp::Unweave => self.unweave(x),
             ShapeOp::Weave => self.weave(x),
         }

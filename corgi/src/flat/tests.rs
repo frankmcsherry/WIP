@@ -407,11 +407,10 @@ fn a_borrowed_lane_is_never_written() {
 
 mod eval_tests {
     use crate::flat::col::ColData;
-    use crate::flat::eval::{eval, Builder, Op, Program};
+    use crate::{Builder, Graph, Op, NumOp, ArithOp, BinOp, BitOp, CmpOp};
     use crate::flat::heap::{BoundsIn, Heap, V};
     use crate::flat::inspect::Plain;
     use crate::{HostOp, Red, Scalar};
-    use crate::flat::kernels::{rows::RowsOp, shape::ShapeOp, wise::{Bin, WiseOp}};
 
     /// A host kernel for the tests: its declared shapes and its function on columns.
     struct K { name: &'static str, input: crate::Shape, output: crate::Shape, f: fn(&mut Heap<'_>, crate::Handle) -> crate::Handle }
@@ -452,23 +451,23 @@ mod eval_tests {
     #[test]
     fn call_runs_host_kernels() {
         use std::sync::Arc;
-        let one = |k: Arc<dyn crate::HostKernel>| { let mut b = Builder::default(); let i = b.input(); let c = b.op(Op::Call(HostOp(k)), i); b.finish(c) };
+        let one = |k: Arc<dyn crate::HostKernel>| { let mut b = Builder::<NumOp>::default(); let i = b.input(); let c = b.add(NumOp::Host(HostOp(k)), vec![i]); b.finish(c) };
         let mut h = Heap::new();
         let x = h.leaf(ColData::f64(vec![4.0, 9.0, 2.25]));
-        let out = eval(&mut h, &one(Arc::new(sqrt())), x);
+        let out = h.eval(&one(Arc::new(sqrt())), x).unwrap();
         assert_eq!(h.floats(&out), &[2.0, 3.0, 1.5]);
         let x = h.leaf(ColData::i64(vec![0, 1, 255, 256]));
-        let out = eval(&mut h, &one(Arc::new(bit_length())), x);
+        let out = h.eval(&one(Arc::new(bit_length())), x).unwrap();
         assert_eq!(&*h.ints(&out), &[0, 1, 8, 9]);
         // A pair, gathered (so a route), its rows reordered.
         let (a, b) = (h.leaf(ColData::f64(vec![2.0, 3.0])), h.leaf(ColData::f64(vec![3.0, 2.0])));
         let pair = h.prod([a, b]);
         let routed = h.gather(&[&pair], &[0, 0, 0], &[1, 0, 1]);
         h.release(pair);
-        let out = eval(&mut h, &one(Arc::new(pow())), routed);
+        let out = h.eval(&one(Arc::new(pow())), routed).unwrap();
         assert_eq!(h.floats(&out), &[9.0, 8.0, 9.0]);
         let x = h.leaf(ColData::f64(Vec::new()));
-        let out = eval(&mut h, &one(Arc::new(sqrt())), x);
+        let out = h.eval(&one(Arc::new(sqrt())), x).unwrap();
         assert_eq!(h.rows(&out), 0);
         // A routed list inside a pair: the kernel reads its row ends as a plain list.
         let e = h.leaf(ColData::u8(b"abcdef".to_vec()));
@@ -477,7 +476,7 @@ mod eval_tests {
         h.release(words);
         let k = h.leaf(ColData::i64(vec![1, 2]));
         let x = h.prod([routed, k]);
-        let out = eval(&mut h, &one(Arc::new(lens())), x);
+        let out = h.eval(&one(Arc::new(lens())), x).unwrap();
         assert_eq!(&*h.ints(&out), &[3, 2]);
     }
 
@@ -501,23 +500,25 @@ mod eval_tests {
     /// rows give the declared output without calling the kernel.
     #[test]
     fn call_is_typed_from_declared_shapes() {
-        use crate::flat::eval::Eval;
         use crate::Shape;
         use std::sync::Arc;
-        let mut b = Builder::default();
+        let mut b = Builder::<NumOp>::default();
         let i = b.input();
-        let c = b.op(Op::Call(HostOp(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_, _| panic!("called") }))), i);
+        let c = b.add(NumOp::Host(HostOp(Arc::new(K { name: "never", input: crate::Shape::Int, output: crate::Shape::Float, f: |_, _| panic!("called") }))), vec![i]);
         let p = b.finish(c);
-        assert_eq!(Eval::default().shape_of(&p, &Shape::Int).unwrap(), Shape::Float);
-        assert!(Eval::default().shape_of(&p, &Shape::Float).is_err());
+        assert_eq!(crate::shape_of(&p, &Shape::Int).unwrap(), Shape::Float);
+        assert!(crate::shape_of(&p, &Shape::Float).is_err());
     }
 
-    /// The bridge carries corgi's host op into flat as a call of the same kernel.
     #[test]
-    fn bridge_calls_the_host_ops_kernel() {
-        use std::sync::Arc;
-        let op = crate::NumOp::Host(crate::HostOp(Arc::new(bit_length())));
-        assert!(matches!(crate::flat::bridge::op_of(&op), Op::Call(c) if c.0.name() == "bit_length"));
+    fn graph_calls_the_supplied_kernel() {
+        let mut b = Builder::<NumOp>::default();
+        let i = b.input();
+        let x = b.add(NumOp::Host(HostOp(std::sync::Arc::new(bit_length()))), vec![i]);
+        let mut h = Heap::new();
+        let input = h.i64(vec![1, 7, 8]);
+        let out = h.eval(&b.finish(x), input).unwrap();
+        assert_eq!(&*h.ints(&out), &[1, 3, 4]);
     }
 
     /// Import borrows native columns and reads like an independent frame copy.
@@ -584,15 +585,15 @@ mod eval_tests {
     }
 
     /// `input map (x -> ((x, 3) mul, 1) add)`
-    fn map_affine() -> Program {
-        let mut body = Builder::default();
+    fn map_affine() -> Graph<NumOp> {
+        let mut body = Builder::<NumOp>::default();
         let x = body.input();
-        let m = body.op(WiseOp::BinK(Bin::Mul, Scalar::Int(3), false), x);
-        let a = body.op(WiseOp::BinK(Bin::Add, Scalar::Int(1), false), m);
+        let m = body.add(ArithOp::BinImm(BinOp::Mul, Scalar::Int(3)), vec![x]);
+        let a = body.add(ArithOp::BinImm(BinOp::Add, Scalar::Int(1)), vec![m]);
         let body = body.finish(a);
-        let mut b = Builder::default();
+        let mut b = Builder::<NumOp>::default();
         let i = b.input();
-        let o = b.op(Op::Map(body), i);
+        let o = b.add(Op::MapList(Box::new(body)), vec![i]);
         b.finish(o)
     }
 
@@ -601,7 +602,7 @@ mod eval_tests {
         let mut h = Heap::new();
         let v = list(&mut h, &[&[1, 2], &[], &[3]]);
         let before = { let s = h.share(&v); let e = h.elems(s); let p = h.ints(&e).as_ptr(); h.release(e); p };
-        let out = eval(&mut h, &map_affine(), v);
+        let out = h.eval(&map_affine(), v).unwrap();
         assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
         let e = h.elems(out);
         assert_eq!(h.ints(&e).as_ptr(), before, "the elements were written where they were");
@@ -612,7 +613,7 @@ mod eval_tests {
         let mut h = Heap::new();
         let v = list(&mut h, &[&[1, 2], &[], &[3]]);
         let keep = h.share(&v);
-        let out = eval(&mut h, &map_affine(), v);
+        let out = h.eval(&map_affine(), v).unwrap();
         assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
         assert_eq!(h.plain(&keep), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![1, 2, 3]))));
     }
@@ -620,67 +621,67 @@ mod eval_tests {
     #[test]
     fn a_pair_read_twice() {
         // let (a, b) = input in ((a, b) add, (a, b) mul)
-        let mut b = Builder::default();
+        let mut b = Builder::<NumOp>::default();
         let i = b.input();
-        let x = b.op(Op::Field(0), i);
-        let y = b.op(Op::Field(1), i);
-        let p = b.tuple(&[x, y]);
-        let s = b.op(WiseOp::Bin(Bin::Add), p);
-        let q = b.tuple(&[x, y]);
-        let m = b.op(WiseOp::Bin(Bin::Mul), q);
-        let o = b.tuple(&[s, m]);
+        let x = b.add(Op::Field(0), vec![i]);
+        let y = b.add(Op::Field(1), vec![i]);
+        let p = b.tuple(vec![x, y]);
+        let s = b.add(ArithOp::Bin(BinOp::Add), vec![p]);
+        let q = b.tuple(vec![x, y]);
+        let m = b.add(ArithOp::Bin(BinOp::Mul), vec![q]);
+        let o = b.tuple(vec![s, m]);
         let prog = b.finish(o);
         let mut h = Heap::new();
         let a = h.leaf(ColData::i64(vec![1, 2, 3]));
         let c = h.leaf(ColData::i64(vec![10, 20, 30]));
         let v = h.prod([a, c]);
-        let out = eval(&mut h, &prog, v);
+        let out = h.eval(&prog, v).unwrap();
         assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![11, 22, 33]), Plain::Ints(vec![10, 40, 90])]));
     }
 
     #[test]
     fn fold_add_and_len() {
         // (input fold_add, input len)
-        let mut b = Builder::default();
+        let mut b = Builder::<NumOp>::default();
         let i = b.input();
-        let f = b.op(RowsOp::Reduce(Red::Add), i);
-        let l = b.op(ShapeOp::Len, i);
-        let o = b.tuple(&[f, l]);
+        let f = b.add(ArithOp::Reduce(Red::Add), vec![i]);
+        let l = b.add(Op::Len, vec![i]);
+        let o = b.tuple(vec![f, l]);
         let prog = b.finish(o);
         let mut h = Heap::new();
         let v = list(&mut h, &[&[1, 2], &[], &[3, 4, 5]]);
-        let out = eval(&mut h, &prog, v);
+        let out = h.eval(&prog, v).unwrap();
         assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![3, 0, 12]), Plain::Ints(vec![2, 0, 3])]));
     }
 
     /// `let (s, xs) = input in (s, xs) fold ((acc, x) -> (acc, x) add)`
-    fn fold_sum() -> Program {
-        let mut body = Builder::default();
+    fn fold_sum() -> Graph<NumOp> {
+        let mut body = Builder::<NumOp>::default();
         let p = body.input();
-        let o = body.op(WiseOp::Bin(Bin::Add), p);
+        let o = body.add(ArithOp::Bin(BinOp::Add), vec![p]);
         let body = body.finish(o);
-        let mut b = Builder::default();
+        let mut b = Builder::<NumOp>::default();
         let i = b.input();
-        let o = b.op(Op::Fold(body), i);
+        let o = b.add(Op::Fold(Box::new(body)), vec![i]);
         b.finish(o)
     }
 
     /// `(s, xs) fold ((acc, x) -> ((acc.0, x) add, (acc.1, 1) add))`: a sum and a count.
-    fn fold_sum_count() -> Program {
-        let mut body = Builder::default();
+    fn fold_sum_count() -> Graph<NumOp> {
+        let mut body = Builder::<NumOp>::default();
         let p = body.input();
-        let acc = body.op(Op::Field(0), p);
-        let x = body.op(Op::Field(1), p);
-        let a0 = body.op(Op::Field(0), acc);
-        let a1 = body.op(Op::Field(1), acc);
-        let t = body.tuple(&[a0, x]);
-        let s = body.op(WiseOp::Bin(Bin::Add), t);
-        let c = body.op(WiseOp::BinK(Bin::Add, Scalar::Int(1), false), a1);
-        let o = body.tuple(&[s, c]);
+        let acc = body.add(Op::Field(0), vec![p]);
+        let x = body.add(Op::Field(1), vec![p]);
+        let a0 = body.add(Op::Field(0), vec![acc]);
+        let a1 = body.add(Op::Field(1), vec![acc]);
+        let t = body.tuple(vec![a0, x]);
+        let s = body.add(ArithOp::Bin(BinOp::Add), vec![t]);
+        let c = body.add(ArithOp::BinImm(BinOp::Add, Scalar::Int(1)), vec![a1]);
+        let o = body.tuple(vec![s, c]);
         let body = body.finish(o);
-        let mut b = Builder::default();
+        let mut b = Builder::<NumOp>::default();
         let i = b.input();
-        let o = b.op(Op::Fold(body), i);
+        let o = b.add(Op::Fold(Box::new(body)), vec![i]);
         b.finish(o)
     }
 
@@ -691,43 +692,42 @@ mod eval_tests {
     /// in place. `LATTICE_N` sets the list's length, for measuring.
     #[test]
     fn times_below_each_time_in_linear_memory() {
-        use crate::flat::kernels::moves::MoveOp;
         use crate::Pred;
         let body2 = {
-            let mut b = Builder::default();
+            let mut b = Builder::<NumOp>::default();
             let p = b.input();
-            let (s, u) = (b.op(Op::Field(0), p), b.op(Op::Field(1), p));
-            let (t, c) = (b.op(Op::Field(0), s), b.op(Op::Field(1), s));
-            let (ta, tb, ua, ub) = (b.op(Op::Field(0), t), b.op(Op::Field(1), t), b.op(Op::Field(0), u), b.op(Op::Field(1), u));
-            let (pa, pb, pn) = (b.tuple(&[ua, ta]), b.tuple(&[ub, tb]), b.tuple(&[u, t]));
-            let (la, lb, ne) = (b.op(WiseOp::Cmp(Pred::Le), pa), b.op(WiseOp::Cmp(Pred::Le), pb), b.op(WiseOp::Cmp(Pred::Ne), pn));
-            let ab = b.tuple(&[la, lb]);
-            let m1 = b.op(WiseOp::Bin(Bin::And), ab);
-            let m1n = b.tuple(&[m1, ne]);
-            let m = b.op(WiseOp::Bin(Bin::And), m1n);
-            let cm = b.tuple(&[c, m]);
-            let c2 = b.op(WiseOp::Bin(Bin::Add), cm);
-            let o = b.tuple(&[t, c2]);
+            let (s, u) = (b.add(Op::Field(0), vec![p]), b.add(Op::Field(1), vec![p]));
+            let (t, c) = (b.add(Op::Field(0), vec![s]), b.add(Op::Field(1), vec![s]));
+            let (ta, tb, ua, ub) = (b.add(Op::Field(0), vec![t]), b.add(Op::Field(1), vec![t]), b.add(Op::Field(0), vec![u]), b.add(Op::Field(1), vec![u]));
+            let (pa, pb, pn) = (b.tuple(vec![ua, ta]), b.tuple(vec![ub, tb]), b.tuple(vec![u, t]));
+            let (la, lb, ne) = (b.add(CmpOp::Rel(Pred::Le), vec![pa]), b.add(CmpOp::Rel(Pred::Le), vec![pb]), b.add(CmpOp::Rel(Pred::Ne), vec![pn]));
+            let ab = b.tuple(vec![la, lb]);
+            let m1 = b.add(ArithOp::Bits(BitOp::And), vec![ab]);
+            let m1n = b.tuple(vec![m1, ne]);
+            let m = b.add(ArithOp::Bits(BitOp::And), vec![m1n]);
+            let cm = b.tuple(vec![c, m]);
+            let c2 = b.add(ArithOp::Bin(BinOp::Add), vec![cm]);
+            let o = b.tuple(vec![t, c2]);
             b.finish(o)
         };
         let body1 = {
-            let mut b = Builder::default();
+            let mut b = Builder::<NumOp>::default();
             let e = b.input();
-            let (ts, t) = (b.op(Op::Field(0), e), b.op(Op::Field(1), e));
-            let a = b.op(Op::Field(0), t);
-            let z = b.op(WiseOp::BinK(Bin::Mul, Scalar::Int(0), false), a);
-            let seed = b.tuple(&[t, z]);
-            let fi = b.tuple(&[seed, ts]);
-            let r = b.op(Op::Fold(body2), fi);
-            let o = b.op(Op::Field(1), r);
+            let (ts, t) = (b.add(Op::Field(0), vec![e]), b.add(Op::Field(1), vec![e]));
+            let a = b.add(Op::Field(0), vec![t]);
+            let z = b.add(ArithOp::BinImm(BinOp::Mul, Scalar::Int(0)), vec![a]);
+            let seed = b.tuple(vec![t, z]);
+            let fi = b.tuple(vec![seed, ts]);
+            let r = b.add(Op::Fold(Box::new(body2)), vec![fi]);
+            let o = b.add(Op::Field(1), vec![r]);
             b.finish(o)
         };
         let prog = {
-            let mut b = Builder::default();
+            let mut b = Builder::<NumOp>::default();
             let i = b.input();
-            let p = b.tuple(&[i, i]);
-            let c = b.op(MoveOp::CapList, p);
-            let o = b.op(Op::Map(body1), c);
+            let p = b.tuple(vec![i, i]);
+            let c = b.add(Op::CapList, vec![p]);
+            let o = b.add(Op::MapList(Box::new(body1)), vec![c]);
             b.finish(o)
         };
         let n: usize = std::env::var("LATTICE_N").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
@@ -745,7 +745,7 @@ mod eval_tests {
         let bl = h.leaf(ColData::i64(times.iter().map(|t| t.1).collect()));
         let e = h.prod([a, bl]);
         let x = h.list(BoundsIn::Ends(ColData::i64(vec![n as i64]).into()), e);
-        let out = eval(&mut h, &prog, x);
+        let out = h.eval(&prog, x).unwrap();
         let Plain::List(_, counts) = h.plain(&out) else { panic!("a list expected") };
         if n <= 2000 {
             let expect: Vec<i64> = times.iter().map(|t| times.iter().filter(|u| u.0 <= t.0 && u.1 <= t.1 && *u != t).count() as i64).collect();
@@ -760,14 +760,14 @@ mod eval_tests {
     fn fold_reads_a_routed_list_in_place() {
         // `(s, xs) foldscan ((acc, x) -> ((acc, x) add, (acc, x) add))`: running sums.
         let scan = {
-            let mut body = Builder::default();
+            let mut body = Builder::<NumOp>::default();
             let p = body.input();
-            let s = body.op(WiseOp::Bin(Bin::Add), p);
-            let o = body.tuple(&[s, s]);
+            let s = body.add(ArithOp::Bin(BinOp::Add), vec![p]);
+            let o = body.tuple(vec![s, s]);
             let body = body.finish(o);
-            let mut b = Builder::default();
+            let mut b = Builder::<NumOp>::default();
             let i = b.input();
-            let o = b.op(Op::FoldScan(body), i);
+            let o = b.add(Op::FoldScan(Box::new(body)), vec![i]);
             b.finish(o)
         };
         for prog in [fold_sum(), scan] {
@@ -779,7 +779,7 @@ mod eval_tests {
             let held = h.share(&routed);
             let seed = h.leaf(ColData::i64(vec![100, 200, 300, 400, 500, 600]));
             let v = h.prod([seed, routed]);
-            let out = eval(&mut h, &prog, v);
+            let out = h.eval(&prog, v).unwrap();
             assert!(matches!(h.header(&held).kind, crate::flat::heap::NodeKind::Select { .. }), "the fold resolved the route");
             match h.plain(&out) {
                 Plain::Ints(s) => assert_eq!(s, vec![106, 230, 300, 406, 500, 630]),
@@ -798,7 +798,7 @@ mod eval_tests {
         let seed = h.leaf(ColData::i64(vec![10, 20, 30, 40]));
         let xs = list(&mut h, &[&[1, 2], &[], &[3, 4, 5], &[7]]);
         let v = h.prod([seed, xs]);
-        let out = eval(&mut h, &fold_sum(), v);
+        let out = h.eval(&fold_sum(), v).unwrap();
         assert_eq!(h.plain(&out), Plain::Ints(vec![13, 20, 42, 47]));
     }
 
@@ -810,7 +810,7 @@ mod eval_tests {
         let seed = h.prod([s0, s1]);
         let xs = list(&mut h, &[&[5], &[1, 2, 3, 4], &[]]);
         let v = h.prod([seed, xs]);
-        let out = eval(&mut h, &fold_sum_count(), v);
+        let out = h.eval(&fold_sum_count(), v).unwrap();
         assert_eq!(h.plain(&out), Plain::Tuple(vec![Plain::Ints(vec![5, 10, 0]), Plain::Ints(vec![101, 204, 300])]));
     }
 
@@ -820,7 +820,7 @@ mod eval_tests {
         let seed = h.leaf(ColData::i64(vec![1, 2]));
         let xs = list(&mut h, &[&[1, 1], &[2, 2]]);
         let v = h.prod([seed, xs]);
-        let out = eval(&mut h, &fold_sum(), v);
+        let out = h.eval(&fold_sum(), v).unwrap();
         assert_eq!(h.plain(&out), Plain::Ints(vec![3, 6]));
     }
 
@@ -828,20 +828,20 @@ mod eval_tests {
     fn a_map_body_inside_a_longer_program() {
         // (input map (x -> (x, x) mul), input len): the body reads its input twice, and runs
         // while the outer program still has steps left to count.
-        let mut body = Builder::default();
+        let mut body = Builder::<NumOp>::default();
         let x = body.input();
-        let p = body.tuple(&[x, x]);
-        let m = body.op(WiseOp::Bin(Bin::Mul), p);
+        let p = body.tuple(vec![x, x]);
+        let m = body.add(ArithOp::Bin(BinOp::Mul), vec![p]);
         let body = body.finish(m);
-        let mut b = Builder::default();
+        let mut b = Builder::<NumOp>::default();
         let i = b.input();
-        let sq = b.op(Op::Map(body), i);
-        let l = b.op(ShapeOp::Len, i);
-        let o = b.tuple(&[sq, l]);
+        let sq = b.add(Op::MapList(Box::new(body)), vec![i]);
+        let l = b.add(Op::Len, vec![i]);
+        let o = b.tuple(vec![sq, l]);
         let prog = b.finish(o);
         let mut h = Heap::new();
         let v = list(&mut h, &[&[1, 2], &[3]]);
-        let out = eval(&mut h, &prog, v);
+        let out = h.eval(&prog, v).unwrap();
         assert_eq!(h.plain(&out), Plain::Tuple(vec![
             Plain::List(vec![2, 3], Box::new(Plain::Ints(vec![1, 4, 9]))),
             Plain::Ints(vec![2, 1]),
@@ -2637,14 +2637,13 @@ fn div_and_rem_by_a_constant_agree_with_wrapping_div() {
 }
 
 #[test]
-fn a_list_literal_compare_translates() {
+fn a_list_literal_compares_against_each_row() {
     // The literal is routed to every row for the comparison.
     let g = crate::optimize(&crate::parse_ml("(input, [1, 2]) eq").unwrap());
-    let prog = crate::flat::bridge::translate(&g);
     let input = col::list(vec![2, 2, 4, 6], col::ints(vec![1, 2, 1, 2, 2, 1]));
     let mut h = Heap::new();
     let x = input.import(&mut h);
-    let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
+    let out = h.eval(&g, x).unwrap();
     assert_eq!(h.ints(&out).to_vec(), vec![1, 0, 1, 0]);
 }
 
@@ -2675,10 +2674,9 @@ fn publication_preserves_computed_float_bits() {
     ] {
         let g = crate::optimize(&crate::parse_ml(src).unwrap());
         let want = crate::eval_graph(&g, input.clone());
-        let prog = crate::flat::bridge::translate(&g);
         let mut h = Heap::new();
         let x = input.import(&mut h);
-        let out = crate::flat::eval::Eval::default().run(&mut h, &prog, x);
+        let out = h.eval(&g, x).unwrap();
         let (column, field) = if src.contains(" scan_") {
             (h.split_list(out).1, want.root().child(0).unwrap())
         } else {
@@ -2722,7 +2720,7 @@ fn ranges_and_limits_at_the_edges_of_i64() {
     }
 }
 
-/// Per-node typing includes dead nodes and omits steps internal to a translation.
+/// Per-node typing includes dead nodes and omits the nodes of closed bodies.
 mod typing {
     use crate::Shape as C;
     fn shapes() -> Vec<C> {
@@ -2858,17 +2856,27 @@ fn float_immediates_preserve_order_keys() {
     }
 }
 
+#[cfg(feature = "profile")]
 #[test]
-fn profile_names_decode_float_immediates() {
+fn profile_names_decode_float_immediates_in_nested_calls() {
     use crate::flat::col::key;
-    use crate::flat::eval::Op;
-    use crate::flat::kernels::wise::{Bin, WiseOp};
-    use crate::{Pred, Scalar};
+    use crate::{ArithOp, BinOp, Builder, CmpOp, NumOp, Op, Pred, Scalar};
 
-    let mul = WiseOp::BinK(Bin::Mul, Scalar::Float(key(1.5)), false);
-    let lt = WiseOp::CmpK(Pred::Lt, Scalar::Float(key(-0.0)));
-    assert_eq!(Op::Wise(mul).name(), "Wise(BinK(Mul, F(1.5), false))");
-    assert_eq!(Op::Wise(lt).name(), "Wise(CmpK(Lt, F(-0.0)))");
+    let mut body = Builder::<NumOp>::default();
+    let i = body.input();
+    let m = body.add(ArithOp::BinImm(BinOp::Mul, Scalar::Float(key(1.5))), vec![i]);
+    let lt = body.add(CmpOp::RelImm(Pred::Lt, Scalar::Float(key(-0.0))), vec![m]);
+    let mut b = Builder::<NumOp>::default();
+    let i = b.input();
+    let map = b.add(Op::MapList(Box::new(body.finish(lt))), vec![i]);
+    let g = b.finish(map);
+    let p = crate::Program::from_graph(g);
+    let report = p.profile(&col::list(vec![1, 3], col::floats(vec![2., 1., 3.])));
+    assert!(report.windows(2).all(|w| w[0].2 >= w[1].2));
+    assert_eq!(report.len(), 3);
+    for name in ["Map", "Wise(BinK(Mul, F(1.5), false))", "Wise(CmpK(Lt, F(-0.0)))"] {
+        assert!(report.iter().any(|(label, count, _)| label == name && *count == 1), "{report:?}");
+    }
 }
 
 #[test]

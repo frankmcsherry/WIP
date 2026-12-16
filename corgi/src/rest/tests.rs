@@ -1,9 +1,7 @@
 use crate::columns as col;
 use super::*;
 use crate::flat::{
-    bridge,
     col::ColData,
-    eval,
     heap::{BoundsIn, Heap, TagsIn, V},
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -169,7 +167,7 @@ fn borrowed_input_and_owned_output() {
             assert!(h.leaf_i64s_mut(&v).is_none());
         }
         let graph = crate::parse_ml("(input, 1) add").unwrap();
-        let v = eval::eval(&mut h, &bridge::translate(&graph), v);
+        let v = h.eval(&graph, v).unwrap();
         write(&mut h, &v, LIMITS).unwrap()
     };
     drop(value);

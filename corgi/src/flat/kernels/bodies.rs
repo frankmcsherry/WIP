@@ -9,11 +9,11 @@ use crate::flat::heap::TypeError;
 impl<'a> Heap<'a> {
     /// The shape rule of an op with a body, on its operand; the body's own rules are checked
     /// when it runs (on zero rows too).
-    pub(crate) fn check_body(&self, op: &crate::flat::eval::Op, x: &V) -> Result<(), TypeError> {
-        use crate::flat::eval::Op;
+    pub(crate) fn check_body(&self, op: &crate::Op<crate::NumOp>, x: &V) -> Result<(), TypeError> {
+        use crate::Op;
         let s = self.sh(x);
         match op {
-            Op::Map(_) => if s.elem().is_some() { Ok(()) } else { TypeError::expected("map", "a list", s) },
+            Op::MapList(_) => if s.elem().is_some() { Ok(()) } else { TypeError::expected("map", "a list", s) },
             Op::Fold(_) | Op::FoldScan(_) => if s.is_prod_of(2) && s.field(1).elem().is_some() { Ok(()) } else { TypeError::expected("fold", "(seed, list)", s) },
             Op::MapSum(arms) => {
                 let Some(n) = s.lanes() else { return TypeError::expected("match", "a sum", s) };
@@ -46,16 +46,17 @@ impl<'a> Heap<'a> {
         Ok(w)
     }
 
-    /// A sum with `f` applied to the lanes in `arms` (lane `arms[i]` gets `f(i, lane)`); the
+    /// A sum with `f` applied to the lanes in `arms` (each listed lane gets its body); the
     /// tags and the other lanes are kept. A sum held alone is rewritten in place; a shared one
     /// gets a new header, sharing its tags.
-    pub(crate) fn map_lanes(&mut self, x: V, arms: &[usize], mut f: impl FnMut(&mut Self, usize, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
+    pub(crate) fn map_lanes(&mut self, x: V, arms: &[(usize, crate::Graph<crate::NumOp>)],
+        mut f: impl FnMut(&mut Self, &crate::Graph<crate::NumOp>, V) -> Result<V, TypeError>) -> Result<V, TypeError> {
         self.flat(&x);
         let NodeKind::Sum { start, n, .. } = self.hdrs[x.0].kind else { panic!("match on a non-sum") };
         if self.hdrs[x.0].refs == 1 {
-            for (i, &k) in arms.iter().enumerate() {
+            for (k, body) in arms {
                 // The sum's slot hands its count to the lane's handle, and takes the result's.
-                let out = f(self, i, V(self.kids[start + k]))?;
+                let out = f(self, body, V(self.kids[start + k]))?;
                 self.kids[start + k] = out.0;
             }
             return Ok(x);
@@ -63,7 +64,7 @@ impl<'a> Heap<'a> {
         let mut lanes = Vec::with_capacity(n);
         for l in 0..n {
             let h = self.handle(self.kids[start + l]);
-            lanes.push(match arms.iter().position(|&k| k == l) { Some(i) => f(self, i, h)?, None => h });
+            lanes.push(match arms.iter().find(|(k, _)| *k == l) { Some((_, body)) => f(self, body, h)?, None => h });
         }
         let out = self.sum_like(x.0, lanes);
         self.release(x);

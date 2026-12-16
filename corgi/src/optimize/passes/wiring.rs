@@ -4,7 +4,7 @@ use crate::ops::{NumOp, Op};
 use crate::Shape;
 
 fn check_body(g: &mut Graph<NumOp>, input: &Shape) -> Result<(), String> {
-    let owned = Graph { nodes: std::mem::take(&mut g.nodes), output: g.output, flat: Default::default() };
+    let owned = Graph::new(std::mem::take(&mut g.nodes), g.output);
     *g = typed_wiring(owned, input)?;
     Ok(())
 }
@@ -74,6 +74,6 @@ pub(in crate::optimize) fn typed_wiring(g: Graph<NumOp>, input: &Shape) -> Resul
             node.inputs[0] = root.unwrap_or(node.inputs[0]);
         }
     }
-    let g = Graph { nodes: built, output: remap[g.output], flat: Default::default() };
+    let g = Graph::new(built, remap[g.output]);
     Ok(g)
 }

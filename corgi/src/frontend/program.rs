@@ -36,13 +36,13 @@ impl Program {
         shape_of(&self.graph, input)
     }
 
-    /// Run once and report each flat op's call count and exclusive time.
+    /// Run once and report each graph op's call count and exclusive time.
     #[cfg(feature = "profile")]
     pub fn profile(&self, input: &crate::ValidatedValue) -> Vec<(String, u64, std::time::Duration)> {
         let mut heap = crate::flat::heap::Heap::new();
         let x = input.import(&mut heap);
         let mut eval = crate::flat::eval::Eval::profiled();
-        eval.run(&mut heap, self.graph.program(), x);
+        eval.try_run(&mut heap, &self.graph, x).unwrap_or_else(|e| panic!("shape error: {}", e.0));
         eval.report()
     }
 

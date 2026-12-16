@@ -1,7 +1,7 @@
 # corgi::flat
 
 corgi's values held as flat headers in an arena, with kernels written against that representation.
-It runs corgi's compiled graphs (through `bridge`): `corgi::eval_graph`, `corgi::shape_of` and `Program` run and type graphs with it.
+It runs corgi's graphs directly: `corgi::eval_graph`, `corgi::shape_of` and `Program` run and type graphs with it.
 The optimizer uses the same evaluator for per-node typing and scalar constant folding.
 
 ## The representation
@@ -23,12 +23,12 @@ A node owns nothing; every field is an index.
 - `col`, `heap`: columns and the arena, with routes and gather.
 - `kernels`: six families (`shape`, `moves`, `wise`, `rows`, `order`, `bodies`), each but `bodies` an op enum and one function that applies it; families do not depend on each other, except that `order` uses `wise`'s comparison and `rows`'s monoids.
   In `order`, each kind of node sorts its own rows within the runs the columns before it left, and hands its parts the same task.
-- `eval`: programs of ops and the evaluator.
-- `bridge` translates graphs and shapes. The `rest` module imports validated frames into the heap and publishes results.
-  The bridge translates immediate arithmetic, bitwise operations and min/max to `BinK` and immediate comparisons to `CmpK`.
+- `eval` runs graph nodes in dependency order. Each graph caches its read counts for last-use moves.
+  Immediate arithmetic, bitwise operations and min/max select `BinK` and immediate comparisons select `CmpK`.
   The ordinary `bin` kernel also recognizes constant integer columns and calls `bin_k`.
-- Evaluation and output typing cache a graph's translation.
-Per-node typing translates with a temporary map from each graph node to its final flat step.
+- Typing runs the graph on zero rows. Per-node typing observes every outer result, including dead nodes.
+- `rest` imports validated frames into the heap and publishes results. Inputs can borrow their lanes.
+  A literal copies its one-row frame into the heap and routes every anchor row to entry zero.
 
 ## Checking and measuring
 

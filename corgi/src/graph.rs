@@ -30,34 +30,44 @@ pub(crate) struct Node<O> {
 pub struct Graph<O> {
     pub(crate) nodes: Vec<Node<O>>,
     pub(crate) output: usize,
-    /// The graph as a flat program, translated on first use and kept: see [`FlatCache`].
-    pub(crate) flat: FlatCache,
+    reads: Reads,
 }
 
-/// A graph's flat program, translated when the graph is first run or typed and kept for later
-/// calls. It is not part of the graph's value: graphs compare and hash by their nodes alone, and a
-/// clone starts without it, since the passes that rewrite a graph start from a clone or rebuild it.
+/// Read counts belong to this wiring alone. They do not participate in
+/// identity, and a clone or a rewritten graph starts cold.
 #[derive(Default)]
-pub(crate) struct FlatCache(std::sync::OnceLock<crate::flat::eval::Program>);
+struct Reads(std::sync::OnceLock<Vec<usize>>);
 
-impl Clone for FlatCache {
-    fn clone(&self) -> Self { FlatCache::default() }
+impl Clone for Reads {
+    fn clone(&self) -> Self { Reads::default() }
 }
-impl PartialEq for FlatCache {
+impl PartialEq for Reads {
     fn eq(&self, _: &Self) -> bool { true }
 }
-impl Eq for FlatCache {}
-impl std::hash::Hash for FlatCache {
+impl Eq for Reads {}
+impl std::hash::Hash for Reads {
     fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
-impl std::fmt::Debug for FlatCache {
+impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("..") }
 }
 
-impl Graph<NumOp> {
-    /// The graph as a flat program, translated on first use.
-    pub(crate) fn program(&self) -> &crate::flat::eval::Program {
-        self.flat.0.get_or_init(|| crate::flat::bridge::translate(self))
+impl<O> Graph<O> {
+    pub(crate) fn new(nodes: Vec<Node<O>>, output: usize) -> Self {
+        Self { nodes, output, reads: Reads::default() }
+    }
+
+    /// Each edge reads once, including repeated tuple fields. Returning the
+    /// output is one more read, even if later nodes also consume it.
+    pub(crate) fn reads(&self) -> &[usize] {
+        self.reads.0.get_or_init(|| {
+            let mut counts = vec![0; self.nodes.len()];
+            for n in &self.nodes {
+                for &i in &n.inputs { counts[i] += 1; }
+            }
+            counts[self.output] += 1;
+            counts
+        })
     }
 }
 
@@ -116,8 +126,8 @@ pub fn eval_graph(g: &Graph<NumOp>, arg: Root) -> Root {
     publish(&mut h, out).expect("publish graph output")
 }
 
-/// The output shape of the graph on input of shape `input`, or its first shape error: the graph's
-/// flat program run on zero rows, which builds headers and no columns.
+/// The output shape of the graph on input of shape `input`, or its first shape error: by running
+/// the graph on zero rows.
 pub fn shape_of(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
     crate::flat::shape(g, input)
 }
@@ -127,11 +137,10 @@ pub fn shape_of(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
 /// frames and their nodes do not appear in the enclosing graph's result.
 pub fn node_shapes(graph: &Graph<NumOp>, input: &Shape) -> Result<Vec<Shape>, String> {
     use crate::flat::{eval::Eval, heap::Heap};
-    let program = graph.program();
     let mut shapes = Vec::with_capacity(graph.node_count());
     let mut heap = Heap::new();
     let arg = heap.empty(input);
-    Eval::default().run_steps(&mut heap, program, arg, |h, value| {
+    Eval::default().run_graph(&mut heap, graph, arg, |h, value| {
         shapes.push(h.shape(value));
     }).map_err(|e| e.0)?;
     debug_assert_eq!(shapes.len(), graph.node_count());
@@ -184,6 +193,67 @@ impl<O: OpLike> Builder<O> {
         at[g.output]
     }
     pub fn finish(self, output: usize) -> Graph<O> {
-        Graph { nodes: self.nodes, output, flat: FlatCache::default() }
+        Graph::new(self.nodes, output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{columns as col, Op};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    #[test]
+    fn read_counts_are_per_graph_and_do_not_affect_identity() {
+        let hash = |g: &Graph<NumOp>| {
+            let mut h = DefaultHasher::new();
+            g.hash(&mut h);
+            h.finish()
+        };
+        let mut b = Builder::<NumOp>::default();
+        let i = b.input();
+        let x = b.add(Op::Enlist, vec![i]);
+        b.tuple(vec![x, x]);
+        let g = b.finish(x);
+        let cold = g.clone();
+        let before = hash(&g);
+        for _ in 0..2 {
+            assert_eq!(eval_graph(&g, col::ints(vec![3])), col::list(vec![1], col::ints(vec![3])));
+            assert_eq!(g.reads(), &[1, 3, 0]);
+        }
+        assert_eq!(cold, g);
+        assert_eq!(hash(&g), before);
+        assert_eq!(format!("{cold:?}"), format!("{g:?}"));
+        assert!(g.clone().reads.0.get().is_none());
+    }
+
+    #[test]
+    fn tuple_without_fields_uses_argument_length_with_or_without_input() {
+        for present in [false, true] {
+            let mut b = Builder::<NumOp>::default();
+            if present { b.input(); }
+            let unit = b.tuple(vec![]);
+            assert_eq!(eval_graph(&b.finish(unit), col::ints(vec![4, 5])), col::unit(2));
+        }
+    }
+
+    #[test]
+    fn closed_bodies_check_dead_nodes_in_their_own_frame() {
+        let graph = |dead| {
+            let mut body = Builder::<NumOp>::default();
+            let i = body.input();
+            body.add(dead, vec![i]);
+            let mut b = Builder::<NumOp>::default();
+            let list = b.input();
+            let out = b.add(Op::MapList(Box::new(body.finish(i))), vec![list]);
+            b.add(Op::Len, vec![out]);
+            b.finish(out)
+        };
+        let shape = Shape::List(Box::new(Shape::Int));
+        let g = graph(Op::Unit);
+        assert_eq!(node_shapes(&g, &shape).unwrap(), [shape.clone(), shape.clone(), Shape::Int]);
+        let NodeKind::Op(NumOp::Core(Op::MapList(body))) = &g.nodes[1].kind else { unreachable!() };
+        assert_eq!(body.reads.0.get().unwrap(), &[2, 0]);
+        assert!(node_shapes(&graph(Op::Len), &shape).is_err());
     }
 }

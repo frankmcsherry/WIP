@@ -6,9 +6,8 @@
 //!   and the macros that match a column's storage once (`with_ints`, `with_int_slice`).
 //! - [`heap`]: the arena of headers: read, build, share and release, take apart; routes and gather.
 //! - [`kernels`]: the ops, one file per family.
-//! - [`eval`]: programs of ops, and the evaluator that runs them.
+//! - [`eval`]: graph execution and shape checking.
 //! - `inspect` provides plain vectors and text for tests.
-//! - [`bridge`]: logical shapes and graph translation.
 
 // `with_int_slice` compiles one loop per storage, reading each element through `i64::from`; for
 // the `i64` storage that conversion is the identity, which is what the loop is written to allow.
@@ -20,7 +19,6 @@ pub mod kernels;
 pub mod eval;
 #[cfg(test)]
 mod inspect;
-pub mod bridge;
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +27,8 @@ use crate::{Graph, NumOp, Shape};
 
 /// The output shape of `g` on input of shape `input`, by running it on zero rows.
 pub(crate) fn shape(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
-    let p = g.program();
-    eval::Eval::default().shape_of(p, input).map_err(|e| e.0)
+    let mut h = heap::Heap::new();
+    let arg = h.empty(input);
+    let out = h.eval(g, arg)?;
+    Ok(h.shape(&out))
 }

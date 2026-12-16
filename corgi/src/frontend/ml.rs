@@ -1206,11 +1206,12 @@ fn lower_body(pat: &Pat, body: &E) -> Result<Graph<NumOp>, String> {
 
 /// append `Tuple([out, out])` to a body `(T,A)->B`, making it `(T,A)->(B,B)` — the `FoldScan` body
 /// that re-expresses `scan`: the new state and the emitted output are both the running accumulator.
-fn dup_output(mut g: Graph<NumOp>) -> Graph<NumOp> {
+fn dup_output(g: Graph<NumOp>) -> Graph<NumOp> {
     let out = g.output;
-    let tup = g.nodes.len();
-    g.nodes.push(Node { kind: NodeKind::Tuple, inputs: vec![out, out] });
-    Graph { nodes: g.nodes, output: tup, flat: Default::default() }
+    let mut nodes = g.nodes;
+    let tup = nodes.len();
+    nodes.push(Node { kind: NodeKind::Tuple, inputs: vec![out, out] });
+    Graph::new(nodes, tup)
 }
 
 fn lower(e: &E, env: &Env, b: &mut Builder<NumOp>) -> Result<usize, String> {
