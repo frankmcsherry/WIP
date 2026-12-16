@@ -6,11 +6,41 @@ use crate::flat::{
 };
 use crate::{Demand, Graph, Handle as V, Heap, NumOp, Shape};
 
-/// List boundaries, either (width, rows) or exclusive ends.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Partition {
+/// Owned list boundaries, independent of the heap and the element handle.
+pub struct Partition(Bounds);
+
+enum Bounds {
     Stride(usize, usize),
     Ends(Vec<usize>),
+}
+
+impl Partition {
+    /// Exclusive end of each row in the flattened elements.
+    pub fn ends(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        let rows = match &self.0 {
+            Bounds::Stride(_, n) => *n,
+            Bounds::Ends(xs) => xs.len(),
+        };
+        (0..rows).map(|i| match &self.0 {
+            Bounds::Stride(k, _) => (i + 1) * k,
+            Bounds::Ends(xs) => xs[i],
+        })
+    }
+
+    /// Gather indices repeating each parent once per element. None means identity.
+    pub fn parents(&self) -> Option<Vec<usize>> {
+        let total = match &self.0 {
+            Bounds::Stride(1, _) | Bounds::Stride(_, 0) => return None,
+            Bounds::Stride(k, n) => k * n,
+            Bounds::Ends(xs) if xs.iter().copied().eq(1..=xs.len()) => return None,
+            Bounds::Ends(xs) => xs.last().copied().unwrap_or(0),
+        };
+        let mut parents = Vec::with_capacity(total);
+        for (row, end) in self.ends().enumerate() {
+            parents.resize(end, row);
+        }
+        Some(parents)
+    }
 }
 
 impl<'h> Heap<'h> {
@@ -98,10 +128,10 @@ impl<'h> Heap<'h> {
         self.flat(&v);
         let ends = self.ends(v.id());
         let part = match ends.width() {
-            Some(k) => Partition::Stride(k, self.rows(&v)),
-            None => Partition::Ends(ends.to_vec()),
+            Some(k) => Bounds::Stride(k, self.rows(&v)),
+            None => Bounds::Ends(ends.to_vec()),
         };
-        (part, self.elems(v))
+        (Partition(part), self.elems(v))
     }
 
     /// Consume the input by running the graph. Discard the heap
@@ -159,4 +189,22 @@ impl<'h> Heap<'h> {
         self.release(v);
         out
     }
+}
+
+#[test]
+fn partition_parents() {
+    for bounds in [Bounds::Stride(1, 3), Bounds::Ends(vec![1, 2, 3]), Bounds::Stride(4, 0), Bounds::Ends(vec![])] {
+        assert_eq!(Partition(bounds).parents(), None);
+    }
+    for bounds in [Bounds::Stride(0, 2), Bounds::Ends(vec![0, 0])] {
+        assert_eq!(Partition(bounds).parents(), Some(vec![]));
+    }
+    assert_eq!(Partition(Bounds::Ends(vec![0, 2, 2, 3])).parents(), Some(vec![1, 1, 3]));
+    let mut h = Heap::new();
+    let elems = h.unit(4);
+    let list = h.list_stride(2, 2, elems).unwrap();
+    let (part, elems) = h.split_list(list);
+    h.release(elems);
+    assert!(matches!(part.0, Bounds::Stride(2, 2)));
+    assert_eq!(part.parents(), Some(vec![0, 0, 1, 1]));
 }

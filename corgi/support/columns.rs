@@ -1,5 +1,5 @@
 //! Shared fixture builders for tests and benchmarks. Publish through the public frame API.
-use corgi::{Handle, Heap, Limits, Shape, ValidatedValue, Run, publish};
+use corgi::{Handle, Heap, Limits, Shape, ValidatedValue, Run, build, publish};
 pub use corgi::Root;
 
 pub const LIMITS: Limits = Limits {
@@ -10,17 +10,11 @@ pub fn finish(h: &mut Heap, v: Handle) -> Root {
     publish(h, v).unwrap()
 }
 
-fn build(f: impl FnOnce(&mut Heap) -> Handle) -> Root {
-    let mut h = Heap::new();
-    let v = f(&mut h);
-    finish(&mut h, v)
-}
-
-pub fn ints(xs: Vec<i64>) -> Root { build(|h| h.i64(xs)) }
-pub fn bytes(xs: Vec<u8>) -> Root { build(|h| h.u8(xs)) }
-pub fn floats(xs: Vec<f64>) -> Root { build(|h| h.f64(xs)) }
-pub fn unit(rows: usize) -> Root { build(|h| h.unit(rows)) }
-pub fn empty(shape: &Shape) -> Root { build(|h| h.empty_for(shape)) }
+pub fn ints(xs: Vec<i64>) -> Root { build(|h| h.i64(xs)).unwrap() }
+pub fn bytes(xs: Vec<u8>) -> Root { build(|h| h.u8(xs)).unwrap() }
+pub fn floats(xs: Vec<f64>) -> Root { build(|h| h.f64(xs)).unwrap() }
+pub fn unit(rows: usize) -> Root { build(|h| h.unit(rows)).unwrap() }
+pub fn empty(shape: &Shape) -> Root { build(|h| h.empty_for(shape)).unwrap() }
 
 pub fn prod(fields: Vec<Root>) -> Root {
     let mut h = Heap::new();

@@ -488,11 +488,8 @@ mod eval_tests {
             let (part, elems) = h.split_list(list);
             h.release(other);
             h.release(elems);
-            h.i64(match part {
-                crate::Partition::Stride(k, n) => vec![k as i64; n],
-                crate::Partition::Ends(ends) => ends.iter().zip(std::iter::once(0).chain(ends.iter().copied()))
-                    .map(|(e, s)| (e - s) as i64).collect(),
-            })
+            let mut start = 0;
+            h.i64(part.ends().map(|end| (end - std::mem::replace(&mut start, end)) as i64).collect())
         } }
     }
 
@@ -540,7 +537,7 @@ mod eval_tests {
             col::sum(vec![0, 0], vec![col::ints(vec![4, 5]), col::ints(Vec::new())]),
         ];
         for v in &values {
-            let copy = crate::ValidatedValue::copy_from(v.image().unwrap(), col::LIMITS).unwrap();
+            let copy = crate::ValidatedValue::copy_from(&v.encoded().unwrap(), col::LIMITS).unwrap();
             let (mut a, mut b) = (Heap::new(), Heap::new());
             let x = v.import(&mut a);
             let y = copy.import(&mut b);

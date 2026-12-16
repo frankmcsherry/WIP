@@ -198,7 +198,7 @@ fn main() {
                 let list = srcs[0].import(&mut heap);
                 let (partition, elems) = heap.split_list(list);
                 heap.release(elems);
-                assert_eq!(partition, corgi::Partition::Stride(k, at[0]));
+                assert!(partition.ends().eq((1..=at[0]).map(|i| i * k)));
                 let refs: Vec<_> = srcs.iter().map(Some).collect();
                 let t = best(reps, n, || { black_box(gather_lanes(black_box(&refs), &tags, &off)); });
                 println!("{:<52} {t:8.2} ns/row", format!("lanes  {lname}, fixed {k}"));

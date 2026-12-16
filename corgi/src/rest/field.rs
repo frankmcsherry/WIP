@@ -1,5 +1,4 @@
 use super::*;
-use crate::flat::col::key;
 use crate::{Scalar, Shape};
 
 /// A borrowed subtree. Child indices are local to their parent.
@@ -12,19 +11,8 @@ pub struct Field<'h> {
 impl ValidatedValue<'_> {
     pub fn root(&self) -> Field<'_> { Field { value: self, index: 0 } }
 
-    /// Original frame when retained. Unaligned input can live entirely in work storage.
-    pub fn image(&self) -> Option<&[u8]> { (!self.image.is_empty()).then(|| bytemuck::cast_slice(&self.image[..])) }
-
     pub fn max_node_rows(&self) -> usize { self.nodes.iter().map(|n| n.rows).max().unwrap() }
 
-    /// Retained bytes for the frame, directory and work buffer, respectively.
-    pub fn storage_bytes(&self) -> (usize, usize, usize) {
-        let words = match &self.image {
-            Cow::Borrowed(xs) => xs.len(),
-            Cow::Owned(xs) => xs.capacity(),
-        };
-        (8 * words, size_of::<Node>() * self.nodes.capacity(), 8 * self.work.capacity())
-    }
 }
 
 impl<'h> Field<'h> {
@@ -112,7 +100,7 @@ impl<'h> Field<'h> {
             return None;
         }
         match self.node().kind {
-            Data::Leaf(Kind::F64, _) => Some(Scalar::Float(key(self.floats()[0]))),
+            Data::Leaf(Kind::F64, _) => Some(Scalar::float(self.floats()[0])),
             Data::Leaf(k, Storage::Dense(at)) => Some(Scalar::Int(self.value.lane(at, k, 1).view().int(0))),
             Data::Leaf(_, Storage::Formula(f)) => Some(Scalar::Int(f.a)),
             _ => None,

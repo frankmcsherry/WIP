@@ -273,7 +273,7 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                 }
                 if float {
                     let x: f64 = text.parse().map_err(|_| format!("{}: '{text}' is not a float", at()))?;
-                    Tok::Lit(Scalar::Float(crate::flat::col::key(x)))
+                    Tok::Lit(Scalar::float(x))
                 } else if text.starts_with('-') {
                     let n: i64 = text.parse().map_err(|_| format!("{}: '{text}' does not fit in an Int (an i64)", at()))?;
                     Tok::Lit(Scalar::Int(n))
@@ -1136,7 +1136,7 @@ fn scalar(x: Scalar) -> Root {
     let v = match x {
         Scalar::Int(n) if u8::try_from(n).is_ok() => h.u8(vec![n as u8]),
         Scalar::Int(n) => h.i64(vec![n]),
-        Scalar::Float(k) => h.f64(vec![crate::flat::col::f64_of_key(k)]),
+        Scalar::Float(_) => h.f64(vec![x.as_float().unwrap()]),
     };
     publish(&mut h, v).expect("one scalar fits the literal format")
 }
@@ -1157,10 +1157,7 @@ fn column(h: &mut Heap, cs: &[&Const], shape: &Shape) -> Handle {
                 h.u8(xs.into_iter().map(|x| x as u8).collect())
             } else { h.i64(xs) }
         }
-        Shape::Float => h.f64(cs.iter().map(|c| match leaf(c) {
-            Scalar::Float(k) => crate::flat::col::f64_of_key(k),
-            Scalar::Int(_) => unreachable!("a Float constant"),
-        }).collect()),
+        Shape::Float => h.f64(cs.iter().map(|c| leaf(c).as_float().expect("a Float constant")).collect()),
         Shape::Unit => h.unit(cs.len()),
         Shape::Prod(fields) => {
             let children: Vec<_> = fields

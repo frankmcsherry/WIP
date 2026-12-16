@@ -7,6 +7,17 @@ use crate::flat::{
 };
 
 impl ValidatedValue<'_> {
+    /// Borrow the retained wire bytes or reconstruct them from the validated lanes.
+    pub fn encoded(&self) -> Result<Cow<'_, [u8]>> {
+        if !self.image.is_empty() {
+            return Ok(Cow::Borrowed(bytemuck::cast_slice(&self.image[..])));
+        }
+        let mut h = Heap::new();
+        let v = self.import(&mut h);
+        let words = write(&mut h, &v, LOCAL)?;
+        Ok(Cow::Owned(bytemuck::cast_slice(&words).to_vec()))
+    }
+
     /// Import into an existing arena. Reverse order makes every child available before its parent.
     pub fn import<'h>(&'h self, h: &mut Heap<'h>) -> V {
         self.root().import(h)

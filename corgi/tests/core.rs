@@ -1,6 +1,6 @@
 //! The runtime boundary, compiled using only crate-root imports.
 use corgi::{
-    parse_ml, write, Builder, Demand, Field, Handle, Heap, HostKernel, HostOp, Lens, Limits, NumOp, Op, Partition, Run,
+    parse_ml, write, Builder, Demand, Field, Handle, Heap, HostKernel, HostOp, Lens, Limits, NumOp, Op, Run,
     Shape, ValidatedValue,
 };
 use std::borrow::Cow;
@@ -28,11 +28,6 @@ fn selected_subtree_follows_each_child_run() {
     let frame = freeze(&mut h, pair);
     assert_eq!(frame.len(), 2);
     assert_eq!(frame.max_node_rows(), 3);
-    let (image, directory, work) = frame.storage_bytes();
-    if cfg!(target_endian = "little") {
-        assert!(image >= frame.image().unwrap().len());
-    }
-    assert!(directory > 0 && work > 0);
     let root: Field<'_> = frame.root();
     assert!(root.child(2).is_none());
     let left = root.child(0).unwrap();
@@ -53,7 +48,7 @@ fn selected_subtree_follows_each_child_run() {
     h.release(id);
     h.release(ids);
     let (bounds, elems) = h.split_list(list);
-    assert_eq!(bounds, Partition::Ends(vec![0, 3]));
+    assert!(bounds.ends().eq([0, 3]));
     assert_eq!(&*h.ints(&elems), &[1, 2, 3]);
     h.release(elems);
     let all = frame.import(&mut h);
@@ -68,7 +63,7 @@ fn projection_preserves_retained_unit_and_sum_positions() {
     let list = h.list_stride(1, 2, pair).unwrap();
     let missed = h.gather_rows(&list, &[0, 9]);
     let (part, elems) = h.split_list(missed);
-    assert_eq!(part, Partition::Ends(vec![1, 1]));
+    assert!(part.ends().eq([1, 1]));
     assert_eq!(h.rows(&elems), 1);
     h.release(elems);
     let lanes = vec![list, h.f64(vec![4.]), h.unit(0)];
@@ -92,7 +87,7 @@ fn projection_preserves_retained_unit_and_sum_positions() {
     let mut h = Heap::new();
     let list = lists.import(&mut h);
     let (part, elems) = h.split_list(list);
-    assert_eq!(part, Partition::Stride(1, 2));
+    assert!(part.ends().eq([1, 2]));
     h.release(elems);
     let default = h.default_row(&s.shape());
     let frame = freeze(&mut h, default);
@@ -210,4 +205,13 @@ fn integer_read_rejects_floats() {
     let mut h = Heap::new();
     let x = h.f64(vec![0.0]);
     let _ = freeze(&mut h, x).root().ints();
+}
+
+#[test]
+fn scalar_float_keeps_input_bits() {
+    use corgi::Scalar;
+    for x in [0.0, -0.0, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::from_bits(0xfff8_0000_0000_0123)] {
+        assert_eq!(Scalar::float(x).as_float().unwrap().to_bits(), x.to_bits());
+    }
+    assert_eq!(Scalar::Int(0).as_float(), None);
 }

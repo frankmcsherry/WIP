@@ -94,12 +94,21 @@ pub use field::Field;
 /// An owned, shareable frame.
 pub type Root = std::sync::Arc<ValidatedValue<'static>>;
 
+const LOCAL: Limits = Limits { input_bytes: usize::MAX, nodes: usize::MAX, rows: usize::MAX,
+    loaded_bytes: usize::MAX, depth: 128 };
+
+/// Construct and publish one root in a fresh heap with the limits of [`publish`].
+pub fn build(f: impl FnOnce(&mut crate::Heap) -> crate::Handle) -> Result<Root> {
+    let mut h = crate::Heap::new();
+    let v = f(&mut h);
+    publish(&mut h, v)
+}
+
 /// Publish a locally constructed root, consuming the handle even on error.
 /// This uses a depth limit of 128. Use [`write()`] with explicit [`Limits`]
 /// for a caller-specified budget or to retain the handle.
 pub fn publish(h: &mut crate::Heap, v: crate::Handle) -> Result<Root> {
-    let limits = Limits { input_bytes: usize::MAX, nodes: usize::MAX, rows: usize::MAX,
-        loaded_bytes: usize::MAX, depth: 128 };
+    let limits = LOCAL;
     let words = write(h, &v, limits);
     h.release(v);
     Ok(std::sync::Arc::new(ValidatedValue::from_words(words?, limits)?))

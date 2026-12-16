@@ -59,7 +59,7 @@ pub enum Run {
 mod batch;
 pub use batch::Partition;
 pub use flat::heap::{Heap, V as Handle, Lens};
-pub use rest::{Field, Limits, ValidatedValue, Root, publish, write};
+pub use rest::{Field, Limits, ValidatedValue, Root, build, publish, write};
 
 #[cfg(test)]
 extern crate self as corgi;
