@@ -2919,3 +2919,58 @@ fn inject_checks_declarations_before_building_empty_lanes() {
     assert!(check(1, vec![None]).is_err());
     assert!(check(0, vec![Some(Shape::Unit); 257]).is_err());
 }
+
+#[test]
+fn one_row_routes_fill_leaves_and_preserve_misses() {
+    use crate::flat::col::Affine;
+    let mut h = Heap::new();
+    let zeros = h.affine_leaf(Affine::constant(0, 4), Kind::I64);
+    let dense = h.u8(vec![0; 3]);
+    let misses = h.i64(vec![0, -1, 1, 0]);
+    let descending = h.affine_leaf(Affine { a: 0, b: -1, len: 2 }, Kind::I64);
+    let ascending = h.affine_leaf(Affine::iota(2), Kind::I64);
+    let empty = h.affine_leaf(Affine::iota(0), Kind::I64);
+    for (source, kind, value) in [
+        (h.u8(vec![253]), Kind::U8, 253),
+        (h.i64(vec![-7]), Kind::I64, -7),
+        (h.affine_leaf(Affine { a: 9, b: 2, len: 1 }, Kind::I64), Kind::I64, 9),
+    ] {
+        for pos in [&zeros, &dense] {
+            let out = h.route_to(&source, pos);
+            assert_eq!(h.const_int(&out), Some(value));
+            assert_eq!(h.sh(&out).leaf(), Some(kind));
+            assert_eq!(h.rows(&out), h.rows(pos));
+        }
+        for pos in [&descending, &ascending] {
+            let out = h.route_to(&source, pos);
+            assert_eq!(&*h.ints(&out), &[value, 0]);
+        }
+        let out = h.route_to(&source, &misses);
+        assert_eq!(&*h.ints(&out), &[value, 0, 0, value]);
+        let out = h.route_to(&source, &empty);
+        assert_eq!(h.rows(&out), 0);
+        assert_eq!(h.sh(&out).leaf(), Some(kind));
+    }
+    for bits in [(-0.0f64).to_bits(), 0x7ff8000000000042] {
+        let source = h.f64(vec![f64::from_bits(bits)]);
+        let out = h.route_to(&source, &zeros);
+        assert!(h.floats(&out).iter().all(|x| x.to_bits() == bits));
+        let out = h.route_to(&source, &misses);
+        assert_eq!(h.floats(&out).iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [bits, 0, 0, bits]);
+    }
+}
+
+#[test]
+fn scalar_frames_fill_at_their_original_integer_width() {
+    for (frame, kind) in [(col::bytes(vec![7]), Kind::U8), (col::ints(vec![7]), Kind::I64)] {
+        let mut b = crate::Builder::<crate::NumOp>::default();
+        let i = b.input();
+        let x = b.add(crate::Op::Lit(frame), vec![i]);
+        let mut h = Heap::new();
+        let arg = h.unit(1 << 20);
+        let out = h.eval(&b.finish(x), arg).unwrap();
+        assert_eq!(h.rows(&out), 1 << 20);
+        assert_eq!(h.const_int(&out), Some(7));
+        assert_eq!(h.sh(&out).leaf(), Some(kind));
+    }
+}

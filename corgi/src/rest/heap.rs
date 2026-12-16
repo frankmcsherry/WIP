@@ -39,6 +39,15 @@ impl ValidatedValue<'_> {
     // A literal can outlive its graph in the working heap. Copy the frame's
     // dense lanes and keep formulas and constant controls compact.
     pub(crate) fn literal(&self, h: &mut Heap, rows: usize) -> V {
+        // All positions are zero. A leaf route can read the frame directly,
+        // whereas a compound route needs a base that survives the graph.
+        if let Data::Leaf(kind, storage) = self.nodes[0].kind {
+            let data = match storage {
+                Storage::Dense(at) => self.lane(at, kind, 1).view().repeat_first(rows),
+                Storage::Formula(f) => ColRef::Affine(f).repeat_first(rows),
+            };
+            return h.routed_leaf(kind, data);
+        }
         let one = import(h, &self.nodes, |at, k, n| self.lane(at, k, n).view().prefix(n).into());
         let zeros = h.affine_leaf(Affine::constant(0, rows), Kind::I64);
         let out = h.route_to(&one, &zeros);

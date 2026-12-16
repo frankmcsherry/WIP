@@ -178,6 +178,13 @@ impl<'s> ColRef<'s> {
     pub fn int(self, i: usize) -> i64 {
         match self { ColRef::I64(s) => s[i], ColRef::U8(s) => s[i] as i64, ColRef::Affine(f) => f.at(i), ColRef::F64(_) => panic!("integers expected, found floats") }
     }
+    /// Repeat entry zero without retaining a reference to this column.
+    pub(crate) fn repeat_first(self, rows: usize) -> ColData {
+        match self {
+            ColRef::F64(xs) => ColData::f64(vec![xs[0]; rows]),
+            _ => ColData::affine(Affine::constant(self.int(0), rows)),
+        }
+    }
     /// The integers, each through `f`, collected: one match on the storage, not one per element.
     pub fn map_ints<R>(self, f: impl Fn(i64) -> R) -> Vec<R> {
         match self {

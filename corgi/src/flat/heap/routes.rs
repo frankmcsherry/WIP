@@ -7,6 +7,15 @@ use crate::flat::col::{Affine, ColData, ColRef, Kind};
 use crate::flat::col::{by_kind, with_ints};
 use crate::flat::heap::{BoundsIn, Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
 
+/// An affine sequence lies in an interval exactly when both endpoints do,
+/// including when the slope is negative. Dense positions need a scan.
+fn positions_in(at: ColRef<'_>, range: std::ops::Range<i64>) -> bool {
+    match at {
+        ColRef::Affine(f) => f.len == 0 || (range.contains(&f.a) && range.contains(&f.at(f.len - 1))),
+        _ => with_ints!(at, |q| (0..at.len()).all(|i| range.contains(&q(i)))),
+    }
+}
+
 impl<'a> Heap<'a> {
     /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
     /// For ops that can work through a route rather than have it resolved.
@@ -149,8 +158,7 @@ impl<'a> Heap<'a> {
         // A position past the base's rows is a miss, stored as -1, as gather stores it: reads
         // through the route then need not know the base's rows.
         let rows = self.hdrs[base.0].rows;
-        let past = with_ints!(self.positions(positions.0), |q| (0..self.hdrs[positions.0].rows).any(|i| q(i) >= rows as i64));
-        if past {
+        if !positions_in(self.positions(positions.0), i64::MIN..rows as i64) {
             let at: Vec<i64> = self.positions_of(positions.0).into_iter().map(|p| if p < rows { p as i64 } else { -1 }).collect();
             let fixed = V(self.push_leaf_i64(at));
             let out = self.route_to(base, &fixed);
@@ -164,6 +172,13 @@ impl<'a> Heap<'a> {
         V(self.route(base.0, positions.0))
     }
 
+    /// Keep the source kind even when a byte fill uses an affine column.
+    pub(crate) fn routed_leaf(&mut self, kind: Kind, data: ColData) -> V {
+        let rows = data.len();
+        let col = self.push_col(Slot::Local(data));
+        V(self.push(rows, NodeKind::Leaf { col, kind }))
+    }
+
     /// Rows `positions` of leaf `base`, as a copy (count 1). The positions are read in place, at
     /// their own storage: resolving a route over a product copies each leaf field this way, and
     /// a `usize` copy of the positions, or a column of tags naming the one source, would be
@@ -175,9 +190,10 @@ impl<'a> Heap<'a> {
         let NodeKind::Leaf { col, kind } = self.hdrs[base].kind else { unreachable!("a leaf") };
         if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
         let at = self.positions(positions);
-        // A constant, read anywhere in its rows, is the same constant (a miss reads zero).
-        if let Some(k) = self.const_int(&V(base)) {
-            if with_ints!(at, |q| (0..rows).all(|i| (q(i) as usize) < len)) { return self.affine_leaf(Affine::constant(k, rows), kind).0; }
+        // A one-row leaf and a constant column both read the same value
+        // everywhere, unless there is a miss (which reads zero).
+        if (len == 1 || self.const_int(&V(base)).is_some()) && positions_in(at, 0..len as i64) {
+            return self.routed_leaf(kind, self.col(col).repeat_first(rows)).0;
         }
         let data = match (col != NONE).then(|| self.col(col)) {
             // An affine column has no slice to read: its rows are computed, and written at its
@@ -198,8 +214,7 @@ impl<'a> Heap<'a> {
                 })
             }),
         };
-        let col = self.push_col(Slot::Local(data));
-        self.push(rows, NodeKind::Leaf { col, kind })
+        self.routed_leaf(kind, data).0
     }
 
     fn push_leaf_i64(&mut self, xs: Vec<i64>) -> usize {

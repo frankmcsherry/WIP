@@ -780,11 +780,12 @@ impl<'h> Sh<'h> {
     }
     /// The shape as a tree, for a message.
     pub fn shape(self) -> Shape {
+        let children = |start: usize, n: usize| self.kids[start..start + n].iter().map(|&i| self.at(i).shape()).collect();
         match self.kind() {
             NodeKind::Leaf { kind, .. } => if kind.is_int() { Shape::Int } else { Shape::Float },
             NodeKind::Prod { n: 0, .. } => Shape::Unit,
-            NodeKind::Prod { n, .. } => Shape::Prod((0..n).map(|i| self.field(i).shape()).collect()),
-            NodeKind::Sum { n, .. } => Shape::Sum((0..n).map(|i| self.lane(i).shape()).collect()),
+            NodeKind::Prod { start, n } => Shape::Prod(children(start, n)),
+            NodeKind::Sum { start, n, .. } => Shape::Sum(children(start, n)),
             NodeKind::List { elems, .. } => Shape::List(Box::new(self.at(elems).shape())),
             NodeKind::Select { .. } => unreachable!("a route reads as its base"),
         }
