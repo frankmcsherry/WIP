@@ -125,7 +125,7 @@ fn random_graph(
     match rng.below(16) {
         0 => (input, shape.clone()),
         7 => (builder.tuple(vec![]), Shape::Unit),
-        8 => (builder.add(Op::Lit(col::unit(0)), vec![input]), Shape::Unit),
+        8 => (builder.add(Op::Lit(col::unit(1)), vec![input]), Shape::Unit),
         9 => {
             let (context, context_shape) = random_graph(builder, input, shape, rng, depth - 1);
             let (payload, payload_shape) = random_graph(builder, input, shape, rng, depth - 1);

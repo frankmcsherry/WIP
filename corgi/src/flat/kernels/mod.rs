@@ -1,6 +1,6 @@
 //! Kernels, one file per family, grouped by what they read (see the inventory page). Each file
-//! but `bodies` opens with its ops as programs name them, and the method that applies one; the
-//! body ops are the evaluator's own (`eval::Op`), since they run programs.
+//! but `bodies` opens with its ops and the method that applies one. Body ops carry
+//! closed graphs and use the evaluator to run them.
 //!
 //! Kernels depend on the arena ([`crate::flat::heap`]) and not the reverse. Across families, only `order`
 //! uses another's code: `wise`'s structural comparison, for `adjacent`, and `rows`'s monoids, for

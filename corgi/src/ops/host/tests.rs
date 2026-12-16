@@ -50,8 +50,8 @@ fn a_host_kernel_types_runs_and_checks() {
     let v = eval_graph(&g, col::prod(vec![col::ints(vec![7, 9]), col::ints(vec![2, 0])]));
     assert_eq!(&*v.root().ends(), &[2, 2]);
     let cols = v.root().child(0).unwrap();
-    assert_eq!(&*cols.child(0).unwrap().integers(), &[7, 7]);
-    assert_eq!(&*cols.child(1).unwrap().integers(), &[0, 1]);
+    assert_eq!(&*cols.child(0).unwrap().ints(), &[7, 7]);
+    assert_eq!(&*cols.child(1).unwrap().ints(), &[0, 1]);
 }
 
 /// Input or output shapes holding an empty product, at any depth, are type errors at typing time.

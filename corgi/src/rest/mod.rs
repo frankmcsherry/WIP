@@ -112,7 +112,7 @@ pub fn show(v: &ValidatedValue) -> String {
         let children = |fs: &[Shape]| fs.iter().enumerate()
             .map(|(i, s)| render(v.child(i).unwrap(), s)).collect::<Vec<_>>().join(", ");
         match s {
-            Shape::Int => format!("{:?}", v.integers()),
+            Shape::Int => format!("{:?}", v.ints()),
             Shape::Float => format!("{:?}", v.floats()),
             Shape::Unit => format!("()x{}", v.len()),
             Shape::Prod(fs) => format!("({})", children(fs)),

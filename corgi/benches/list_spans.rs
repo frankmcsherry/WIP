@@ -142,7 +142,7 @@ fn main() {
         // row against row of two lists of the same text, one held as bytes and one as words.
         let a = lists(&mut rng, n, n, 24, 0, true, Leaf::Bytes, |r, _| r);
         let ends = a.root().ends().iter().map(|&x| x as usize).collect();
-        let wide = col::list(ends, col::ints(a.root().child(0).unwrap().integers().into_owned()));
+        let wide = col::list(ends, col::ints(a.root().child(0).unwrap().ints().into_owned()));
         let idx: Vec<usize> = (0..n).collect();
         for (name, b) in [("equality bytes with bytes", &a), ("equality bytes with words", &wide)] {
             let t = best(reps, n, || { black_box(equal_idx(black_box(&a), black_box(b), &idx, &idx)); });

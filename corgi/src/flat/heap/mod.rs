@@ -30,6 +30,7 @@ use crate::flat::col::{Affine, Col, ColData, ColRef, Elem, Kind, Lane};
 use crate::flat::col::with_ints;
 use std::borrow::Cow;
 use std::sync::Arc;
+use crate::Shape;
 
 /// A column index meaning "no column": an empty leaf, which needs no buffer.
 pub const NONE: usize = usize::MAX;
@@ -471,17 +472,7 @@ impl<'a> Heap<'a> {
     pub(crate) fn sh(&self, v: &V) -> Sh<'_> { Sh { hdrs: &self.hdrs, kids: &self.kids, n: v.0 } }
 
     /// The shape of `v`, read from its headers: a route has its base's shape.
-    pub(crate) fn shape(&self, v: &V) -> Shape { self.shape_of(v.0) }
-
-    fn shape_of(&self, n: usize) -> Shape {
-        match self.hdrs[n].kind {
-            NodeKind::Leaf { kind, .. } => Shape::Leaf(kind),
-            NodeKind::Prod { start, n: k } => Shape::Prod(self.kids[start..start + k].iter().map(|&c| self.shape_of(c)).collect()),
-            NodeKind::Sum { start, n: k, .. } => Shape::Sum(self.kids[start..start + k].iter().map(|&c| self.shape_of(c)).collect()),
-            NodeKind::List { elems, .. } => Shape::List(Box::new(self.shape_of(elems))),
-            NodeKind::Select { base, .. } => self.shape_of(base),
-        }
-    }
+    pub(crate) fn shape(&self, v: &V) -> Shape { self.sh(v).shape() }
 
     /// A zero-row value of `shape`: headers and affine columns only, no allocation in a warm arena.
     pub(crate) fn empty(&mut self, shape: &Shape) -> V {
@@ -490,7 +481,9 @@ impl<'a> Heap<'a> {
 
     fn empty_of(&mut self, shape: &Shape) -> usize {
         match shape {
-            Shape::Leaf(kind) => self.push(0, NodeKind::Leaf { col: NONE, kind: *kind }),
+            Shape::Int => self.push(0, NodeKind::Leaf { col: NONE, kind: Kind::I64 }),
+            Shape::Float => self.push(0, NodeKind::Leaf { col: NONE, kind: Kind::F64 }),
+            Shape::Unit => self.unit(0).0,
             Shape::List(s) => {
                 let elems = self.empty_of(s);
                 let ends = self.push_affine(Affine::stride(0, 0));
@@ -507,40 +500,6 @@ impl<'a> Heap<'a> {
                         self.push(0, NodeKind::Sum { tags, offs, start, n, in_order: true })
                     }
                 }
-            }
-        }
-    }
-
-    /// One row of a constant.
-    pub(crate) fn constant(&mut self, c: &Const) -> V {
-        match c {
-            Const::Int(x, Kind::U8) => self.leaf(ColData::u8(vec![*x as u8])),
-            Const::Int(x, _) => self.leaf(ColData::i64(vec![*x])),
-            Const::Float(x) => self.leaf(ColData::f64(vec![*x])),
-            Const::Tuple(fs) if fs.is_empty() => self.unit(1),
-            Const::Tuple(fs) => { let fs: Vec<V> = fs.iter().map(|f| self.constant(f)).collect(); self.prod(fs) }
-            Const::Sum(shapes, tag, payload) => {
-                let lanes: Vec<_> = shapes.iter().enumerate().map(|(i, shape)| {
-                    if i == *tag { self.constant(payload) } else { self.empty(shape) }
-                }).collect();
-                self.sum(TagsIn::Const { tag: *tag, rows: 1 }, lanes)
-            }
-            Const::List(shape, es) => {
-                let elems = if es.is_empty() {
-                    self.empty(shape)
-                } else if let Shape::Leaf(k @ (Kind::U8 | Kind::I64)) = shape {
-                    // Integers at the storage the element shape names.
-                    let xs = es.iter().map(|e| if let Const::Int(x, _) = e { *x } else { unreachable!("an integer element") });
-                    self.leaf(if *k == Kind::U8 { ColData::u8(xs.map(|x| x as u8).collect()) } else { ColData::i64(xs.collect()) })
-                } else {
-                    let parts: Vec<V> = es.iter().map(|e| self.constant(e)).collect();
-                    let refs: Vec<&V> = parts.iter().collect();
-                    let tags: Vec<usize> = (0..parts.len()).collect();
-                    let out = self.gather_copy(&refs, &tags, &vec![0; parts.len()]);
-                    for p in parts { self.release(p); }
-                    out
-                };
-                self.list(BoundsIn::Ends(ColData::i64(vec![es.len() as i64]).into()), elems)
             }
         }
     }
@@ -797,7 +756,7 @@ impl<'h> Sh<'h> {
     pub fn leaf(self) -> Option<Kind> { if let NodeKind::Leaf { kind, .. } = self.kind() { Some(kind) } else { None } }
     /// An integer leaf (`Int`), of either width.
     pub fn is_int(self) -> bool { self.leaf().is_some_and(Kind::is_int) }
-    /// Whether two shapes are the same type (see [`Shape::same_type`]).
+    /// Whether two shapes are the same type, irrespective of integer width.
     pub fn same_type(self, o: Sh<'_>) -> bool {
         match (self.kind(), o.kind()) {
             (NodeKind::Leaf { kind: a, .. }, NodeKind::Leaf { kind: b, .. }) => a.is_int() == b.is_int(),
@@ -810,7 +769,9 @@ impl<'h> Sh<'h> {
     /// Whether the shape is `s`'s type.
     pub fn is_type(self, s: &Shape) -> bool {
         match (self.kind(), s) {
-            (NodeKind::Leaf { kind, .. }, Shape::Leaf(k)) => kind.is_int() == k.is_int(),
+            (NodeKind::Leaf { kind, .. }, Shape::Int) => kind.is_int(),
+            (NodeKind::Leaf { kind, .. }, Shape::Float) => kind == Kind::F64,
+            (NodeKind::Prod { n: 0, .. }, Shape::Unit) => true,
             (NodeKind::Prod { n, .. }, Shape::Prod(fs)) => n == fs.len() && fs.iter().enumerate().all(|(i, f)| self.field(i).is_type(f)),
             (NodeKind::Sum { n, .. }, Shape::Sum(ls)) => n == ls.len() && ls.iter().enumerate().all(|(i, l)| self.lane(i).is_type(l)),
             (NodeKind::List { elems, .. }, Shape::List(e)) => self.at(elems).is_type(e),
@@ -819,10 +780,12 @@ impl<'h> Sh<'h> {
     }
     /// The shape as a tree, for a message.
     pub fn shape(self) -> Shape {
+        let children = |start: usize, n: usize| self.kids[start..start + n].iter().map(|&i| self.at(i).shape()).collect();
         match self.kind() {
-            NodeKind::Leaf { kind, .. } => Shape::Leaf(kind),
-            NodeKind::Prod { n, .. } => Shape::Prod((0..n).map(|i| self.field(i).shape()).collect()),
-            NodeKind::Sum { n, .. } => Shape::Sum((0..n).map(|i| self.lane(i).shape()).collect()),
+            NodeKind::Leaf { kind, .. } => if kind.is_int() { Shape::Int } else { Shape::Float },
+            NodeKind::Prod { n: 0, .. } => Shape::Unit,
+            NodeKind::Prod { start, n } => Shape::Prod(children(start, n)),
+            NodeKind::Sum { start, n, .. } => Shape::Sum(children(start, n)),
             NodeKind::List { elems, .. } => Shape::List(Box::new(self.at(elems).shape())),
             NodeKind::Select { .. } => unreachable!("a route reads as its base"),
         }
@@ -836,9 +799,6 @@ impl std::fmt::Display for Sh<'_> {
 impl std::fmt::Debug for Sh<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.shape()) }
 }
-impl std::fmt::Display for Shape {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", crate::flat::bridge::corgi_shape(self)) }
-}
 
 /// A shape error: an operand of the wrong kind or structure. It is what typing a program reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -849,41 +809,6 @@ impl TypeError {
     pub fn expected<T>(who: &str, what: &str, got: impl std::fmt::Debug) -> Result<T, TypeError> {
         Err(TypeError(format!("{who}: expected {what}, got {got:?}")))
     }
-}
-
-/// The shapes the spike needs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Shape {
-    /// A leaf, by its storage.
-    Leaf(Kind),
-    Prod(Vec<Shape>),
-    Sum(Vec<Shape>),
-    List(Box<Shape>),
-}
-
-#[cfg(test)]
-impl Shape {
-    /// The number of headers a value of this shape has.
-    pub fn headers(&self) -> usize {
-        match self {
-            Shape::Prod(v) | Shape::Sum(v) => 1 + v.iter().map(Shape::headers).sum::<usize>(),
-            Shape::List(s) => 1 + s.headers(),
-            _ => 1,
-        }
-    }
-}
-
-/// A constant value: one row of it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Const {
-    /// An integer and its storage (`U8` or `I64`), which corgi chose for the literal.
-    Int(i64, Kind),
-    Float(f64),
-    Tuple(Vec<Const>),
-    /// All lane shapes, the selected tag and its payload.
-    Sum(Vec<Shape>, usize, Box<Const>),
-    /// The elements' shape, which an empty list needs, and the elements.
-    List(Shape, Vec<Const>),
 }
 
 /// A column slot's elements as `T`, writable, if it is stored as `T` and writable.

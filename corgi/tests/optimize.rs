@@ -253,7 +253,7 @@ fn empty_product_literals_fill_at_their_anchor() {
     use corgi::{eval_graph, shape_of, Shape};
     let mut b = Builder::<NumOp>::default();
     let input = b.input();
-    let empty = b.add(Op::Lit(col::unit(0)), vec![input]);
+    let empty = b.add(Op::Lit(col::unit(1)), vec![input]);
     let graph = b.finish(empty);
     assert_eq!(shape_of(&graph, &Shape::Int), Ok(Shape::Unit));
     assert_eq!(eval_graph(&graph, col::ints(vec![1, 2, 3])), col::unit(3));

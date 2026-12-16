@@ -14,7 +14,7 @@ use std::collections::HashMap;
 /// Move closed bodies through a pass, retaining their enclosing op and allocation.
 fn map_kind(kind: &mut NodeKind<NumOp>, f: fn(Graph<NumOp>) -> Graph<NumOp>) {
     let rewrite = |body: &mut Graph<NumOp>| {
-        let graph = Graph { nodes: std::mem::take(&mut body.nodes), output: body.output, flat: Default::default() };
+        let graph = Graph::new(std::mem::take(&mut body.nodes), body.output);
         *body = f(graph);
     };
     match kind {
@@ -56,7 +56,7 @@ fn rewrite_graph(
             }
         };
     }
-    Graph { nodes: built, output: remap[g.output], flat: Default::default() }
+    Graph::new(built, remap[g.output])
 }
 
 /// A checked graph's canonical form, so graphs that compute the same thing in the same way compare
@@ -112,11 +112,11 @@ fn ordered(mut g: Graph<NumOp>) -> Graph<NumOp> {
         map_kind(&mut node.kind, ordered);
         node
     }).collect();
-    Graph { nodes, output: remap[g.output], flat: Default::default() }
+    Graph::new(nodes, remap[g.output])
 }
 
 /// hash-consing: fold structurally-identical nodes into one.
-// A body's graph holds its flat program in a `OnceLock`, which clippy reads as a mutable key; it is
+// A body's graph holds its read counts in a `OnceLock`, which clippy reads as a mutable key; it is
 // not part of the graph's hash or equality.
 #[allow(clippy::mutable_key_type)]
 pub fn cse(g: Graph<NumOp>) -> Graph<NumOp> {
@@ -137,7 +137,7 @@ pub fn cse(g: Graph<NumOp>) -> Graph<NumOp> {
         };
         remap[old] = id;
     }
-    Graph { nodes: new_nodes, output: remap[g.output], flat: Default::default() }
+    Graph::new(new_nodes, remap[g.output])
 }
 
 /// dead-node elimination: keep only nodes reachable from the output.
@@ -161,7 +161,7 @@ pub fn dce(g: Graph<NumOp>) -> Graph<NumOp> {
         remap[old] = new_nodes.len();
         new_nodes.push(node);
     }
-    Graph { nodes: new_nodes, output: remap[g.output], flat: Default::default() }
+    Graph::new(new_nodes, remap[g.output])
 }
 
 /// peephole: `Field(i)` applied to a `Tuple` is just the tuple's i-th input, and a pattern of n
@@ -200,13 +200,7 @@ fn compose(g1: &Graph<NumOp>, g2: &Graph<NumOp>) -> Graph<NumOp> {
 /// A map of `Enlist(x)` runs its body directly on `x`, then enlists the result. Both body calls see
 /// the very same column, including on empty input. Recurses into bodies first.
 pub fn fuse_maps(g: Graph<NumOp>) -> Graph<NumOp> {
-    let mut uses = vec![0usize; g.nodes.len()];
-    for n in &g.nodes {
-        for &e in &n.inputs {
-            uses[e] += 1;
-        }
-    }
-    uses[g.output] += 1;
+    let uses = g.reads();
     let private: Vec<_> = g.nodes.iter().map(|n| n.inputs.first().is_some_and(|&i| uses[i] == 1)).collect();
     rewrite_graph(g, fuse_maps, |kind, inputs, built, old| {
         if let NodeKind::Op(NumOp::Core(Op::MapList(b2))) = kind {
@@ -245,9 +239,7 @@ pub fn fuse_maps(g: Graph<NumOp>) -> Graph<NumOp> {
 /// A private Range feeding only Gather need not write an integer per copied element.
 /// Run after sharing, so another reader of the range prevents fusion. Recurse into bodies.
 pub(super) fn fuse_range_gather(g: Graph<NumOp>) -> Graph<NumOp> {
-    let mut uses = vec![0usize; g.nodes.len()];
-    for n in &g.nodes { for &e in &n.inputs { uses[e] += 1; } }
-    uses[g.output] += 1;
+    let uses = g.reads();
     let private: Vec<_> = g.nodes.iter().map(|n| {
         n.inputs.first().is_some_and(|&p| {
             let pair = &g.nodes[p];
@@ -427,3 +419,22 @@ mod tests;
 
 #[cfg(test)]
 mod wiring_tests;
+
+#[test]
+fn changing_an_anchor_resets_counts_even_when_node_count_is_unchanged() {
+    let build = |direct| {
+        let mut b = Builder::<NumOp>::default();
+        let input = b.input();
+        let list = b.add(Op::Enlist, vec![input]);
+        let unit = b.add(Op::Unit, vec![if direct { input } else { list }]);
+        let out = b.tuple(vec![list, unit]);
+        b.finish(out)
+    };
+    let g = build(false);
+    assert_eq!(g.reads(), &[1, 2, 1, 1]);
+    let rewritten = anchor_to_input(g);
+    let fresh = build(true);
+    assert_eq!(rewritten, fresh);
+    assert_eq!(rewritten.reads(), fresh.reads());
+    assert_eq!(rewritten.reads(), &[2, 1, 1, 1]);
+}

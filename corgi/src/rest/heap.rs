@@ -3,7 +3,7 @@ use super::format::{Record, MAGIC};
 use super::*;
 use crate::flat::{
     col::ColRef,
-    heap::{BoundsIn, Heap, NodeKind, Slot, NONE, V},
+    heap::{BoundsIn, Heap, NodeKind, ColIn, NONE, V},
 };
 
 impl ValidatedValue<'_> {
@@ -36,40 +36,64 @@ impl<'h> Field<'h> {
 }
 
 impl ValidatedValue<'_> {
-    fn import_nodes<'h>(&'h self, h: &mut Heap<'h>, nodes: &[Node]) -> V {
-        let mut handles: Vec<Option<V>> = (0..nodes.len()).map(|_| None).collect();
-        for (i, node) in nodes.iter().enumerate().rev() {
-            let rows = node.rows;
-            let mut take = |child: usize| handles[child].take().unwrap();
-            let v = match node.kind {
-                Data::Leaf(k, Storage::Dense(at)) => h.leaf(self.lane(at, k, rows)),
-                Data::Leaf(k, Storage::Formula(f)) => h.affine_leaf(f, k),
-                Data::Prod { count: 0, .. } => h.unit(rows),
-                Data::Prod { first, count } => h.prod((first..first + count).map(take)),
-                Data::List { child, ends } => {
-                    let bounds = match ends {
-                        Ends::Stride(k) => BoundsIn::Stride { k, rows },
-                        Ends::Column(at) => BoundsIn::Ends(self.lane(at, Kind::I64, rows).into()),
-                    };
-                    h.list(bounds, take(child))
-                }
-                Data::Sum { first, count, tags } => {
-                    let (t, o) = match tags {
-                        Tags::Constant(t) => {
-                            (h.push_affine(Affine::constant(t as i64, rows)), h.push_affine(Affine::iota(rows)))
-                        }
-                        Tags::Columns(t, o) => (
-                            h.push_col(Slot::Borrowed(self.lane(t, Kind::U8, rows))),
-                            h.push_col(Slot::Borrowed(self.lane(o, Kind::I64, rows))),
-                        ),
-                    };
-                    h.finish_sum(rows, t, o, (first..first + count).map(take), true)
-                }
+    // A literal can outlive its graph in the working heap. Copy the frame's
+    // dense lanes and keep formulas and constant controls compact.
+    pub(crate) fn literal(&self, h: &mut Heap, rows: usize) -> V {
+        // All positions are zero. A leaf route can read the frame directly,
+        // whereas a compound route needs a base that survives the graph.
+        if let Data::Leaf(kind, storage) = self.nodes[0].kind {
+            let data = match storage {
+                Storage::Dense(at) => self.lane(at, kind, 1).view().repeat_first(rows),
+                Storage::Formula(f) => ColRef::Affine(f).repeat_first(rows),
             };
-            handles[i] = Some(v);
+            return h.routed_leaf(kind, data);
         }
-        handles[0].take().unwrap()
+        let one = import(h, &self.nodes, |at, k, n| self.lane(at, k, n).view().prefix(n).into());
+        let zeros = h.affine_leaf(Affine::constant(0, rows), Kind::I64);
+        let out = h.route_to(&one, &zeros);
+        h.release(one);
+        h.release(zeros);
+        out
     }
+
+    fn import_nodes<'h>(&'h self, h: &mut Heap<'h>, nodes: &[Node]) -> V {
+        import(h, nodes, |at, k, n| self.lane(at, k, n).into())
+    }
+}
+
+fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], lane: impl Fn(Range, Kind, usize) -> ColIn<'h>) -> V {
+    let mut handles: Vec<Option<V>> = (0..nodes.len()).map(|_| None).collect();
+    for (i, node) in nodes.iter().enumerate().rev() {
+        let rows = node.rows;
+        let mut take = |child: usize| handles[child].take().unwrap();
+        let v = match node.kind {
+            Data::Leaf(k, Storage::Dense(at)) => h.leaf(lane(at, k, rows)),
+            Data::Leaf(k, Storage::Formula(f)) => h.affine_leaf(f, k),
+            Data::Prod { count: 0, .. } => h.unit(rows),
+            Data::Prod { first, count } => h.prod((first..first + count).map(take)),
+            Data::List { child, ends } => {
+                let bounds = match ends {
+                    Ends::Stride(k) => BoundsIn::Stride { k, rows },
+                    Ends::Column(at) => BoundsIn::Ends(lane(at, Kind::I64, rows)),
+                };
+                h.list(bounds, take(child))
+            }
+            Data::Sum { first, count, tags } => {
+                let (t, o) = match tags {
+                    Tags::Constant(t) => {
+                        (h.push_affine(Affine::constant(t as i64, rows)), h.push_affine(Affine::iota(rows)))
+                    }
+                    Tags::Columns(t, o) => (
+                        h.push_col(lane(t, Kind::U8, rows).into()),
+                        h.push_col(lane(o, Kind::I64, rows).into()),
+                    ),
+                };
+                h.finish_sum(rows, t, o, (first..first + count).map(take), true)
+            }
+        };
+        handles[i] = Some(v);
+    }
+    handles[0].take().unwrap()
 }
 
 /// Write one complete frame. Words hold the wire bytes in memory.

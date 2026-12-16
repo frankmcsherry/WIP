@@ -1,7 +1,6 @@
 //! Batch operations on working values. Every handle belongs to one heap.
 //! Passing a handle by value transfers it, including on error.
 use crate::flat::{
-    bridge,
     col::{Affine, ColData, Lane},
     heap::{BoundsIn, Ends, NodeKind, TagsIn},
 };
@@ -85,8 +84,8 @@ impl<'h> Heap<'h> {
         Ok(self.sum(tags, lanes))
     }
 
-    pub fn empty_for(&mut self, shape: &Shape) -> V { self.empty(&bridge::flat_shape(shape)) }
-    pub fn logical_shape(&self, v: &V) -> Shape { bridge::corgi_shape(&self.shape(v)) }
+    pub fn empty_for(&mut self, shape: &Shape) -> V { self.empty(shape) }
+    pub fn logical_shape(&self, v: &V) -> Shape { self.shape(v) }
 
     pub fn default_row(&mut self, shape: &Shape) -> V {
         let empty = self.empty_for(shape);
@@ -105,10 +104,10 @@ impl<'h> Heap<'h> {
         (part, self.elems(v))
     }
 
-    /// Consume the input using the graph's cached program. Discard the heap
+    /// Consume the input by running the graph. Discard the heap
     /// on a shape error, as the evaluator can leave an unfinished frame.
     pub fn eval(&mut self, g: &Graph<NumOp>, v: V) -> Result<V, String> {
-        crate::flat::eval::Eval::default().try_run(self, g.program(), v).map_err(|e| e.0)
+        crate::flat::eval::Eval::default().try_run(self, g, v).map_err(|e| e.0)
     }
 
     pub fn project(&mut self, need: &Demand, v: V) -> Result<V, String> {

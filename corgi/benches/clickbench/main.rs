@@ -70,7 +70,7 @@ fn fields(kind: &str, col: corgi::Field) -> Vec<String> {
     let floats = || col.floats();
     match kind {
         "s" => {
-            let bytes = col.child(0).unwrap().integers();
+            let bytes = col.child(0).unwrap().ints();
             let mut start = 0;
             col.ends().iter().map(|&end| {
                 let end = end as usize;
@@ -79,7 +79,7 @@ fn fields(kind: &str, col: corgi::Field) -> Vec<String> {
                 s
             }).collect()
         }
-        "u" | "i" => col.integers().iter().map(|x| x.to_string()).collect(),
+        "u" | "i" => col.ints().iter().map(|x| x.to_string()).collect(),
         "f" => floats().iter().map(|x| format!("{x:.4}")).collect(),
         // as Python's `{:.11e}`: a signed, at least two-digit exponent
         "g" => floats().iter().map(|x| {

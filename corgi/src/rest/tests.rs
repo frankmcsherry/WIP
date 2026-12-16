@@ -1,9 +1,7 @@
 use crate::columns as col;
 use super::*;
 use crate::flat::{
-    bridge,
     col::ColData,
-    eval,
     heap::{BoundsIn, Heap, TagsIn, V},
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -169,7 +167,7 @@ fn borrowed_input_and_owned_output() {
             assert!(h.leaf_i64s_mut(&v).is_none());
         }
         let graph = crate::parse_ml("(input, 1) add").unwrap();
-        let v = eval::eval(&mut h, &bridge::translate(&graph), v);
+        let v = h.eval(&graph, v).unwrap();
         write(&mut h, &v, LIMITS).unwrap()
     };
     drop(value);
@@ -350,7 +348,7 @@ fn checked_construction_and_defaults() {
     assert_eq!(root.shape(), s);
     assert_eq!(&*root.tags(), &[0]);
     let pair = root.child(0).unwrap();
-    assert_eq!(&*pair.child(0).unwrap().integers(), &[0]);
+    assert_eq!(&*pair.child(0).unwrap().ints(), &[0]);
     assert_eq!(pair.child(1).unwrap().floats()[0].to_bits(), 0);
     assert_eq!(root.child(1).unwrap().len(), 0);
 }
@@ -484,5 +482,21 @@ fn mutated_headers_never_panic() {
             }
             words[word] = original;
         }
+    }
+}
+
+#[test]
+fn literals_require_one_row_even_during_typing() {
+    for literal in [col::unit(0), col::ints(vec![1, 2])] {
+        let mut b = crate::Builder::<crate::NumOp>::default();
+        let input = b.input();
+        let rows = literal.root().len();
+        let node = b.add(crate::Op::Lit(literal), vec![input]);
+        let g = b.finish(node);
+        let error = format!("literal: expected one row, got {rows}");
+        assert_eq!(crate::shape_of(&g, &crate::Shape::Unit), Err(error.clone()));
+        let mut h = crate::Heap::new();
+        let arg = h.unit(3);
+        assert_eq!(h.eval(&g, arg), Err(error));
     }
 }
