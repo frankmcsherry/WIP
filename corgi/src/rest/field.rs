@@ -59,18 +59,14 @@ impl<'h> Field<'h> {
         self
     }
 
-    pub fn dense_i64(self) -> Option<&'h [i64]> {
-        let field = self.unwrap_singletons();
-        let Data::Leaf(Kind::I64, Storage::Dense(at)) = field.node().kind else { return None };
-        Some(field.words(at))
-    }
-
     fn words(self, at: Range) -> &'h [i64] {
         let Lane::I64(xs) = self.value.lane(at, Kind::I64, self.len()) else { unreachable!() };
         xs
     }
 
-    pub fn integers(self) -> Cow<'h, [i64]> {
+    /// This integer leaf's values, borrowed for dense i64 and written out otherwise.
+    /// Looks through singleton products. Panics if the leaf is not an integer.
+    pub fn ints(&self) -> Cow<'h, [i64]> {
         let field = self.unwrap_singletons();
         let n = field.len();
         match field.node().kind {
@@ -79,7 +75,7 @@ impl<'h> Field<'h> {
                 let Lane::U8(xs) = field.value.lane(at, Kind::U8, n) else { unreachable!() };
                 Cow::Owned(xs.iter().map(|&x| x as i64).collect())
             }
-            Data::Leaf(_, Storage::Formula(f)) => Cow::Owned((0..n).map(|i| f.at(i)).collect()),
+            Data::Leaf(_, Storage::Formula(f)) => Cow::Owned(f.to_vec()),
             _ => panic!("expected integers"),
         }
     }
@@ -128,7 +124,7 @@ impl<'h> Field<'h> {
         if self.len() != 1 { return format!("{} rows", self.len()); }
         match self.node().kind {
             Data::Leaf(Kind::F64, _) => format!("{:?}", self.floats()[0]),
-            Data::Leaf(..) => self.integers()[0].to_string(),
+            Data::Leaf(..) => self.ints()[0].to_string(),
             Data::Prod { count: 0, .. } => "()".into(),
             Data::Prod { count, .. } => format!("tuple({count} fields)"),
             Data::List { .. } => format!("list({} elements)", self.child(0).unwrap().len()),

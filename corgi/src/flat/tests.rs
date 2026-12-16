@@ -548,7 +548,8 @@ mod eval_tests {
         }
         // The leaf is the corgi column itself.
         let v = col::ints(vec![5, 6, 7]);
-        let ptr = v.root().dense_i64().unwrap().as_ptr();
+        let std::borrow::Cow::Borrowed(xs) = v.root().ints() else { panic!("expected a borrowed lane") };
+        let ptr = xs.as_ptr();
         let mut h = Heap::new();
         let x = v.import(&mut h);
         assert_eq!(h.ints(&x).as_ptr(), ptr);

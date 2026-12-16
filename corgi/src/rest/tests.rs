@@ -348,7 +348,7 @@ fn checked_construction_and_defaults() {
     assert_eq!(root.shape(), s);
     assert_eq!(&*root.tags(), &[0]);
     let pair = root.child(0).unwrap();
-    assert_eq!(&*pair.child(0).unwrap().integers(), &[0]);
+    assert_eq!(&*pair.child(0).unwrap().ints(), &[0]);
     assert_eq!(pair.child(1).unwrap().floats()[0].to_bits(), 0);
     assert_eq!(root.child(1).unwrap().len(), 0);
 }

@@ -3,6 +3,7 @@ use corgi::{
     parse_ml, write, Builder, Demand, Field, Handle, Heap, HostKernel, HostOp, Lens, Limits, NumOp, Op, Partition, Run,
     Shape, ValidatedValue,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 const LIMITS: Limits = Limits { input_bytes: 65536, nodes: 100, rows: 1000, loaded_bytes: 131072, depth: 16 };
@@ -35,13 +36,13 @@ fn selected_subtree_follows_each_child_run() {
     let root: Field<'_> = frame.root();
     assert!(root.child(2).is_none());
     let left = root.child(0).unwrap();
-    let dense = left.child(0).unwrap().dense_i64().unwrap();
+    let Cow::Borrowed(dense) = left.child(0).unwrap().ints() else { panic!("expected a borrowed lane") };
     assert_eq!(dense, &[7, 8]);
     let list = left.child(1).unwrap();
     assert_eq!(&*list.ends(), &[0, 3]);
     let bytes = list.child(0).unwrap();
-    assert!(bytes.dense_i64().is_none());
-    assert_eq!(&*bytes.integers(), &[1, 2, 3]);
+    assert!(matches!(bytes.ints(), Cow::Owned(_)));
+    assert_eq!(&*bytes.ints(), &[1, 2, 3]);
     assert_eq!(root.child(1).unwrap().child(0).unwrap().floats()[0].to_bits(), (-0f64).to_bits());
     let mut h = Heap::new();
     let selected = left.import(&mut h);
@@ -131,7 +132,7 @@ fn loaded_literal_through_host_preserves_bits_and_typed_empty_lanes() {
     let frame = freeze(&mut h, out);
     assert_eq!(&*frame.root().tags(), &[1, 1]);
     assert_eq!(frame.root().child(0).unwrap().shape(), Shape::Float);
-    assert_eq!(&*frame.root().child(1).unwrap().integers(), &[5, 5]);
+    assert_eq!(&*frame.root().child(1).unwrap().ints(), &[5, 5]);
 }
 
 #[test]
@@ -154,8 +155,8 @@ fn rows_and_evaluation() {
     assert_eq!(&*h.mask(&mask), &[0, 1, 1]);
     let one = h.eval(&parse_ml("1").unwrap(), x).unwrap();
     let frame = freeze(&mut h, one);
-    assert!(frame.root().dense_i64().is_none());
-    assert_eq!(&*frame.root().integers(), &[1, 1, 1]);
+    assert!(matches!(frame.root().ints(), Cow::Owned(_)));
+    assert_eq!(&*frame.root().ints(), &[1, 1, 1]);
     for v in [a, b, c, sorted, mask] {
         h.release(v);
     }
@@ -182,4 +183,31 @@ fn span_cannot_use_gather_miss_semantics() {
     let mut h = Heap::new();
     let x = h.unit(1);
     let _ = h.gather_spans(&[&x], &[0], &[1], Lens::All(1));
+}
+
+#[test]
+fn integer_reads_cover_empty_lanes_and_one_row_gathers() {
+    let mut h = Heap::new();
+    let empty = h.i64(vec![]);
+    assert!(matches!(freeze(&mut h, empty).root().ints(), Cow::Borrowed([])));
+    let empty = h.u8(vec![]);
+    assert!(matches!(freeze(&mut h, empty).root().ints(), Cow::Owned(xs) if xs.is_empty()));
+
+    let key = h.i64(vec![-17]);
+    let unit = h.unit(1);
+    let pair = h.prod([key, unit]);
+    let kept = h.gather_rows(&pair, &[0]);
+    h.release(pair);
+    let (key, unit) = h.unpair(kept);
+    h.release(unit);
+    // Routing one row of an i64 lane records a constant formula.
+    assert!(matches!(freeze(&mut h, key).root().ints(), Cow::Owned(xs) if xs == [-17]));
+}
+
+#[test]
+#[should_panic(expected = "expected integers")]
+fn integer_read_rejects_floats() {
+    let mut h = Heap::new();
+    let x = h.f64(vec![0.0]);
+    let _ = freeze(&mut h, x).root().ints();
 }

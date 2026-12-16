@@ -33,7 +33,7 @@ fn one_row(strs: &[Vec<u8>]) -> col::Root {
 
 fn rows_of(v: &col::Root) -> Vec<Vec<u8>> {
     let inner = v.root().child(0).unwrap();
-    let bytes = inner.child(0).unwrap().integers();
+    let bytes = inner.child(0).unwrap().ints();
     let ends: Vec<_> = inner.ends().iter().map(|&x| x as usize).collect();
     (0..ends.len()).map(|i| bytes[if i == 0 { 0 } else { ends[i - 1] }..ends[i]].iter().map(|&x| x as u8).collect()).collect()
 }
@@ -82,7 +82,7 @@ fn number_lists_sort_lexicographically_per_row() {
         let arg = col::list(outer, col::list(inner, col::ints(vals)));
         let flat = |v: &col::Root| -> Vec<Vec<i64>> {
             let inner = v.root().child(0).unwrap();
-            let p = inner.child(0).unwrap().integers();
+            let p = inner.child(0).unwrap().ints();
             let ends: Vec<_> = inner.ends().iter().map(|&x| x as usize).collect();
             (0..ends.len()).map(|i| (if i == 0 { 0 } else { ends[i - 1] }..ends[i]).map(|j| p[j]).collect()).collect()
         };
