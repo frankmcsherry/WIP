@@ -36,7 +36,9 @@ fn check(h: &mut Heap, v: &V) -> ValidatedValue<'static> {
     let z = ValidatedValue::copy_from(input, LIMITS).unwrap();
     assert_eq!(x, y);
     assert_eq!(hash(&x), hash(&z));
-    for value in [&x, &y, &z] {
+    let received = ValidatedValue::from_bytes(&odd[1..], LIMITS).unwrap();
+    for value in [&x, &y, &z, &received] {
+        assert_eq!(&*value.encoded().unwrap(), input);
         assert_eq!(value.root().shape(), shape);
         let mut heap = Heap::new();
         let a = value.import(&mut heap);
@@ -354,15 +356,47 @@ fn checked_construction_and_defaults() {
 }
 
 #[test]
+fn wide_lengths_round_trip_and_obey_budgets() {
+    // Two unit lists of lengths 1 and 0, deliberately encoded in wide words.
+    let words = frame(&[2, 2, 1, 1, 0, 1, 0]);
+    let bytes = bytemuck::cast_slice(&words);
+    let copied = ValidatedValue::copy_from(bytes, LIMITS).unwrap();
+    let encoded = copied.encoded().unwrap();
+    let decoded = ValidatedValue::load(&encoded, LIMITS).unwrap();
+    assert_eq!(decoded, copied);
+    let received = ValidatedValue::from_bytes(bytes, LIMITS).unwrap();
+    assert_eq!(received, decoded);
+    if cfg!(target_endian = "little") {
+        assert_eq!(&*received.encoded().unwrap(), bytes);
+        assert!(matches!(received.encoded().unwrap(), Cow::Borrowed(_)));
+    }
+    for limits in [
+        Limits { input_bytes: bytes.len() - 1, ..LIMITS },
+        Limits { loaded_bytes: 1, ..LIMITS },
+        Limits { nodes: 1, ..LIMITS },
+        Limits { rows: 2, ..LIMITS },
+        Limits { depth: 0, ..LIMITS },
+    ] {
+        assert!(ValidatedValue::from_bytes(bytes, limits).is_err());
+    }
+    assert!(ValidatedValue::from_bytes(&bytes[1..], LIMITS).is_err());
+}
+
+#[test]
 fn nested_rows_and_payload_size() {
     let xs = col::ints((0..10_000).collect());
-    assert_eq!(xs.image().unwrap().len(), 32 + 8 * 10_000);
-    let list = col::stride(10_000, 1, xs);
+    assert_eq!(xs.encoded().unwrap().len(), 32 + 8 * 10_000);
+    let list = col::list(vec![10_000], xs);
     let v = col::sum(vec![0], vec![list, col::unit(0)]);
     assert_eq!(v.max_node_rows(), 10_000);
-    assert!(ValidatedValue::load(v.image().unwrap(), Limits { rows: 10_001, ..LIMITS }).is_err());
-    let copy = v.clone();
-    assert_eq!(copy.image().unwrap().as_ptr(), v.image().unwrap().as_ptr());
+    assert!(ValidatedValue::load(&v.encoded().unwrap(), Limits { rows: 10_001, ..LIMITS }).is_err());
+    assert!(v.nodes.capacity() > 0 && v.work.capacity() > 0);
+    if cfg!(target_endian = "little") {
+        let Cow::Owned(image) = &v.image else { panic!("published frame must own its bytes") };
+        assert!(8 * image.capacity() >= v.encoded().unwrap().len());
+        let copy = v.clone();
+        assert_eq!(copy.encoded().unwrap().as_ptr(), v.encoded().unwrap().as_ptr());
+    }
 }
 
 /// A pseudorandom stream — deterministic, seedable, no dependency. Enough randomness to shake
@@ -440,7 +474,7 @@ fn random_shapes_round_trip_and_reject_truncation() {
         let mut h = Heap::new();
         let v = random_value(&mut h, &mut rng, i % 7, 3);
         let value = check(&mut h, &v);
-        let bytes = value.image().unwrap();
+        let bytes = value.encoded().unwrap();
         for n in 0..bytes.len() {
             assert!(ValidatedValue::load(&bytes[..n], LIMITS).is_err());
         }

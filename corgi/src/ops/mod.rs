@@ -20,3 +20,15 @@ pub enum Scalar {
     Int(i64),
     Float(u64),
 }
+
+impl Scalar {
+    /// Preserve the complete float representation, including signed zero and NaN payloads.
+    pub fn float(x: f64) -> Self { Self::Float(crate::flat::col::key(x)) }
+
+    pub fn as_float(self) -> Option<f64> {
+        match self {
+            Self::Float(k) => Some(crate::flat::col::f64_of_key(k)),
+            Self::Int(_) => None,
+        }
+    }
+}

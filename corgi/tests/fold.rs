@@ -7,7 +7,9 @@
 #[path = "../support/columns.rs"]
 pub mod columns;
 use crate::columns as col;
-use corgi::{eval_graph, parse_ml, Builder, Graph, NumOp, Op, Partition};
+use corgi::{eval_graph, parse_ml, Builder, Graph, NumOp, Op};
+
+enum Partition { Stride(usize, usize), Ends(Vec<usize>) }
 
 use crate::columns::{gather, gather_lanes};
 

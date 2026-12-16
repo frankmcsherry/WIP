@@ -176,12 +176,27 @@ impl<'a> ValidatedValue<'a> {
     /// Borrow aligned, native input. Copy lanes for unaligned or foreign-endian input.
     pub fn load(bytes: &'a [u8], limits: Limits) -> Result<Self> {
         let image = if cfg!(target_endian = "little") { bytemuck::try_cast_slice(bytes).unwrap_or(&[]) } else { &[] };
-        Self::parse(bytes, Cow::Borrowed(image), limits)
+        let (nodes, work) = Self::parse(bytes, image.len(), limits)?;
+        Ok(Self { nodes, image: Cow::Borrowed(image), work })
     }
 
     /// Return a value independent of the input, copying only the lanes needed at run time.
     pub fn copy_from(bytes: &[u8], limits: Limits) -> Result<ValidatedValue<'static>> {
-        ValidatedValue::parse(bytes, Cow::Borrowed(&[]), limits)
+        let (nodes, work) = Self::parse(bytes, 0, limits)?;
+        Ok(ValidatedValue { nodes, image: Cow::Borrowed(&[]), work })
+    }
+
+    /// Own a frame received at any alignment. Retain its bytes on little-endian hosts.
+    pub fn from_bytes(bytes: &[u8], limits: Limits) -> Result<ValidatedValue<'static>> {
+        if cfg!(target_endian = "big") {
+            return Self::copy_from(bytes, limits);
+        }
+        // Validate and charge the retained frame before allocating its copy.
+        let (nodes, work) = Self::parse(bytes, bytes.len() / 8, limits)?;
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(bytes.len() / 8).map_err(|_| LIMIT)?;
+        frame.extend(words(bytes));
+        Ok(ValidatedValue { nodes, image: Cow::Owned(frame), work })
     }
 
     /// Take ownership of a frame without copying its leaves on little-endian hosts.
@@ -192,12 +207,11 @@ impl<'a> ValidatedValue<'a> {
         let spare = (frame.capacity() - frame.len()) * 8;
         let mut limits = limits;
         limits.loaded_bytes = limits.loaded_bytes.checked_sub(spare).ok_or(LIMIT)?;
-        let value = ValidatedValue::load(bytemuck::cast_slice(&frame), limits)?;
-        let (nodes, work) = (value.nodes, value.work);
+        let (nodes, work) = Self::parse(bytemuck::cast_slice(&frame), frame.len(), limits)?;
         Ok(ValidatedValue { nodes, image: Cow::Owned(frame), work })
     }
 
-    fn parse(bytes: &[u8], image: Cow<'a, [u64]>, limits: Limits) -> Result<Self> {
+    fn parse(bytes: &[u8], image_words: usize, limits: Limits) -> Result<(Vec<Node>, Vec<u64>)> {
         if bytes.len() > limits.input_bytes {
             return Err(LIMIT);
         }
@@ -226,10 +240,10 @@ impl<'a> ValidatedValue<'a> {
         }
         let space = limits
             .loaded_bytes
-            .checked_sub(image.len() * 8)
+            .checked_sub(image_words * 8)
             .and_then(|n| n.checked_sub(count.checked_mul(size_of::<Node>())?))
             .ok_or(LIMIT)?;
-        let mut work = Work { words: Vec::new(), limit: space / 8, image_words: image.len() };
+        let mut work = Work { words: Vec::new(), limit: space / 8, image_words };
         let mut nodes = Vec::new();
         nodes.try_reserve_exact(count).map_err(|_| LIMIT)?;
         nodes.resize(count, Node { rows: 0, kind: Data::Prod { first: 0, count: 0 } });
@@ -279,7 +293,7 @@ impl<'a> ValidatedValue<'a> {
                     let bytes = input.0.get(..rows).ok_or(INVALID)?;
                     // Reserve both lanes together to avoid growing once for the
                     // tag copy and immediately again for the derived offsets.
-                    let copied = if image.is_empty() { rows.div_ceil(8) } else { 0 };
+                    let copied = if image_words == 0 { rows.div_ceil(8) } else { 0 };
                     let at = work.reserve(rows.checked_add(copied).ok_or(OVERFLOW)?)? + copied;
                     let tags = work.dense(&mut input, rows, true)?;
                     for &t in bytes {
@@ -296,7 +310,7 @@ impl<'a> ValidatedValue<'a> {
         if leaf_words != input.0.len() / 8 {
             return Err(INVALID);
         }
-        if image.is_empty() {
+        if image_words == 0 {
             // The final size is now known. Reserve exactly the remaining payload.
             if leaf_words > work.limit - work.words.len() {
                 return Err(LIMIT);
@@ -311,6 +325,6 @@ impl<'a> ValidatedValue<'a> {
         if !input.0.is_empty() {
             return Err(INVALID);
         }
-        Ok(Self { nodes, image, work: work.words })
+        Ok((nodes, work.words))
     }
 }
