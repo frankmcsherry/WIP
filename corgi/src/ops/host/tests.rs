@@ -54,9 +54,9 @@ fn a_host_kernel_types_runs_and_checks() {
     assert_eq!(&*cols.child(1).unwrap().ints(), &[0, 1]);
 }
 
-/// Input or output shapes holding an empty product, at any depth, are type errors at typing time.
+/// Empty products and opaque parameters in a host signature fail at typing time.
 #[test]
-fn shapes_with_empty_products_are_type_errors() {
+fn invalid_host_shapes_are_type_errors() {
     struct K(Shape, Shape);
     impl HostKernel for K {
         fn name(&self) -> &str { "k" }
@@ -73,6 +73,9 @@ fn shapes_with_empty_products_are_type_errors() {
         let out = b.add(NumOp::Host(HostOp(Arc::new(K(input.clone(), output.clone())))), vec![x]);
         shape_of(&b.finish(out), input)
     };
+    let opaque = Shape::List(Box::new(Shape::Opaque(0)));
+    assert!(typed(&opaque, &p).unwrap_err().contains("concrete"));
+    assert!(typed(&p, &opaque).unwrap_err().contains("concrete"));
     assert!(typed(&empty, &p).is_err());
     assert!(typed(&nested, &p).is_err());
     assert!(typed(&p, &empty).is_err());

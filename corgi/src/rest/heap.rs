@@ -150,6 +150,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
             queue.try_reserve(n).map_err(|_| LIMIT)
         };
         let rec = match h.hdrs[id].kind {
+            NodeKind::Opaque(_) => return Err(INVALID),
             NodeKind::Leaf { col, kind } => {
                 if col == NONE {
                     if rows != 0 {

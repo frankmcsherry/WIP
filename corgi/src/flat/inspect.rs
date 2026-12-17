@@ -60,6 +60,7 @@ impl<'a> Heap<'a> {
     fn plain_of(&self, n: usize) -> Plain {
         let h = self.hdrs[n];
         match h.kind {
+            NodeKind::Opaque(_) => unreachable!("no concrete opaque values"),
             NodeKind::Leaf { col, kind } => match (col == NONE, kind) {
                 (true, Kind::F64) => Plain::Floats(Vec::new()),
                 (true, _) => Plain::Ints(Vec::new()),
@@ -100,6 +101,7 @@ impl<'a> Heap<'a> {
         // A miss (a route's -1, or a row past the node's) shows as its type's default.
         if !matches!(self.hdrs[n].kind, NodeKind::Select { .. }) && i >= self.hdrs[n].rows { return self.show_default(n, s); }
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => unreachable!("no concrete opaque values"),
             NodeKind::Select { base, positions } => {
                 let at = self.positions_of(positions).get(i).copied().unwrap_or(MISS);
                 self.show_node(base, at, s)
@@ -135,6 +137,7 @@ impl<'a> Heap<'a> {
     /// a product of defaults, a sum's lane 0 at its default.
     fn show_default(&self, n: usize, s: &mut String) {
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => unreachable!("no concrete opaque values"),
             NodeKind::Select { base, .. } => self.show_default(base, s),
             NodeKind::Leaf { kind, .. } => s.push_str(if kind == Kind::F64 { "0.0" } else { "0" }),
             NodeKind::Prod { start, n: k, .. } => {

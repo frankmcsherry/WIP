@@ -59,6 +59,7 @@ impl<'a> Heap<'a> {
     /// not exist) reads as its type's default.
     pub(crate) fn pairs_differ(&self, n: usize, pairs: Pairs, d: &mut [u8]) {
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => assert!(d.is_empty()),
             NodeKind::Select { base, positions } => {
                 let at = Step::At(self.positions(positions));
                 let (na, nb): (Vec<usize>, Vec<usize>) = (0..d.len()).map(|k| (at.apply(pairs.a(k)), at.apply(pairs.b(k)))).unzip();

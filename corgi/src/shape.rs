@@ -1,12 +1,12 @@
-//! Structural shapes. The core's "type" is a *shape* — structure (Prod/Sum/List) over two leaves,
-//! `Int` (an integer) and `Float` (an `f64`). Its whole job is to turn the engine's shape panics
-//! into static errors. An integer's storage (a byte, an `i64`) is not part of its shape: the same
-//! integers are the same value however they are held.
+//! Structural shapes turn the engine's shape panics into static errors.
+//! Data has structure (Prod/Sum/List) over `Int` and `Float` leaves.
+//! An integer has the same shape whether stored as a byte or an `i64`.
+//! During checking, an opaque parameter can stand for any one shape.
 //!
-//! The evaluator checks each op on zero rows and propagates its output shape. Every
-//! shape is concrete — a `Sum` names all its lanes' shapes, so `Inject` carries the
-//! whole sum it builds and the merge ops (`Unwrap`, `Select`, `Find`'s two lists) simply
-//! require equality. Lengths/strata are a separate pass.
+//! The evaluator checks each op on zero rows and propagates its output shape.
+//! A `Sum` names all its lanes' shapes, so `Inject` carries the shapes of its other lanes.
+//! Merge ops (`Unwrap`, `Select`, `Find`'s two lists) require equality, including parameter identity.
+//! Lengths/strata are a separate pass.
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -17,6 +17,22 @@ pub enum Shape {
     Sum(Vec<Shape>), // one shape per variant lane (a lane no row carries is an empty column of it)
     List(Box<Shape>),
     Unit, // the length-carrying unit (payload-free); `None` of `Option = Sum{Unit | T}`.
+    /// A rigid parameter supplied by the caller of [`crate::shape_of`].
+    /// Equal ids mean the same type throughout a check.
+    /// Different ids must type independently, even if later given the same concrete shape.
+    Opaque(usize),
+}
+
+impl Shape {
+    /// Whether the shape contains no opaque parameters.
+    pub fn is_concrete(&self) -> bool {
+        match self {
+            Shape::Opaque(_) => false,
+            Shape::Prod(fields) | Shape::Sum(fields) => fields.iter().all(Shape::is_concrete),
+            Shape::List(element) => element.is_concrete(),
+            Shape::Int | Shape::Float | Shape::Unit => true,
+        }
+    }
 }
 
 /// the note on a shape error whose operand is a one-field tuple of what was wanted: the trap of
@@ -26,6 +42,7 @@ pub(crate) const ONE_FIELD: &str = " (a one-field tuple: parentheses build a tup
 impl std::fmt::Display for Shape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Shape::Opaque(i) => write!(f, "T{i}"),
             Shape::Int => write!(f, "Int"),
             Shape::Float => write!(f, "Float"),
             Shape::Prod(ts) => {

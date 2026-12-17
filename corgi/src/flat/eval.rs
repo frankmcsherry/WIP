@@ -145,7 +145,7 @@ impl Eval {
                 Shape::Prod(fs) => Shape::Prod(fs.iter().map(peel).collect()),
                 Shape::Sum(ls) => Shape::Sum(ls.iter().map(peel).collect()),
                 Shape::List(e) => Shape::List(Box::new(peel(e))),
-                Shape::Int | Shape::Float | Shape::Unit => s.clone(),
+                Shape::Opaque(_) | Shape::Int | Shape::Float | Shape::Unit => s.clone(),
             }
         }
         let shape = h.shape(x);

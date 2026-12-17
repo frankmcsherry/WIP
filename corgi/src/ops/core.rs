@@ -11,6 +11,8 @@ use crate::shape::{Shape, ONE_FIELD};
 /// every level; `_` (a name, in a tuple pattern) takes anything.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Pattern {
+    /// Exactly this parameter, unlike `Any` which accepts every shape.
+    Opaque(usize),
     Any,
     Tuple(Vec<Pattern>),
     Int,
@@ -35,6 +37,7 @@ impl Pattern {
             Pattern::Tuple(ps) if s.arity() == Some(ps.len()) => return ps.iter().enumerate().find_map(|(i, p)| p.mismatch_sh(s.field(i))),
             Pattern::Sum(ps) if s.lanes() == Some(ps.len()) => return ps.iter().enumerate().find_map(|(i, p)| p.mismatch_sh(s.lane(i))),
             Pattern::List(p) => match s.elem() { Some(e) => return p.mismatch_sh(e), None => false },
+            Pattern::Opaque(i) => s.is_type(&Shape::Opaque(*i)),
             Pattern::Int => s.is_int(),
             Pattern::Float => s.leaf().is_some_and(|k| !k.is_int()),
             _ => false,
@@ -49,6 +52,7 @@ impl Pattern {
             Pattern::Tuple(ps) if ps.len() == 1 => "a product of 1 field".into(),
             Pattern::Tuple(ps) => format!("a product of {} fields", ps.len()),
             Pattern::Sum(ps) => format!("a sum of {} lanes", ps.len()),
+            Pattern::Opaque(i) => format!("T{i}"),
             Pattern::Int => "an Int".into(),
             Pattern::Float => "a Float".into(),
             Pattern::List(_) => "a list".into(),
@@ -67,6 +71,7 @@ impl Pattern {
             (Pattern::Tuple(a), Pattern::Tuple(b)) => Pattern::Tuple(all(a, b)?),
             (Pattern::Sum(a), Pattern::Sum(b)) => Pattern::Sum(all(a, b)?),
             (Pattern::List(a), Pattern::List(b)) => Pattern::List(Box::new(a.meet(b)?)),
+            (Pattern::Opaque(i), Pattern::Opaque(j)) if i == j => Pattern::Opaque(*i),
             (Pattern::Int, Pattern::Int) => Pattern::Int,
             (Pattern::Float, Pattern::Float) => Pattern::Float,
             _ => return None,
@@ -80,6 +85,7 @@ impl Pattern {
             Pattern::Tuple(ps) if ps.is_empty() => Shape::Unit,
             Pattern::Tuple(ps) => Shape::Prod(ps.iter().map(Pattern::whole).collect::<Option<_>>()?),
             Pattern::Sum(ps) => Shape::Sum(ps.iter().map(Pattern::whole).collect::<Option<_>>()?),
+            Pattern::Opaque(i) => Shape::Opaque(*i),
             Pattern::Int => Shape::Int,
             Pattern::Float => Shape::Float,
             Pattern::List(p) => Shape::List(Box::new(p.whole()?)),
@@ -91,6 +97,7 @@ impl Pattern {
 impl From<&Shape> for Pattern {
     fn from(s: &Shape) -> Pattern {
         match s {
+            Shape::Opaque(i) => Pattern::Opaque(*i),
             Shape::Int => Pattern::Int,
             Shape::Float => Pattern::Float,
             Shape::Unit => Pattern::Tuple(Vec::new()),
@@ -122,6 +129,7 @@ impl std::fmt::Display for Pattern {
         };
         match self {
             Pattern::Any => write!(f, "_"),
+            Pattern::Opaque(i) => write!(f, "T{i}"),
             Pattern::Int => write!(f, "int"),
             Pattern::Float => write!(f, "float"),
             Pattern::List(p) => write!(f, "List({p})"),

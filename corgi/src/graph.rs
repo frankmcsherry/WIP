@@ -128,6 +128,11 @@ pub fn eval_graph(g: &Graph<NumOp>, arg: Root) -> Root {
 
 /// The output shape of the graph on input of shape `input`, or its first shape error: by running
 /// the graph on zero rows.
+///
+/// A caller can use [`Shape::Opaque`] to check the graph once for many input shapes.
+/// For example, `select` accepts `(Int, T0, T0)` and returns `T0`.
+/// A projection out of `T0` fails because its structure is unknown.
+/// Supply concrete shapes to build data and run the graph.
 pub fn shape_of(g: &Graph<NumOp>, input: &Shape) -> Result<Shape, String> {
     crate::flat::shape(g, input)
 }
