@@ -1148,6 +1148,7 @@ fn column(h: &mut Heap, cs: &[&Const], shape: &Shape) -> Handle {
         _ => unreachable!("a constant of a leaf shape is a leaf"),
     };
     match shape {
+        Shape::Opaque(_) => unreachable!("a literal has a concrete shape"),
         Shape::Int => {
             let xs: Vec<_> = cs.iter().map(|c| match leaf(c) {
                 Scalar::Int(x) => x,

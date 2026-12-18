@@ -75,6 +75,7 @@ impl<'a> Heap<'a> {
         let rows = lens.total(starts.len());
         let by_rows = matches!(lens, Lens::All(1));
         match self.hdrs[ids[0]].kind {
+            NodeKind::Opaque(i) => { assert_eq!(rows, 0); self.push(0, NodeKind::Opaque(i)) }
             NodeKind::Select { .. } => unreachable!("sources were read through their routes above"),
             NodeKind::Leaf { kind, .. } => {
                 if rows == 0 { return self.push(0, NodeKind::Leaf { col: NONE, kind }); }
@@ -270,6 +271,7 @@ impl<'a> Heap<'a> {
             return out;
         }
         match self.hdrs[id].kind {
+            NodeKind::Opaque(_) => assert_eq!(n, 0),
             NodeKind::Select { .. } => unreachable!("resolved on entry"),
             NodeKind::Leaf { col, kind } => if col != NONE {
                 let col = self.truncate_col(col, n);

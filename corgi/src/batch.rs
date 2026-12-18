@@ -114,7 +114,11 @@ impl<'h> Heap<'h> {
         Ok(self.sum(tags, lanes))
     }
 
-    pub fn empty_for(&mut self, shape: &Shape) -> V { self.empty(shape) }
+    /// An empty data column. Resolve opaque parameters before constructing data.
+    pub fn empty_for(&mut self, shape: &Shape) -> V {
+        assert!(shape.is_concrete(), "data requires a concrete shape, got {shape}");
+        self.empty(shape)
+    }
     pub fn logical_shape(&self, v: &V) -> Shape { self.shape(v) }
 
     pub fn default_row(&mut self, shape: &Shape) -> V {

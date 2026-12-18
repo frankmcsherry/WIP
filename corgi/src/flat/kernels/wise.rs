@@ -564,6 +564,7 @@ impl<'a> Heap<'a> {
         }
         let n = ia.len();
         match self.hdrs[a].kind {
+            NodeKind::Opaque(_) => { assert_eq!(n, 0); Vec::new() }
             NodeKind::Leaf { .. } => self.leaf_signs::<EQ>(a, b, ia, ib),
             NodeKind::Prod { start: sa, n: k } => {
                 let NodeKind::Prod { start: sb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };

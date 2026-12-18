@@ -38,6 +38,7 @@ impl<'a> Heap<'a> {
     fn flat_all_node(&mut self, n: usize) {
         self.flat_node(n);
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => (),
             NodeKind::Prod { start, n: k } | NodeKind::Sum { start, n: k, .. } => {
                 for i in start..start + k { let kid = self.kids[i]; self.flat_all_node(kid); }
             }

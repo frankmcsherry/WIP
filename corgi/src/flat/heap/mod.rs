@@ -52,6 +52,8 @@ pub struct Header {
 /// What a node is. Every field is an index; a node owns nothing.
 #[derive(Clone, Copy, Debug)]
 pub enum NodeKind {
+    /// A zero-row header for the shape checker. It owns no column or children.
+    Opaque(usize),
     /// `col` is an index into `cols`, or [`NONE`] for an empty leaf.
     Leaf { col: usize, kind: Kind },
     /// Children `kids[start .. start + n]`, indices into `hdrs`. `n = 0` is the unit column.
@@ -481,6 +483,7 @@ impl<'a> Heap<'a> {
 
     fn empty_of(&mut self, shape: &Shape) -> usize {
         match shape {
+            Shape::Opaque(i) => self.push(0, NodeKind::Opaque(*i)),
             Shape::Int => self.push(0, NodeKind::Leaf { col: NONE, kind: Kind::I64 }),
             Shape::Float => self.push(0, NodeKind::Leaf { col: NONE, kind: Kind::F64 }),
             Shape::Unit => self.unit(0).0,
@@ -525,6 +528,7 @@ impl<'a> Heap<'a> {
         *r -= 1;
         if *r > 0 { return; }
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => (),
             NodeKind::Leaf { col, .. } => self.release_col(col),
             NodeKind::Prod { start, n } => for i in start..start + n { self.release_node(self.kids[i]) },
             NodeKind::List { ends, elems } => {
@@ -678,6 +682,7 @@ impl<'a> Heap<'a> {
     /// Whether node `n`'s rows can hold a list, so that a row has no bound on its size.
     pub(crate) fn holds_list(&self, n: usize) -> bool {
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => true,
             NodeKind::Leaf { .. } => false,
             NodeKind::List { .. } => true,
             NodeKind::Prod { start, n: k } | NodeKind::Sum { start, n: k, .. } => (0..k).any(|i| self.holds_list(self.kids[start + i])),
@@ -759,6 +764,7 @@ impl<'h> Sh<'h> {
     /// Whether two shapes are the same type, irrespective of integer width.
     pub fn same_type(self, o: Sh<'_>) -> bool {
         match (self.kind(), o.kind()) {
+            (NodeKind::Opaque(a), NodeKind::Opaque(b)) => a == b,
             (NodeKind::Leaf { kind: a, .. }, NodeKind::Leaf { kind: b, .. }) => a.is_int() == b.is_int(),
             (NodeKind::Prod { n: a, .. }, NodeKind::Prod { n: b, .. }) => a == b && (0..a).all(|i| self.field(i).same_type(o.field(i))),
             (NodeKind::Sum { n: a, .. }, NodeKind::Sum { n: b, .. }) => a == b && (0..a).all(|i| self.lane(i).same_type(o.lane(i))),
@@ -769,6 +775,7 @@ impl<'h> Sh<'h> {
     /// Whether the shape is `s`'s type.
     pub fn is_type(self, s: &Shape) -> bool {
         match (self.kind(), s) {
+            (NodeKind::Opaque(a), Shape::Opaque(b)) => a == *b,
             (NodeKind::Leaf { kind, .. }, Shape::Int) => kind.is_int(),
             (NodeKind::Leaf { kind, .. }, Shape::Float) => kind == Kind::F64,
             (NodeKind::Prod { n: 0, .. }, Shape::Unit) => true,
@@ -782,6 +789,7 @@ impl<'h> Sh<'h> {
     pub fn shape(self) -> Shape {
         let children = |start: usize, n: usize| self.kids[start..start + n].iter().map(|&i| self.at(i).shape()).collect();
         match self.kind() {
+            NodeKind::Opaque(i) => Shape::Opaque(i),
             NodeKind::Leaf { kind, .. } => if kind.is_int() { Shape::Int } else { Shape::Float },
             NodeKind::Prod { n: 0, .. } => Shape::Unit,
             NodeKind::Prod { start, n } => Shape::Prod(children(start, n)),

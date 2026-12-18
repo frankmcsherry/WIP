@@ -83,6 +83,7 @@ impl<'a> Heap<'a> {
         }
         self.flat_node(n);
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => { assert!(o.index.is_empty()); (ties, emit.then(|| self.rows_at(n, o.index))) }
             NodeKind::Leaf { col, kind } if col != NONE => {
                 let mut words = emit.then(Vec::new);
                 let ties = self.sort_leaf(col, at, o, &ties, last, words.as_mut());

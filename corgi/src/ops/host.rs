@@ -26,7 +26,7 @@ use crate::{Heap, Handle};
 /// - **Failure on data is a value** (a sum), not a panic. The evaluator checks the declared
 ///   output shape and the row count, and a mismatch is a broken contract: `eval_graph` panics on
 ///   it.
-/// - **Declared shapes hold no empty `Prod`, at any depth.** A kernel with no arguments, or a
+/// - **Declared shapes are concrete and hold no empty `Prod`, at any depth.** A kernel with no arguments, or a
 ///   field with no payload, declares `Unit`. Heap represents the empty product as counted unit.
 pub trait HostKernel: Send + Sync + 'static {
     fn name(&self) -> &str;
@@ -51,9 +51,12 @@ impl std::hash::Hash for HostOp {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.0.name().hash(h) }
 }
 
-/// A kernel's declared shapes' own errors, which hold whatever the input: an empty `Prod` anywhere.
+/// Check the declared shapes independently of the argument.
 pub(crate) fn check_declared(k: &dyn HostKernel) -> Result<(), String> {
     for (what, s) in [("input", k.input()), ("output", k.output())] {
+        if !s.is_concrete() {
+            return Err(format!("{}: {what} shape {s} must be concrete", k.name()));
+        }
         if has_empty_prod(s) {
             return Err(format!("{}: {what} shape {s} contains an empty product (use Unit)", k.name()));
         }
@@ -68,7 +71,7 @@ fn has_empty_prod(s: &Shape) -> bool {
         Shape::Prod(fs) => fs.is_empty() || fs.iter().any(has_empty_prod),
         Shape::Sum(fs) => fs.iter().any(has_empty_prod),
         Shape::List(e) => has_empty_prod(e),
-        Shape::Int | Shape::Float | Shape::Unit => false,
+        Shape::Opaque(_) | Shape::Int | Shape::Float | Shape::Unit => false,
     }
 }
 

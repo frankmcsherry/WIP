@@ -11,6 +11,7 @@ impl<'a> Heap<'a> {
         self.flat_node(n);
         let rows = self.hdrs[n].rows;
         match self.hdrs[n].kind {
+            NodeKind::Opaque(_) => { assert_eq!(rows, 0); Vec::new() }
             NodeKind::Leaf { .. } => self.hash_words(n).into_iter().map(mix64).collect(),
             NodeKind::Prod { n: 0, .. } => vec![UNIT; rows],
             NodeKind::Prod { start, n: k } => {

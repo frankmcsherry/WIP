@@ -1525,6 +1525,7 @@ mod sort_random {
         pub(super) fn val(h: &Heap, n: usize, r: usize) -> Val {
             let rows = h.hdrs[n].rows;
             match h.hdrs[n].kind {
+                NodeKind::Opaque(_) => unreachable!("no concrete opaque values"),
                 NodeKind::Select { base, positions } => {
                     let p = h.positions(positions);
                     let q = if r < p.len() { p.int(r) } else { -1 };
@@ -2308,6 +2309,7 @@ mod review_sort {
     /// Row `i` of node `n`, read through routes.
     fn row(h: &Heap, n: usize, i: usize) -> R {
         match h.hdrs[n].kind {
+            NodeKind::Opaque(_) => unreachable!("no concrete opaque values"),
             NodeKind::Select { base, positions } => { let p = h.positions_of(positions)[i]; row(h, base, p) }
             NodeKind::Leaf { col, .. } => {
                 assert!(col != NONE, "a no-column leaf read at a row");
