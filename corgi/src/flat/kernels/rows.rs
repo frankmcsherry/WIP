@@ -172,8 +172,6 @@ impl<'a> Heap<'a> {
                 }
                 match (r, &mut i.offs) {
                     (Red::Min | Red::Max, Offs::U8(v)) => order(v, &ends, r),
-                    (Red::Min | Red::Max, Offs::U16(v)) => order(v, &ends, r),
-                    (Red::Min | Red::Max, Offs::U32(v)) => order(v, &ends, r),
                     (Red::Min | Red::Max, Offs::U64(v)) => order(v, &ends, r),
                     (_, Offs::U64(v)) => {
                         let xs: &mut [i64] = bytemuck::cast_slice_mut(v);

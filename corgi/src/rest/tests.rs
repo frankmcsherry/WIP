@@ -307,6 +307,10 @@ fn exact_constant_records_and_float_identity() {
     // Formula records (codes 3 and 4) are no longer part of the format.
     assert!(ValidatedValue::from_words(frame(&[1, 0, 4, 17, 999]), LIMITS).is_err());
     assert!(ValidatedValue::from_words(frame(&[1, 0, 3, 17, 0]), LIMITS).is_err());
+    // Offsets of two and four bytes (codes 6 and 7) are reserved; one byte (code 5) loads.
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 6, 0, 0]), LIMITS).is_err());
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 7, 0, 0]), LIMITS).is_err());
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 5, 100, 0]), LIMITS).is_ok());
     // A constant equals the same value held in bytes.
     let a = ValidatedValue::from_words(frame(&[2, 0, 9, 17]), LIMITS).unwrap();
     let b = ValidatedValue::from_words(frame(&[2, 0, 0, 17 | 17 << 8]), LIMITS).unwrap();
@@ -455,8 +459,8 @@ fn wide_lengths_round_trip_and_obey_budgets() {
 #[test]
 fn nested_rows_and_payload_size() {
     let xs = col::ints((0..10_000).collect());
-    // Offsets of two bytes from zero: a record of three words, then the offsets.
-    assert_eq!(xs.encoded().unwrap().len(), 40 + 2 * 10_000);
+    // Words, since two-byte offsets are not yet held: a record of two words, then the words.
+    assert_eq!(xs.encoded().unwrap().len(), 32 + 8 * 10_000);
     let list = col::list(vec![10_000], xs);
     let v = col::sum(vec![0], vec![list, col::unit(0)]);
     assert_eq!(v.max_node_rows(), 10_000);
