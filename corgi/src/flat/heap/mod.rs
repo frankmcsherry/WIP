@@ -35,9 +35,9 @@ use crate::flat::col::with_ints;
 /// are read as themselves.
 macro_rules! with_offs {
     ($h:expr, $offs:expr, |$f:ident| $body:expr) => {
-        match $offs {
-            $crate::flat::heap::SumOffs::Iota => { let $f = |r: usize| r; $body }
-            $crate::flat::heap::SumOffs::Col(c) => $crate::with_ints!($h.col(c), |o| { let $f = |r: usize| o(r) as usize; $body }),
+        match $offs.column() {
+            None => { let $f = |r: usize| r; $body }
+            Some(c) => $crate::with_ints!($h.col(c), |o| { let $f = |r: usize| o(r) as usize; $body }),
         }
     };
 }
@@ -101,13 +101,12 @@ pub enum ListEnds {
 }
 
 /// A sum's lane offsets, as its node holds them: control data, never read as a column of values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SumOffs {
-    /// Row `i` is at offset `i`: every row is in one lane, in row order.
-    Iota,
-    /// An integer column, an index into `cols`.
-    Col(usize),
-}
+/// Either the row numbers (row `i` is at offset `i`: every row is in one lane, in row order), or
+/// an integer column, an index into `cols`. Held as one word, the row numbers as [`NONE`], the
+/// index of no column, so that a sum's header is no larger than the others' (a header of 56
+/// bytes, not 64, which measured faster where headers are made row by row).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SumOffs(usize);
 
 impl ListEnds {
     /// The column held, or [`NONE`]: what `share_col` and `release_col` count.
@@ -115,8 +114,20 @@ impl ListEnds {
 }
 
 impl SumOffs {
+    /// The row numbers.
+    pub const IOTA: SumOffs = SumOffs(NONE);
+    /// Offsets in column `c`.
+    pub(crate) fn of(c: usize) -> Self { debug_assert_ne!(c, NONE); SumOffs(c) }
+    /// The column holding the offsets, or `None` for the row numbers.
+    pub(crate) fn column(self) -> Option<usize> { (self.0 != NONE).then_some(self.0) }
     /// The column held, or [`NONE`]: what `share_col` and `release_col` count.
-    pub(crate) fn col(self) -> usize { match self { SumOffs::Col(c) => c, SumOffs::Iota => NONE } }
+    pub(crate) fn col(self) -> usize { self.0 }
+}
+
+impl std::fmt::Debug for SumOffs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.column() { None => write!(f, "Iota"), Some(c) => write!(f, "Col({c})") }
+    }
 }
 
 /// A column slot.
@@ -466,10 +477,10 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn sum(&mut self, tags: TagsIn, lanes: impl IntoIterator<Item = V>) -> V {
         let (rows, tags, offs) = match tags {
-            TagsIn::Const { tag, rows } => (rows, self.push_const(tag as i64, rows), SumOffs::Iota),
+            TagsIn::Const { tag, rows } => (rows, self.push_const(tag as i64, rows), SumOffs::IOTA),
             TagsIn::Column { tags, offs } => {
                 let rows = tags.len();
-                (rows, self.push_col(Slot::Local(ColData::u8(tags))), SumOffs::Col(self.push_col(Slot::Local(ColData::i64(offs)))))
+                (rows, self.push_col(Slot::Local(ColData::u8(tags))), SumOffs::of(self.push_col(Slot::Local(ColData::i64(offs)))))
             }
         };
         self.finish_sum(rows, tags, offs, lanes, false)
@@ -538,7 +549,7 @@ impl<'a> Heap<'a> {
                     Shape::Prod(_) => self.push(0, NodeKind::Prod { start, n }),
                     _ => {
                         let tags = self.push_const(0, 0);
-                        self.push(0, NodeKind::Sum { tags, offs: SumOffs::Iota, start, n, in_order: true })
+                        self.push(0, NodeKind::Sum { tags, offs: SumOffs::IOTA, start, n, in_order: true })
                     }
                 }
             }
@@ -698,7 +709,7 @@ impl<'a> Heap<'a> {
     pub(crate) fn const_tag(&self, n: usize) -> Option<usize> {
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
         match (self.col(tags).constant(), offs) {
-            (Some(t), SumOffs::Iota) => Some(t.value as usize),
+            (Some(t), o) if o == SumOffs::IOTA => Some(t.value as usize),
             _ => None,
         }
     }
@@ -731,7 +742,7 @@ impl<'a> Heap<'a> {
         let rows = self.hdrs[n].rows;
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
         let t = self.col(tags).map_ints(|t| t as usize);
-        let o = match offs { SumOffs::Iota => (0..rows).collect(), SumOffs::Col(c) => self.col(c).map_ints(|o| o as usize) };
+        let o = match offs.column() { None => (0..rows).collect(), Some(c) => self.col(c).map_ints(|o| o as usize) };
         debug_assert!(t.len() == rows && o.len() == rows);
         (t, o)
     }

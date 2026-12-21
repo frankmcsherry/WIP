@@ -92,11 +92,11 @@ fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], lane: impl Fn(Range, Kind, usize
             Data::Sum { first, count, tags } => {
                 let (t, o) = match tags {
                     Tags::Constant(t) => {
-                        (h.push_const(t as i64, rows), SumOffs::Iota)
+                        (h.push_const(t as i64, rows), SumOffs::IOTA)
                     }
                     Tags::Columns(t, o) => (
                         h.push_col(lane(t, Kind::U8, rows).into()),
-                        SumOffs::Col(h.push_col(lane(o, Kind::I64, rows).into())),
+                        SumOffs::of(h.push_col(lane(o, Kind::I64, rows).into())),
                     ),
                 };
                 h.finish_sum(rows, t, o, (first..first + count).map(take), true)
@@ -200,7 +200,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                 }
             }
             NodeKind::Sum { start, n, in_order, tags, offs } => {
-                if !(1..=256).contains(&n) || h.col(tags).len() != rows || matches!(offs, SumOffs::Col(c) if h.col(c).len() != rows) {
+                if !(1..=256).contains(&n) || h.col(tags).len() != rows || offs.column().is_some_and(|c| h.col(c).len() != rows) {
                     return Err(INVALID);
                 }
                 children(n)?;

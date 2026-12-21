@@ -8,7 +8,7 @@
 //! and nothing is resolved or widened whole.
 
 use crate::flat::col::ColRef;
-use crate::flat::heap::{Ends, Heap, NodeKind, SumOffs, MISS};
+use crate::flat::heap::{Ends, Heap, NodeKind, MISS};
 use crate::flat::col::with_ints;
 
 /// One row map.
@@ -97,10 +97,10 @@ impl<'a> Heap<'a> {
     /// sum's offsets. Only rows carrying tag `l` are meaningful there.
     pub(crate) fn lane_through<'h>(&'h self, n: usize, l: usize, path: &Path<'h>) -> (usize, Path<'h>) {
         let NodeKind::Sum { start, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
-        let path = match offs {
+        let path = match offs.column() {
             // Row `r` of the sum is row `r` of its lane.
-            SumOffs::Iota => path.clone(),
-            SumOffs::Col(c) => path.then(Step::At(self.col(c))),
+            None => path.clone(),
+            Some(c) => path.then(Step::At(self.col(c))),
         };
         (self.kids[start + l], path)
     }

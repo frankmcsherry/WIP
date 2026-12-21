@@ -114,10 +114,10 @@ impl<'a> Heap<'a> {
                 }
                 // Every row in one lane is a constant tag, at the row numbers, as a gather makes it.
                 let (t, o) = match one_lane {
-                    Some(l) => (self.push_const(l as i64, rows), SumOffs::Iota),
+                    Some(l) => (self.push_const(l as i64, rows), SumOffs::IOTA),
                     None => (
                         self.push_col(Slot::Local(ColData::u8(lane_of.iter().map(|&l| l as u8).collect()))),
-                        SumOffs::Col(self.push_col(Slot::Local(ColData::i64(by.places)))),
+                        SumOffs::of(self.push_col(Slot::Local(ColData::i64(by.places)))),
                     ),
                 };
                 let (start, n) = self.push_kids(out);

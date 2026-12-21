@@ -212,11 +212,11 @@ impl<'a> Heap<'a> {
                 // Every row in one lane is a constant tag, at the row numbers.
                 let one_lane = (0..n).find(|&l| by.lane(l).len() == rows);
                 let (t, o) = match one_lane {
-                    Some(l) => (self.push_const(l as i64, rows), SumOffs::Iota),
+                    Some(l) => (self.push_const(l as i64, rows), SumOffs::IOTA),
                     None => {
                         let mut t8 = Vec::new();
                         t8.extend(lane_of.iter().map(|&l| l as u8));
-                        (self.push_col(Slot::Local(ColData::u8(t8))), SumOffs::Col(self.push_col(Slot::Local(ColData::i64(by.places)))))
+                        (self.push_col(Slot::Local(ColData::u8(t8))), SumOffs::of(self.push_col(Slot::Local(ColData::i64(by.places)))))
                     }
                 };
                 let (start, n) = self.push_kids(out);

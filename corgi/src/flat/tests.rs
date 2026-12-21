@@ -1571,7 +1571,7 @@ mod sort_random {
                 NodeKind::Sum { tags, offs, start, .. } => {
                     if r >= rows { return Val::S(0, Box::new(val(h, h.kids[start], MISS))); }
                     let t = h.col(tags).int(r) as usize;
-                    let o = match offs { crate::flat::heap::SumOffs::Iota => r, crate::flat::heap::SumOffs::Col(c) => h.col(c).int(r) as usize };
+                    let o = match offs.column() { None => r, Some(c) => h.col(c).int(r) as usize };
                     Val::S(t, Box::new(val(h, h.kids[start + t], o)))
                 }
             }
@@ -2998,4 +2998,11 @@ fn scalar_frames_fill_at_their_original_integer_width() {
         assert_eq!(h.const_int(&out), Some(7));
         assert_eq!(h.sh(&out).leaf(), Some(kind));
     }
+}
+
+/// A sum's offsets cost no more header than another node's fields: a header stays 56 bytes,
+/// 40 of them its kind.
+#[test]
+fn node_kind_is_forty_bytes() {
+    assert_eq!(std::mem::size_of::<crate::flat::heap::NodeKind>(), 40);
 }
