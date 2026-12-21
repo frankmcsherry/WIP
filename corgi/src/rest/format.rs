@@ -3,15 +3,12 @@
 //! Widths and parent counts determine extents. Each byte lane ends in zero padding.
 use super::*;
 
-pub(super) const MAGIC: u64 = u64::from_le_bytes(*b"CORGIAR1");
+pub(super) const MAGIC: u64 = u64::from_le_bytes(*b"CORGIAR2");
 
 /// Wire descriptors. The same records drive sizing, emission and admission.
 #[derive(Clone, Copy)]
 pub(super) enum Record {
-    Dense(Kind),
-    /// A leaf of one integer repeated. On the wire it is the record of an integer formula
-    /// `a + b * i`, whose step `b` must be zero.
-    Fill(Kind, i64),
+    Dense(Lay),
     Prod(usize),
     Lengths(bool),
     Stride(usize),
@@ -33,12 +30,14 @@ impl Record {
             Self::Dense(k) => out.extend([
                 0,
                 match k {
-                    Kind::U8 => 0,
-                    Kind::I64 => 1,
-                    Kind::F64 => 2,
+                    Lay::BYTES => 0,
+                    Lay::WORDS => 1,
+                    Lay::Float => 2,
+                    // Other integers: offsets of `2^c` bytes from a base, `[0, 5 + c, base]`, and
+                    // a constant, width zero with no payload, `[0, 9, base]`.
+                    Lay::Int(base, w) => { out.extend([0, 5 + Lay::code(w), base as u64]); return; }
                 },
             ]),
-            Self::Fill(k, a) => out.extend([0, if k == Kind::U8 { 3 } else { 4 }, a as u64, 0]),
             Self::Prod(n) => out.extend([1, n as u64]),
             Self::Lengths(wide) => out.extend([2, wide as u64]),
             Self::Stride(k) => out.extend([2, 2, k as u64]),
@@ -50,7 +49,6 @@ impl Record {
     pub(super) fn check(self, rows: usize) -> Result<()> {
         let n = i64::try_from(rows).map_err(|_| OVERFLOW)?;
         match self {
-            Self::Fill(Kind::U8, a) if !(0..=255).contains(&a) => Err(INVALID),
             Self::Stride(k) => {
                 i64::try_from(k).map_err(|_| OVERFLOW)?.checked_mul(n).ok_or(OVERFLOW)?;
                 Ok(())
@@ -79,14 +77,12 @@ impl<'a> Cursor<'a> {
     fn record(&mut self) -> Result<Record> {
         use Record::*;
         Ok(match (self.word()?, self.count()?) {
-            (0, 0) => Dense(Kind::U8),
-            (0, 1) => Dense(Kind::I64),
-            (0, 2) => Dense(Kind::F64),
-            (0, k @ (3 | 4)) => {
-                let (a, b) = (self.word()? as i64, self.word()? as i64);
-                // A step is no longer a storage: only a constant loads.
-                if b != 0 { return Err(INVALID); }
-                Fill(if k == 3 { Kind::U8 } else { Kind::I64 }, a)
+            (0, 0) => Dense(Lay::BYTES),
+            (0, 1) => Dense(Lay::WORDS),
+            (0, 2) => Dense(Lay::Float),
+            (0, c @ 5..=9) => {
+                let w = [Width::W1, Width::W2, Width::W4, Width::W8, Width::W0][c - 5];
+                Dense(Lay::Int(self.word()? as i64, w))
             }
             (1, n) => Prod(n),
             (2, w @ 0..=1) => Lengths(w == 1),
@@ -100,8 +96,8 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    fn take(&mut self, n: usize, narrow: bool) -> Result<&'a [u8]> {
-        let len = if narrow { n } else { n.checked_mul(8).ok_or(OVERFLOW)? };
+    fn take(&mut self, n: usize, lay: Lay) -> Result<&'a [u8]> {
+        let len = lay.bytes(n).ok_or(OVERFLOW)?;
         let padded = len.checked_add(7).ok_or(OVERFLOW)? & !7;
         let (lane, rest) = self.0.split_at_checked(padded).ok_or(INVALID)?;
         if lane[len..].iter().any(|&b| b != 0) {
@@ -136,18 +132,19 @@ impl Work {
         Ok(start)
     }
 
-    fn dense(&mut self, input: &mut Cursor, rows: usize, narrow: bool) -> Result<Range> {
+    fn dense(&mut self, input: &mut Cursor, rows: usize, lay: Lay) -> Result<Range> {
         let remaining = input.0.len() / 8;
-        let lane = input.take(rows, narrow)?;
+        let lane = input.take(rows, lay)?;
         if self.image_words != 0 {
             return Ok(Range::Image(self.image_words - remaining));
         }
         let start = self.reserve(lane.len().div_ceil(8))?;
-        if narrow {
-            self.words.resize(start + lane.len().div_ceil(8), 0);
-            bytemuck::cast_slice_mut(&mut self.words[start..])[..rows].copy_from_slice(lane);
+        // Words as little-endian: offsets narrower than a word are their bytes in order.
+        self.words.resize(start + lane.len().div_ceil(8), 0);
+        if cfg!(target_endian = "little") {
+            bytemuck::cast_slice_mut(&mut self.words[start..])[..lane.len()].copy_from_slice(lane);
         } else {
-            self.words.extend(words(lane));
+            for (d, w) in self.words[start..].iter_mut().zip(words(lane)) { *d = w; }
         }
         Ok(Range::Work(start))
     }
@@ -178,13 +175,13 @@ impl<'a> ValidatedValue<'a> {
     pub fn load(bytes: &'a [u8], limits: Limits) -> Result<Self> {
         let image = if cfg!(target_endian = "little") { bytemuck::try_cast_slice(bytes).unwrap_or(&[]) } else { &[] };
         let (nodes, work) = Self::parse(bytes, image.len(), limits)?;
-        Ok(Self { nodes, image: Cow::Borrowed(image), work })
+        Ok(Self { bounds: unknown(&nodes), nodes, image: Cow::Borrowed(image), work })
     }
 
     /// Return a value independent of the input, copying only the lanes needed at run time.
     pub fn copy_from(bytes: &[u8], limits: Limits) -> Result<ValidatedValue<'static>> {
         let (nodes, work) = Self::parse(bytes, 0, limits)?;
-        Ok(ValidatedValue { nodes, image: Cow::Borrowed(&[]), work })
+        Ok(ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Borrowed(&[]), work })
     }
 
     /// Own a frame received at any alignment. Retain its bytes on little-endian hosts.
@@ -197,7 +194,7 @@ impl<'a> ValidatedValue<'a> {
         let mut frame = Vec::new();
         frame.try_reserve_exact(bytes.len() / 8).map_err(|_| LIMIT)?;
         frame.extend(words(bytes));
-        Ok(ValidatedValue { nodes, image: Cow::Owned(frame), work })
+        Ok(ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Owned(frame), work })
     }
 
     /// Take ownership of a frame without copying its leaves on little-endian hosts.
@@ -209,7 +206,7 @@ impl<'a> ValidatedValue<'a> {
         let mut limits = limits;
         limits.loaded_bytes = limits.loaded_bytes.checked_sub(spare).ok_or(LIMIT)?;
         let (nodes, work) = Self::parse(bytemuck::cast_slice(&frame), frame.len(), limits)?;
-        Ok(ValidatedValue { nodes, image: Cow::Owned(frame), work })
+        Ok(ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Owned(frame), work })
     }
 
     fn parse(bytes: &[u8], image_words: usize, limits: Limits) -> Result<(Vec<Node>, Vec<u64>)> {
@@ -260,12 +257,11 @@ impl<'a> ValidatedValue<'a> {
             let children = &mut nodes[first..first + rec.children()];
             let kind = match rec {
                 Record::Dense(k) => {
-                    let n = if k == Kind::U8 { rows.div_ceil(8) } else { rows };
+                    let n = k.bytes(rows).ok_or(OVERFLOW)?.div_ceil(8);
                     leaf_words = leaf_words.checked_add(n).ok_or(OVERFLOW)?;
                     // Assign the range once all controls have been consumed.
                     Data::Leaf(k, Storage::Dense(Range::Work(0)))
                 }
-                Record::Fill(k, a) => Data::Leaf(k, Storage::Constant(Const::new(a, rows))),
                 Record::Prod(count) => {
                     for c in children {
                         c.rows = rows;
@@ -277,7 +273,7 @@ impl<'a> ValidatedValue<'a> {
                     Data::List { child: first, ends: Ends::Stride(k) }
                 }
                 Record::Lengths(wide) => {
-                    let lane = input.take(rows, !wide)?;
+                    let lane = input.take(rows, if wide { Lay::WORDS } else { Lay::BYTES })?;
                     let at = work.reserve(rows)?;
                     children[0].rows = if wide {
                         work.lengths(words(lane))?
@@ -296,7 +292,7 @@ impl<'a> ValidatedValue<'a> {
                     // tag copy and immediately again for the derived offsets.
                     let copied = if image_words == 0 { rows.div_ceil(8) } else { 0 };
                     let at = work.reserve(rows.checked_add(copied).ok_or(OVERFLOW)?)? + copied;
-                    let tags = work.dense(&mut input, rows, true)?;
+                    let tags = work.dense(&mut input, rows, Lay::BYTES)?;
                     for &t in bytes {
                         let child = children.get_mut(t as usize).ok_or(INVALID)?;
                         work.words.push(child.rows as u64);
@@ -320,7 +316,7 @@ impl<'a> ValidatedValue<'a> {
         }
         for node in &mut nodes {
             if let Data::Leaf(k, Storage::Dense(at)) = &mut node.kind {
-                *at = work.dense(&mut input, node.rows, *k == Kind::U8)?;
+                *at = work.dense(&mut input, node.rows, *k)?;
             }
         }
         if !input.0.is_empty() {

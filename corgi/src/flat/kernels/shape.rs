@@ -2,8 +2,7 @@
 //! they are; `zip`, `chunk` and `unweave` copy them only when rows disagree in length, leave a
 //! remainder, or hold a lane's rows out of element order.
 
-use crate::flat::col::ColData;
-use crate::flat::col::Const;
+use crate::flat::col::{ColData, ColRef};
 use crate::flat::heap::{BoundsIn, Ends, Heap, Lens, NodeKind, TagsIn, V};
 use crate::Shape;
 
@@ -79,11 +78,11 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Each list row's length, as an `i64` leaf, consuming the list.
+    /// Each list row's length, as an integer leaf, consuming the list.
     pub(crate) fn len(&mut self, v: V) -> V {
         // Through a route: the base's lengths, read at the route's positions. No element moves.
         if let Some((base, positions)) = self.peek(&v) {
-            let at = self.positions_of(positions);
+            let at = self.positions_of(positions, self.hdrs[base].rows);
             let e = self.ends(base);
             let out: Vec<i64> = at.iter().map(|&r| { let (a, z) = e.span(r); (z - a) as i64 }).collect();
             self.release(v);
@@ -92,8 +91,24 @@ impl<'a> Heap<'a> {
         self.flat(&v);
         let out = match self.ends(v.0) {
             // Rows of one length: that length, as a constant.
-            Ends::Stride { k, rows } => ColData::constant(Const::new(k as i64, rows)),
-            Ends::Col(e) => { let mut prev = 0; ColData::i64(e.iter().map(|&x| { let d = x - prev; prev = x; d }).collect()) }
+            Ends::Stride { k, rows } => ColData::constant(k as i64, rows),
+            // Each length is the difference of adjacent ends, a block at a time: the ends before
+            // each block's are the block shifted by one, so no running value is carried through
+            // memory (a closure holding it did that, 10x slower). Lengths lie from zero to the
+            // last end, and are written at that width.
+            Ends::Col(e) => {
+                let (c, n) = (ColRef::Int(e), e.len());
+                let mut w = crate::flat::col::IntWriter::new(0, e.hi.max(0), n);
+                let (mut buf, mut prev) = (vec![0i64; n.min(crate::flat::col::BLOCK) + 1], crate::flat::col::block_buf(n));
+                for a in (0..n).step_by(crate::flat::col::BLOCK) {
+                    let k = (n - a).min(crate::flat::col::BLOCK);
+                    let xs = c.block(a, &mut buf[1..k + 1]);
+                    prev[0] = if a == 0 { 0 } else { e.at(a - 1) };
+                    prev[1..k].copy_from_slice(&xs[..k - 1]);
+                    w.extend_zip(xs, &prev[..k], |x, p| x - p);
+                }
+                ColData::ints(w.finish())
+            }
         };
         self.release(v);
         self.leaf(out)
@@ -134,12 +149,16 @@ impl<'a> Heap<'a> {
         let elems: Vec<usize> = (0..n).map(|i| elems(self, i)).collect();
         // Each row keeps its shortest list's length; every field's elements are copied.
         let keep: Vec<usize> = {
-            let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
-            (0..rows).map(|r| ends.iter().map(|e| e.end(r) - e.start(r)).min().unwrap_or(0)).collect()
+            let mut keep = vec![usize::MAX; rows];
+            for &l in &lists {
+                let mut a = 0;
+                for (k, z) in keep.iter_mut().zip(self.ends(l).iter()) { *k = (*k).min(z - a); a = z; }
+            }
+            keep
         };
         let mut fields = Vec::with_capacity(n);
         for (&l, &e) in lists.iter().zip(&elems) {
-            let sa: Vec<usize> = { let ends = self.ends(l); (0..rows).map(|r| ends.start(r)).collect() };
+            let sa: Vec<usize> = std::iter::once(0).chain(self.ends(l).iter()).take(rows).collect();
             fields.push(V(self.gather_runs(&[e], &vec![0; rows], &sa, Lens::Each(&keep))));
         }
         self.release(x);

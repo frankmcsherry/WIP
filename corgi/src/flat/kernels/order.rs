@@ -13,7 +13,7 @@
 //! - `hash` is the content hash, through `foldhash`;
 //! - `scatter` is the keyed reductions, on the hash and `differ`.
 
-use crate::flat::col::{key, ColData, ColRef, Kind};
+use crate::flat::col::{key, ColData, ColRef, Kind, Off};
 use crate::flat::heap::path::Path;
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
 use crate::{Red, Run};
@@ -23,15 +23,13 @@ use sort::{Prune, Ties};
 /// order on words is signed order on integers; a float's is its key ([`key`]).
 const SIGN: u64 = 1 << 63;
 
-/// Bind `$w` to the order word of a leaf column's element (integers at either width compare as
-/// integers), and evaluate `$body`: the storage is matched once, outside any loop.
+/// Bind `$w` to the order word of a leaf column's element (integers at any width and base compare
+/// as integers), and evaluate `$body`: the storage is matched once, outside any loop.
 macro_rules! with_words {
     ($c:expr, |$w:ident| $body:expr) => {
         match $c {
-            $crate::flat::col::ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::flat::kernels::order::SIGN; $body }
-            $crate::flat::col::ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::flat::kernels::order::SIGN; $body }
+            $crate::flat::col::ColRef::Int(r) => { let base = r.base; $crate::flat::col::with_offs!(r.offs, |s| { let $w = |i: usize| base.wrapping_add($crate::flat::col::Off::get(s[i]) as i64) as u64 ^ $crate::flat::kernels::order::SIGN; $body }) }
             $crate::flat::col::ColRef::F64(s) => { let $w = |i: usize| $crate::flat::col::key(s[i]); $body }
-            $crate::flat::col::ColRef::Const(f) => { let $w = |_: usize| f.value as u64 ^ $crate::flat::kernels::order::SIGN; $body }
         }
     };
 }
@@ -158,10 +156,10 @@ impl<'a> Heap<'a> {
             }
         };
         match self.col(col) {
-            ColRef::I64(w) => in_order(w, ends, strict),
-            ColRef::U8(w) => in_order(w, ends, strict),
+            // A frame's offsets order as its integers do.
+            ColRef::Int(r) if r.monotone() => crate::flat::col::with_offs!(r.offs, |w| in_order(w, ends, strict)),
+            ColRef::Int(_) => None,
             ColRef::F64(w) => in_order(w, ends, strict),
-            ColRef::Const(_) => None,
         }
     }
 
@@ -196,7 +194,7 @@ impl<'a> Heap<'a> {
     /// A stable order of each row's elements by key, rows kept in place, and the sorted keys.
     fn sort_by_key(&mut self, list: usize, k: usize) -> (Vec<usize>, Vec<bool>, V) {
         let ends: Vec<i64> = self.ends(list).iter().map(|z| z as i64).collect();
-        let (perm, starts, sorted) = self.sort_within(k, &Ends::Col(&ends), true);
+        let (perm, starts, sorted) = self.sort_within(k, &Ends::wide(&ends), true);
         (perm, starts, sorted.unwrap())
     }
 
@@ -229,7 +227,7 @@ impl<'a> Heap<'a> {
         // elements in the row's place, so a row's first k sorted elements are the first k
         // positions of its span, and only those are gathered.
         let ends: Vec<i64> = self.ends(x.0).iter().map(|z| z as i64).collect();
-        let (perm, _, _) = self.sort_limited(e, &Ends::Col(&ends), false, Some(k));
+        let (perm, _, _) = self.sort_limited(e, &Ends::wide(&ends), false, Some(k));
         let (mut keep, mut out) = (Vec::new(), Vec::with_capacity(ends.len()));
         let mut a = 0usize;
         for &z in &ends {
@@ -258,7 +256,7 @@ impl<'a> Heap<'a> {
             mask[1..].copy_from_slice(&differs);
         }
         for z in self.ends(x.0).iter() { if z < n { mask[z] = 1; } }
-        let col = self.leaf(ColData::u8(mask));
+        let col = self.leaf(ColData::mask(mask));
         let out = self.list_like(x.0, col);
         self.release(x);
         out
@@ -285,7 +283,7 @@ impl<'a> Heap<'a> {
         // of the haystack: a needle's range is the haystack rows equal to it, or the point where
         // it would go.
         let ends: Vec<i64> = self.ends(nd.0).iter().map(|z| z as i64).collect();
-        let (perm, _, sorted) = self.sort_within(nel, &Ends::Col(&ends), true);
+        let (perm, _, sorted) = self.sort_within(nel, &Ends::wide(&ends), true);
         let sorted = sorted.unwrap();
         let mut found = vec![(0, 0); perm.len()];
         let starts = {
@@ -320,7 +318,7 @@ impl<'a> Heap<'a> {
         out
     }
 
-    /// `find` when both sides are lists of leaves at one storage (`i64`, bytes or floats), neither
+    /// `find` when both sides are lists of integer leaves or of float leaves, neither
     /// routed: each row's needles searched in its haystack row by batches of independent binary
     /// searches, so that a batch's loads are in flight together, or merged into it when they are
     /// sorted and dense (see [`find_rows`]). `None` for anything else.
@@ -333,9 +331,21 @@ impl<'a> Heap<'a> {
         };
         let (nends, hends) = (self.ends(nd.0), self.ends(hs.0));
         match (col(ne)?, col(he)?) {
-            (ColRef::I64(nv), ColRef::I64(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
-            (ColRef::U8(nv), ColRef::U8(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
-            (ColRef::F64(nv), ColRef::F64(hv)) => Some(find_rows(&nends, &hends, nv, hv)),
+            // Integers in one monotone frame compare by their offsets; others by their order words,
+            // the haystack's made as each probe reads it and the needles' in one pass.
+            (ColRef::Int(n), ColRef::Int(h)) if n.orders_with(h) => {
+                let nw: Vec<u64> = crate::flat::col::with_offs!(n.offs, |s| s.iter().map(|x| x.get()).collect());
+                Some(crate::flat::col::with_offs!(h.offs, |hv| find_rows(&nends, &hends, &nw, hv, |x| x.get())))
+            }
+            (ColRef::Int(n), ColRef::Int(h)) => {
+                let nw: Vec<u64> = ColRef::Int(n).map_ints(|x| x as u64 ^ SIGN);
+                let hb = h.base;
+                Some(crate::flat::col::with_offs!(h.offs, |hv| find_rows(&nends, &hends, &nw, hv, |x| hb.wrapping_add(x.get() as i64) as u64 ^ SIGN)))
+            }
+            (ColRef::F64(nv), ColRef::F64(hv)) => {
+                let nw: Vec<u64> = nv.iter().map(|&x| key(x)).collect();
+                Some(find_rows(&nends, &hends, &nw, hv, key))
+            }
             _ => None,
         }
     }
@@ -360,7 +370,9 @@ impl<'a> Heap<'a> {
 /// positions (see [`merged`]) is merged into instead: one walk that gallops from each needle's
 /// range to the next, so the needles read the haystack about once. Checking the order and counting
 /// the distinct needles is one pass over the row's needles, made only when their count could pass.
-fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i64>, Vec<i64>) {
+///
+/// Needles come as order words `nv`; the haystack's elements are read as order words by `hw`.
+fn find_rows<H: Copy>(nends: &Ends, hends: &Ends, nv: &[u64], hv: &[H], hw: impl Fn(H) -> u64 + Copy) -> (Vec<i64>, Vec<i64>) {
     let (mut lo, mut hi) = (vec![0i64; nv.len()], vec![0i64; nv.len()]);
     let mut batch = Batch { len: 0, k: [0; 16], x: [0; 16], start: [0; 16], span: [0; 16] };
     let mut a = 0;
@@ -370,23 +382,23 @@ fn find_rows<T: Word>(nends: &Ends, hends: &Ends, nv: &[T], hv: &[T]) -> (Vec<i6
             let row = &hv[s..e];
             let xs = &nv[a..z];
             if merged(row.len(), xs.len()) && distinct_in_order(xs).is_some_and(|d| merged(row.len(), d)) {
-                merge(row, xs, &mut lo[a..z], &mut hi[a..z]);
+                merge(row, xs, hw, &mut lo[a..z], &mut hi[a..z]);
                 a = z;
                 continue;
             }
             let mut k = a;
             while k + 16 <= z {
-                group(row, &nv[k..k + 16], &mut lo[k..k + 16], &mut hi[k..k + 16]);
+                group(row, &nv[k..k + 16], hw, &mut lo[k..k + 16], &mut hi[k..k + 16]);
                 k += 16;
             }
             for (j, &x) in nv[k..z].iter().enumerate() {
-                batch.push(k + j, x.word(), s, e - s);
-                if batch.len == 16 { batch.flush(hv, &mut lo, &mut hi); }
+                batch.push(k + j, x, s, e - s);
+                if batch.len == 16 { batch.flush(hv, hw, &mut lo, &mut hi); }
             }
         }
         a = z;
     }
-    batch.flush(hv, &mut lo, &mut hi);
+    batch.flush(hv, hw, &mut lo, &mut hi);
     (lo, hi)
 }
 
@@ -419,9 +431,9 @@ fn in_order<T: Word>(w: &[T], ends: &Ends, strict: bool) -> Option<Vec<bool>> {
 
 /// An element find searches by its order word: integers and bytes as they order, floats by the key
 /// that orders them (as sort does: -0.0 before 0.0, NaNs at the ends).
+/// An element's order word: offsets of one frame order as they are, floats by their keys.
 trait Word: Copy { fn word(self) -> u64; }
-impl Word for i64 { #[inline] fn word(self) -> u64 { self as u64 ^ SIGN } }
-impl Word for u8 { #[inline] fn word(self) -> u64 { self as u64 } }
+impl<W: crate::flat::col::Off> Word for W { #[inline] fn word(self) -> u64 { self.get() } }
 impl Word for f64 { #[inline] fn word(self) -> u64 { key(self) } }
 
 /// Whether a haystack row of `n` positions with `k` distinct needles in order is merged rather than
@@ -442,10 +454,10 @@ fn merged(n: usize, k: usize) -> bool { n >= MERGE_MIN_ROWS && 10 * k >= 9 * n }
 
 /// The number of distinct needles when they are in order (equal ones adjacent), or `None` at the
 /// first that descends.
-fn distinct_in_order<T: Word>(xs: &[T]) -> Option<usize> {
+fn distinct_in_order(xs: &[u64]) -> Option<usize> {
     let mut d = (!xs.is_empty()) as usize;
     for w in xs.windows(2) {
-        let (a, b) = (w[0].word(), w[1].word());
+        let (a, b) = (w[0], w[1]);
         if a > b { return None; }
         d += (a != b) as usize;
     }
@@ -458,34 +470,34 @@ const MERGE_MIN_ROWS: usize = 1 << 15;
 /// The needles `xs` of one row, in order, merged into its haystack `row`: each needle's range starts
 /// where the last one's ended, its start and end found by galloping, so a needle a few positions on
 /// costs a few probes. Equal needles share one range.
-fn merge<T: Word>(row: &[T], xs: &[T], lo: &mut [i64], hi: &mut [i64]) {
+fn merge<H: Copy>(row: &[H], xs: &[u64], hw: impl Fn(H) -> u64, lo: &mut [i64], hi: &mut [i64]) {
     let (mut p, mut i) = (0, 0);
     while i < xs.len() {
-        let x = xs[i].word();
-        survey::gallop(&mut p, row.len(), |j| row[j].word() < x);
+        let x = xs[i];
+        survey::gallop(&mut p, row.len(), |j| hw(row[j]) < x);
         let mut q = p;
-        survey::gallop(&mut q, row.len(), |j| row[j].word() <= x);
+        survey::gallop(&mut q, row.len(), |j| hw(row[j]) <= x);
         let mut j = i;
-        while j < xs.len() && xs[j].word() == x { (lo[j], hi[j]) = (p as i64, q as i64); j += 1; }
+        while j < xs.len() && xs[j] == x { (lo[j], hi[j]) = (p as i64, q as i64); j += 1; }
         (p, i) = (q, j);
     }
 }
 
 /// Sixteen needles of one row searched together in its haystack `row` (not empty): the same
 /// halvings for every lane, each a select.
-fn group<T: Word>(row: &[T], xs: &[T], lo: &mut [i64], hi: &mut [i64]) {
-    let x: [u64; 16] = std::array::from_fn(|l| xs[l].word());
+fn group<H: Copy>(row: &[H], xs: &[u64], hw: impl Fn(H) -> u64, lo: &mut [i64], hi: &mut [i64]) {
+    let x: [u64; 16] = std::array::from_fn(|l| xs[l]);
     let mut b = [0usize; 16];
     let mut size = row.len();
     while size > 1 {
         let half = size / 2;
-        for l in 0..16 { b[l] = std::hint::select_unpredictable(row[b[l] + half].word() < x[l], b[l] + half, b[l]); }
+        for l in 0..16 { b[l] = std::hint::select_unpredictable(hw(row[b[l] + half]) < x[l], b[l] + half, b[l]); }
         size -= half;
     }
     for l in 0..16 {
-        let a = b[l] + (row[b[l]].word() < x[l]) as usize;
+        let a = b[l] + (hw(row[b[l]]) < x[l]) as usize;
         let mut z = a;
-        survey::gallop(&mut z, row.len(), |j| row[j].word() <= x[l]);
+        survey::gallop(&mut z, row.len(), |j| hw(row[j]) <= x[l]);
         lo[l] = a as i64;
         hi[l] = z as i64;
     }
@@ -503,7 +515,7 @@ impl Batch {
         (self.k[i], self.x[i], self.start[i], self.span[i]) = (k, x, start, span);
         self.len += 1;
     }
-    fn flush<T: Word>(&mut self, hay: &[T], lo: &mut [i64], hi: &mut [i64]) {
+    fn flush<H: Copy>(&mut self, hay: &[H], hw: impl Fn(H) -> u64, lo: &mut [i64], hi: &mut [i64]) {
         let n = self.len;
         if n == 0 { return; }
         for l in n..16 { (self.x[l], self.start[l], self.span[l]) = (self.x[0], self.start[0], self.span[0]); }
@@ -512,15 +524,15 @@ impl Batch {
         while size.iter().any(|&s| s > 1) {
             for l in 0..16 {
                 let half = size[l] / 2;
-                base[l] = std::hint::select_unpredictable(hay[base[l] + half].word() < self.x[l], base[l] + half, base[l]);
+                base[l] = std::hint::select_unpredictable(hw(hay[base[l] + half]) < self.x[l], base[l] + half, base[l]);
                 size[l] -= half;
             }
         }
         for l in 0..n {
             let (s, end, x) = (self.start[l], self.start[l] + self.span[l], self.x[l]);
-            let a = base[l] + (hay[base[l]].word() < x) as usize;
+            let a = base[l] + (hw(hay[base[l]]) < x) as usize;
             let mut z = a;
-            survey::gallop(&mut z, end, |j| hay[j].word() <= x);
+            survey::gallop(&mut z, end, |j| hw(hay[j]) <= x);
             lo[self.k[l]] = (a - s) as i64;
             hi[self.k[l]] = (z - s) as i64;
         }

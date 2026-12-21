@@ -7,16 +7,16 @@
 //! the rows a level reads and at the storage each column has, so that nothing is built per row
 //! and nothing is resolved or widened whole.
 
-use crate::flat::col::ColRef;
+use crate::flat::col::{IntRef, ColRef};
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS};
-use crate::flat::col::with_ints;
 
 /// One row map.
 #[derive(Clone, Copy)]
 pub(crate) enum Step<'h> {
-    /// Row `r` is row `at[r]`: a route's positions, or a sum's lane offsets. A negative entry, or
-    /// a row past the column, is a miss.
-    At(ColRef<'h>),
+    /// Row `r` is row `at[r]` of a node of `rows` rows: a route's positions, or a sum's lane
+    /// offsets. A negative entry, an entry past the node's rows, or a row past the column, is a
+    /// miss.
+    At(IntRef<'h>, usize),
     /// Row `r` is element `start(r) + p` of a list.
     Pos(Ends<'h>, usize),
 }
@@ -27,12 +27,12 @@ impl Step<'_> {
     pub(crate) fn apply(&self, r: usize) -> usize {
         if r == MISS { return MISS; }
         match *self {
-            Step::At(c) => {
+            Step::At(c, rows) => {
                 if r >= c.len() { return MISS; }
-                let x = c.int(r);
-                if x < 0 { MISS } else { x as usize }
+                let x = c.at(r);
+                if (x as u64) < rows as u64 { x as usize } else { MISS }
             }
-            Step::Pos(e, p) => e.start(r) + p,
+            Step::Pos(e, p) => if r < e.rows() { e.start(r) + p } else { MISS },
         }
     }
 }
@@ -69,14 +69,14 @@ impl<'h> Path<'h> {
         let mut out = rows.to_vec();
         for s in &self.0 {
             match *s {
-                Step::At(c) => {
+                Step::At(c, rows) => {
                     let len = c.len();
-                    with_ints!(c, |q| for r in out.iter_mut() {
+                    crate::with_ints!(ColRef::Int(c), |q| for r in out.iter_mut() {
                         // `MISS` is past every column, so it stays a miss.
-                        *r = if *r < len { let x = q(*r); if x < 0 { MISS } else { x as usize } } else { MISS };
+                        *r = if *r < len && (q(*r) as u64) < rows as u64 { q(*r) as usize } else { MISS };
                     });
                 }
-                Step::Pos(e, p) => for r in out.iter_mut() { if *r != MISS { *r = e.start(*r) + p; } },
+                Step::Pos(e, p) => { let rows = e.rows(); for r in out.iter_mut() { *r = if *r < rows { e.start(*r) + p } else { MISS }; } }
             }
         }
         out
@@ -88,7 +88,7 @@ impl<'a> Heap<'a> {
     /// that holds the rows, and the path to it.
     pub(crate) fn through<'h>(&'h self, n: usize, path: &Path<'h>) -> (usize, Path<'h>) {
         match self.hdrs[n].kind {
-            NodeKind::Select { base, positions } => (base, path.then(Step::At(self.positions(positions)))),
+            NodeKind::Select { base, positions } => (base, path.then(Step::At(self.positions(positions).ints_ref(), self.hdrs[base].rows))),
             _ => (n, path.clone()),
         }
     }
@@ -97,12 +97,13 @@ impl<'a> Heap<'a> {
     /// sum's offsets. Only rows carrying tag `l` are meaningful there.
     pub(crate) fn lane_through<'h>(&'h self, n: usize, l: usize, path: &Path<'h>) -> (usize, Path<'h>) {
         let NodeKind::Sum { start, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
+        let lane = self.kids[start + l];
         let path = match offs.column() {
             // Row `r` of the sum is row `r` of its lane.
             None => path.clone(),
-            Some(c) => path.then(Step::At(self.col(c))),
+            Some(c) => path.then(Step::At(self.col(c).ints_ref(), self.hdrs[lane].rows)),
         };
-        (self.kids[start + l], path)
+        (lane, path)
     }
 
     /// The tag of sum `n` at its row `r` (lane 0 for a miss, read at its default there).

@@ -17,7 +17,8 @@ fn freeze(h: &mut Heap, x: Handle) -> ValidatedValue<'static> {
 #[test]
 fn selected_subtree_follows_each_child_run() {
     let mut h = Heap::new();
-    let ids = h.i64(vec![7, 8]);
+    // Values that need words, which borrow as `i64`.
+    let ids = h.i64(vec![7, 1 << 40]);
     let ids = h.prod([ids]);
     let bytes = h.u8(vec![1, 2, 3]);
     let list = h.list_from_ends(vec![0, 3], bytes).unwrap();
@@ -32,7 +33,7 @@ fn selected_subtree_follows_each_child_run() {
     assert!(root.child(2).is_none());
     let left = root.child(0).unwrap();
     let Cow::Borrowed(dense) = left.child(0).unwrap().ints() else { panic!("expected a borrowed lane") };
-    assert_eq!(dense, &[7, 8]);
+    assert_eq!(dense, &[7, 1 << 40]);
     let list = left.child(1).unwrap();
     assert_eq!(&*list.ends(), &[0, 3]);
     let bytes = list.child(0).unwrap();
@@ -184,9 +185,9 @@ fn span_cannot_use_gather_miss_semantics() {
 fn integer_reads_cover_empty_lanes_and_one_row_gathers() {
     let mut h = Heap::new();
     let empty = h.i64(vec![]);
-    assert!(matches!(freeze(&mut h, empty).root().ints(), Cow::Borrowed([])));
+    assert!(freeze(&mut h, empty).root().ints().is_empty());
     let empty = h.u8(vec![]);
-    assert!(matches!(freeze(&mut h, empty).root().ints(), Cow::Owned(xs) if xs.is_empty()));
+    assert!(freeze(&mut h, empty).root().ints().is_empty());
 
     let key = h.i64(vec![-17]);
     let unit = h.unit(1);

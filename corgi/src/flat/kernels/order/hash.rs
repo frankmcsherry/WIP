@@ -31,14 +31,17 @@ impl<'a> Heap<'a> {
                 self.flat_node(elems);
                 if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
                     let ends = self.ends(n);
-                    // Rows of bytes, and rows of words held as `i64`, are hashed where they are.
+                    // Rows of bytes are hashed where they are, and rows of other integers as
+                    // words, each row read into a buffer.
                     let mut a = 0;
                     match (col != NONE).then(|| self.col(col)) {
-                        Some(ColRef::U8(bytes)) => return ends.iter().map(|z| { let h = foldhash::hash(&bytes[a..z], LIST); a = z; h }).collect(),
-                        Some(ColRef::I64(xs)) => {
-                            let mut buf = Vec::new();
+                        Some(ColRef::Int(r)) if r.as_bytes().is_some() => { let bytes = r.as_bytes().unwrap(); return ends.iter().map(|z| { let h = foldhash::hash(&bytes[a..z], LIST); a = z; h }).collect() }
+                        Some(c @ ColRef::Int(_)) => {
+                            let (mut buf, mut words) = (Vec::new(), Vec::new());
                             return ends.iter().map(|z| {
-                                let row = &xs[a..z];
+                                words.resize(z - a, 0i64);
+                                c.decode(a, &mut words);
+                                let row = &words[..];
                                 a = z;
                                 if row.iter().all(|&x| (x as u64) <= 255) {
                                     buf.clear();
@@ -57,7 +60,7 @@ impl<'a> Heap<'a> {
                         }
                         _ => {}
                     }
-                    // Floats (by their keys), constant and empty columns, as words.
+                    // Floats (by their keys), other integer frames and empty columns, as words.
                     let words = self.hash_words(elems);
                     let mut buf = Vec::new();
                     ends.iter().map(|z| {
@@ -84,9 +87,7 @@ impl<'a> Heap<'a> {
         match self.hdrs[n].kind {
             NodeKind::Leaf { col, .. } if col == NONE => Vec::new(),
             NodeKind::Leaf { col, .. } => match self.col(col) {
-                ColRef::I64(s) => s.iter().map(|&x| x as u64).collect(),
-                ColRef::U8(s) => s.iter().map(|&x| x as u64).collect(),
-                ColRef::Const(f) => vec![f.value as u64; f.len],
+                c @ ColRef::Int(_) => c.map_ints(|x| x as u64),
                 ColRef::F64(s) => s.iter().map(|&x| key(x)).collect(),
             },
             k => panic!("a leaf expected, found {k:?}"),

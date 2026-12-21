@@ -1,6 +1,6 @@
 //! One self-contained value between evaluations. Only the loader constructs the
 //! directory. Ranges are relative to their owner, so moving it never invalidates them.
-use crate::flat::col::{parcel_lane, Const, Kind, Lane};
+use crate::flat::col::{parcel_lane, Kind, Lane, Width};
 use std::borrow::Cow;
 
 mod equality;
@@ -27,6 +27,10 @@ pub struct ValidatedValue<'a> {
     nodes: Vec<Node>,
     image: Cow<'a, [u64]>,
     work: Vec<u64>,
+    /// Each dense integer leaf's least and greatest, by node, found by a pass over its offsets
+    /// the first time the leaf is imported: a frame is not trusted to state them, and a value
+    /// published and never imported does not pay for the pass.
+    bounds: Vec<std::sync::OnceLock<(i64, i64)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,16 +41,38 @@ struct Node {
 
 #[derive(Clone, Copy, Debug)]
 enum Data {
-    Leaf(Kind, Storage),
+    Leaf(Lay, Storage),
     Prod { first: usize, count: usize },
     List { child: usize, ends: Ends },
     Sum { first: usize, count: usize, tags: Tags },
 }
 
+/// How a leaf's lane lies at rest: integers as offsets of a width from a base, or floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lay {
+    Int(i64, Width),
+    Float,
+}
+
+impl Lay {
+    /// Bytes from zero: tags, and narrow integers.
+    pub(super) const BYTES: Lay = Lay::Int(0, Width::W1);
+    /// `i64` words: derived row ends and sum offsets, and wide integers.
+    pub(super) const WORDS: Lay = Lay::Int(0, Width::W8);
+    pub(super) fn kind(self) -> Kind { match self { Lay::Int(..) => Kind::Int, Lay::Float => Kind::F64 } }
+    /// The bytes `rows` elements take.
+    pub(super) fn bytes(self, rows: usize) -> Option<usize> {
+        match self { Lay::Int(_, w) => rows.checked_mul(w.bytes()), Lay::Float => rows.checked_mul(8) }
+    }
+    /// The words `rows` elements take, the last padded.
+    pub(super) fn words(self, rows: usize) -> usize { self.bytes(rows).expect("checked size").div_ceil(8) }
+    /// The width code a dense record names: offsets of `2^code` bytes, and 4 for width zero.
+    pub(super) fn code(w: Width) -> u64 { if w == Width::W0 { 4 } else { w.bytes().trailing_zeros() as u64 } }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Storage {
     Dense(Range),
-    Constant(Const),
 }
 #[derive(Clone, Copy, Debug)]
 enum Ends {
@@ -72,14 +98,50 @@ impl ValidatedValue<'_> {
         self.len() == 0
     }
 
-    fn lane(&self, at: Range, kind: Kind, rows: usize) -> Lane<'_> {
+    fn lane(&self, at: Range, lay: Lay, rows: usize) -> Lane<'_> {
         let (buf, start) = match at {
             Range::Image(i) => (&self.image[..], i),
             Range::Work(i) => (&self.work[..], i),
         };
-        let words = if kind == Kind::U8 { rows.div_ceil(8) } else { rows };
-        parcel_lane(bytemuck::cast_slice(&buf[start..start + words]), kind, rows)
+        let words = lay.words(rows);
+        let (base, w) = match lay { Lay::Int(b, w) => (b, w), Lay::Float => (0, Width::W8) };
+        parcel_lane(bytemuck::cast_slice(&buf[start..start + words]), lay.kind(), base, w, rows)
     }
+
+    /// [`ValidatedValue::lane`], with the integers' bounds: those given, or those of leaf node
+    /// `node`, found on first use (otherwise those the base and width allow).
+    fn lane_in(&self, at: Range, lay: Lay, rows: usize, bounds: Bounds) -> Lane<'_> {
+        let mut lane = self.lane(at, lay, rows);
+        if let Lane::Int(r) = &mut lane {
+            let b = match bounds {
+                Bounds::Known(lo, hi) => Some((lo, hi)),
+                Bounds::Leaf(node) => Some(*self.bounds[node].get_or_init(|| span(*r))),
+                Bounds::Loose => None,
+            };
+            if let Some((lo, hi)) = b { (r.lo, r.hi) = (lo, hi); }
+        }
+        lane
+    }
+}
+
+/// Where an imported integer lane's bounds come from.
+#[derive(Clone, Copy)]
+enum Bounds {
+    Known(i64, i64),
+    /// Found from the offsets of this leaf node, once.
+    Leaf(usize),
+    Loose,
+}
+
+fn unknown(nodes: &[Node]) -> Vec<std::sync::OnceLock<(i64, i64)>> { nodes.iter().map(|_| std::sync::OnceLock::new()).collect() }
+
+/// The least and greatest integers of a lane: one pass over its offsets. Offsets that carry an
+/// integer past `i64::MAX` wrap, and then every `i64` is the bound.
+fn span(r: crate::flat::col::IntRef) -> (i64, i64) {
+    if r.len() == 0 { return (0, 0); }
+    let (l, h) = crate::flat::col::with_offs!(r.offs, |s| s.iter().fold((u64::MAX, 0u64), |(l, h), x| (l.min(crate::flat::col::Off::get(*x)), h.max(crate::flat::col::Off::get(*x)))));
+    let (lo, hi) = (r.base as i128 + l as i128, r.base as i128 + h as i128);
+    if hi > i64::MAX as i128 { (i64::MIN, i64::MAX) } else { (lo as i64, hi as i64) }
 }
 
 type Result<T> = std::result::Result<T, &'static str>;
