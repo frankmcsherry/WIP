@@ -283,6 +283,8 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
 }
 
 fn offsets(out: &mut Vec<u64>, offs: crate::flat::col::OffsRef) {
+    // Words copy as words, with no zeroing pass first.
+    if let crate::flat::col::OffsRef::U64(s) = offs { return wide(out, s); }
     let n = offs.bytes().len();
     let dst = bytes(out, n);
     if cfg!(target_endian = "little") {

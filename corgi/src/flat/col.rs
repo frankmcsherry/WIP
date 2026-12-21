@@ -246,6 +246,8 @@ impl Ints {
     /// in place: every result must be one the column [`takes`](Ints::takes), and lie in the
     /// bounds, which the caller sets.
     pub fn rewrite_block(&mut self, a: usize, z: usize, f: impl FnOnce(&mut [i64])) {
+        // Words from zero are the integers themselves: rewritten in place, with no copy.
+        if let (0, Offs::U64(s)) = (self.base, &mut self.offs) { return f(bytemuck::cast_slice_mut(&mut s[a..z])); }
         fn go<W: Off>(s: &mut [W], base: i64, f: impl FnOnce(&mut [i64])) {
             let mut buf = vec![0i64; s.len()];
             let b = &mut buf[..];
