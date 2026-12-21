@@ -158,7 +158,9 @@ impl<'a> Heap<'a> {
         match self.col(col) {
             // A frame's offsets order as its integers do.
             ColRef::Int(r) if r.monotone() => crate::flat::col::with_offs!(r.offs, |w| in_order(w, ends, strict)),
-            ColRef::Int(_) => None,
+            // Words that do not order as offsets (negatives, or bounds every `i64`, as a scan
+            // leaves them) are read as integers.
+            ColRef::Int(r) => r.as_i64s().and_then(|w| in_order(w, ends, strict)),
             ColRef::F64(w) => in_order(w, ends, strict),
         }
     }
@@ -435,6 +437,7 @@ fn in_order<T: Word>(w: &[T], ends: &Ends, strict: bool) -> Option<Vec<bool>> {
 trait Word: Copy { fn word(self) -> u64; }
 impl<W: crate::flat::col::Off> Word for W { #[inline] fn word(self) -> u64 { self.get() } }
 impl Word for f64 { #[inline] fn word(self) -> u64 { key(self) } }
+impl Word for i64 { #[inline] fn word(self) -> u64 { self as u64 ^ SIGN } }
 
 /// Whether a haystack row of `n` positions with `k` distinct needles in order is merged rather than
 /// searched: at least [`MERGE_MIN_ROWS`] positions, and distinct needles for at least nine in ten

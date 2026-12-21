@@ -499,11 +499,16 @@ pub(crate) fn pos(x: i64) -> usize { if x < 0 { MISS } else { x as usize } }
 pub(crate) fn positions_ints(offs: &[usize], rows: usize) -> Ints {
     let w = crate::flat::col::Width::of_span(rows as u64);
     let miss = w.max();
-    fn go<W: Off>(offs: &[usize], rows: usize, miss: u64) -> Vec<W> {
-        offs.iter().map(|&o| W::new(if o < rows { o as u64 } else { miss })).collect()
+    // The bounds hold the miss only if some position misses, so that a reader can tell from
+    // the bounds that every position is inside.
+    fn go<W: Off>(offs: &[usize], rows: usize, miss: u64) -> (Vec<W>, bool) {
+        let mut misses = false;
+        let out = offs.iter().map(|&o| { let inside = o < rows; misses |= !inside; W::new(if inside { o as u64 } else { miss }) }).collect();
+        (out, misses)
     }
-    let offs = crate::flat::col::by_width!(w, W => W::wrap(go::<W>(offs, rows, miss)));
-    Ints { base: 0, lo: 0, hi: miss.min(i64::MAX as u64) as i64, offs }
+    let (offs, misses) = crate::flat::col::by_width!(w, W => { let (o, m) = go::<W>(offs, rows, miss); (W::wrap(o), m) });
+    let hi = if misses { miss.min(i64::MAX as u64) as i64 } else { rows.saturating_sub(1) as i64 };
+    Ints { base: 0, lo: 0, hi, offs }
 }
 
 /// A sum's offsets, each a place within its lane, in a node of `rows` rows: bounds `0 .. rows`
