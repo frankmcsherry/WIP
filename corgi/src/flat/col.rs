@@ -135,6 +135,16 @@ pub enum OffsRef<'s> {
 
 /// Bind `$s` to the offsets as a slice of their own type, and evaluate `$body`, compiled per width.
 macro_rules! with_offs {
+    // Every width but zero, for a caller that has handled constants already.
+    (@wide $o:expr, |$s:ident| $body:expr) => {
+        match $o {
+            $crate::flat::col::OffsRef::U0(_) => ::core::unreachable!("constants are handled first"),
+            $crate::flat::col::OffsRef::U8($s) => $body,
+            $crate::flat::col::OffsRef::U16($s) => $body,
+            $crate::flat::col::OffsRef::U32($s) => $body,
+            $crate::flat::col::OffsRef::U64($s) => $body,
+        }
+    };
     ($o:expr, |$s:ident| $body:expr) => {
         match $o {
             $crate::flat::col::OffsRef::U0($s) => $body,

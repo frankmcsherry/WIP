@@ -15,10 +15,10 @@
 //! replaces only its common classes. Independent ranges for find, lanes and list positions
 //! share a stream with cursor resets. Their known endpoints can be read in one batch.
 
-use super::{zero_word, Run};
-use crate::flat::col::{key, ColRef};
+use super::{Run, SIGN};
+use crate::flat::col::{key, with_offs, ColRef, IntRef, Off, Width};
 use crate::flat::heap::path::Path;
-use crate::flat::heap::{Ends, Heap, NodeKind, V, MISS, NONE, EMPTY_INTS};
+use crate::flat::heap::{Ends, Heap, NodeKind, V, MISS, NONE};
 use std::cmp::Ordering;
 
 pub(super) type Rows = (usize, usize);
@@ -287,19 +287,34 @@ impl Heap<'_> {
         if items.ties == 0 { return; }
         let ((x, pa), (y, pb)) = (self.through(x, pa), self.through(y, pb));
         match (self.hdrs[x].kind, self.hdrs[y].kind) {
-            (NodeKind::Leaf { col: a, kind: ka }, NodeKind::Leaf { col: b, kind: kb }) => {
+            (NodeKind::Leaf { .. }, NodeKind::Leaf { .. }) => {
+                let top = pa.is_top() && pb.is_top();
                 // An empty leaf has no column. Any path into it reads the default.
-                let col = |id| if id == NONE { EMPTY_INTS } else { self.col(id) };
-                let (ca, cb) = (col(a), col(b));
-                let (za, zb) = (zero_word(ka), zero_word(kb));
-                if pa.is_top() && pb.is_top() {
-                    with_words!(ca, |wa| with_words!(cb, |wb| merge(wa, wb, items)))
-                } else {
-                    // A miss reads as the leaf's default, zero.
-                    with_words!(ca, |wa| with_words!(cb, |wb| merge(
-                        |j| { let r = pa.at(j); if r >= ca.len() { za } else { wa(r) } },
-                        |j| { let r = pb.at(j); if r >= cb.len() { zb } else { wb(r) } },
-                        items)))
+                // A miss reads as the leaf's default, zero.
+                match (self.leaf_ref(x).unwrap(), self.leaf_ref(y).unwrap()) {
+                    (ColRef::Int(ca), ColRef::Int(cb)) => match (constant(ca, &pa), constant(cb, &pb)) {
+                        // One value throughout: every class stays as it is.
+                        (Some(u), Some(v)) if u == v => {}
+                        (Some(u), _) => merge_constant(u, cb, &pb, false, items),
+                        (_, Some(v)) => merge_constant(v, ca, &pa, true, items),
+                        (None, None) if top => {
+                            let (ba, bb) = (ca.base, cb.base);
+                            with_offs!(@wide ca.offs, |a| with_offs!(@wide cb.offs, |b| merge(|i| word(ba, a[i]), |j| word(bb, b[j]), items)))
+                        }
+                        (None, None) => {
+                            let (ba, bb) = (ca.base, cb.base);
+                            with_offs!(ca.offs, |a| with_offs!(cb.offs, |b| merge(
+                                |i| a.get(pa.at(i)).map_or(SIGN, |&o| word(ba, o)),
+                                |j| b.get(pb.at(j)).map_or(SIGN, |&o| word(bb, o)),
+                                items)))
+                        }
+                    },
+                    (ColRef::F64(a), ColRef::F64(b)) if top => merge(|i| key(a[i]), |j| key(b[j]), items),
+                    (ColRef::F64(a), ColRef::F64(b)) => merge(
+                        |i| key(a.get(pa.at(i)).copied().unwrap_or_default()),
+                        |j| key(b.get(pb.at(j)).copied().unwrap_or_default()),
+                        items),
+                    _ => panic!("survey: integers against floats"),
                 }
             }
             (NodeKind::Prod { start: sa, n }, NodeKind::Prod { start: sb, n: m }) => {
@@ -428,6 +443,39 @@ impl PartialEq for Floats<'_> {
     fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal }
 }
 impl Eq for Floats<'_> {}
+
+/// The order word of the integer at offset `o` from `base`.
+#[inline]
+fn word<W: Off>(base: i64, o: W) -> u64 { base.wrapping_add(o.get() as i64) as u64 ^ SIGN }
+
+/// The one order word that column `c` reads through `p`, if its storage says so: a constant, and
+/// not one other than zero through a path, where a miss reads zero.
+fn constant(c: IntRef, p: &Path) -> Option<u64> {
+    (c.offs.width() == Width::W0 && (p.is_top() || c.base == 0)).then_some(c.base as u64 ^ SIGN)
+}
+
+/// [`merge`] where one side (the left, or the right if `flip`) reads `x` throughout: a class
+/// splits only where the other side, `c` through `p`, starts and stops being `x`. Compiled for
+/// the storages of one side, not for pairs of them.
+fn merge_constant(x: u64, c: IntRef, p: &Path, flip: bool, items: &mut Items) {
+    let (this, other) = if flip { (RIGHT, LEFT) } else { (LEFT, RIGHT) };
+    let base = c.base;
+    with_offs!(c.offs, |s| {
+        let at = |r: usize| s.get(p.at(r)).map_or(SIGN, |&o| word(base, o));
+        if items.refine_singletons(|i, j| if flip { at(i).cmp(&x) } else { x.cmp(&at(j)) }) { return; }
+        items.refine(|a, b, out| {
+            let ((i, ei), (j, ej)) = if flip { (b, a) } else { (a, b) };
+            let mut lo = j;
+            gallop(&mut lo, ej, |r| at(r) < x);
+            let mut hi = lo;
+            gallop(&mut hi, ej, |r| at(r) == x);
+            out.side(other, lo - j);
+            let (n, m) = (ei - i, hi - lo);
+            if m == 0 { out.side(this, n); } else if flip { out.tied(m, n); } else { out.tied(n, m); }
+            out.side(other, ej - hi);
+        });
+    })
+}
 
 /// Rank runs within each still-tied pair of ranges. Each gallop starts after a known match.
 fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items: &mut Items) {

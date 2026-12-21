@@ -567,7 +567,7 @@ impl<'a> Heap<'a> {
 
     /// A leaf's column at its own storage, or `None` for a node that is not a leaf. A leaf with
     /// no column has no elements.
-    fn leaf_ref(&self, n: usize) -> Option<ColRef<'_>> {
+    pub(super) fn leaf_ref(&self, n: usize) -> Option<ColRef<'_>> {
         match self.hdrs[n].kind {
             NodeKind::Leaf { col, kind } if col == NONE => Some(if kind == Kind::F64 { ColRef::F64(&[]) } else { EMPTY_INTS }),
             NodeKind::Leaf { col, .. } => Some(self.col(col)),

@@ -1317,6 +1317,40 @@ mod sort_random {
         check_survey_gather(&mut h, &a, &b, "every storage");
     }
 
+    /// Every pair of integer widths in a second column, a constant (which survey reads apart from
+    /// the general merge) on either side or both, equal or not, below, among and above the other
+    /// side's values: in many classes, in one, and in classes of one row each.
+    #[test]
+    fn survey_and_gather_across_integer_widths() {
+        let n = 240;
+        let scales = [1, 1 << 6, 1 << 12, 1 << 20, 1 << 40];
+        let columns: Vec<(i64, i64)> = scales.into_iter().map(|s| (0, s))
+            .chain([-(1 << 41), 0, 2, 3 << 12, 1 << 50].into_iter().map(|k| (k, 0))).collect();
+        for group in [1, 6, n] {
+            for &(ka, sa) in &columns {
+                for &(kb, sb) in &columns {
+                    let mut h = Heap::new();
+                    let mut side = |k: i64, s: i64, n: usize, group: usize| {
+                        let f0 = h.leaf(ColData::i64((0..n).map(|i| (i / group) as i64).collect()));
+                        let f1 = h.leaf(ColData::i64((0..n).map(|i| k + s * ((i % group) / 2) as i64).collect()));
+                        h.prod([f0, f1])
+                    };
+                    let (a, b) = (side(ka, sa, n, group), side(kb, sb, n, group));
+                    check_survey_gather(&mut h, &a, &b, &format!("{group}: {ka}+{sa} against {kb}+{sb}"));
+                }
+            }
+        }
+    }
+
+    /// A float leaf with no rows, which has no column, against one with rows.
+    #[test]
+    fn survey_of_empty_floats() {
+        let mut h = Heap::new();
+        let (a, b) = (h.leaf(ColData::f64(vec![])), h.leaf(ColData::f64(vec![-1.0, 0.0, 2.0])));
+        assert_eq!(h.survey(&a, &b), vec![crate::Run::B(0, 3)]);
+        assert_eq!(h.survey(&b, &a), vec![crate::Run::A(0, 3)]);
+    }
+
     /// The sort against `signs`, the flat engine's structural comparison: each segment in order,
     /// runs starting exactly where neighbours differ, equal rows in their input order, and the
     /// ranks ordered as the rows.
