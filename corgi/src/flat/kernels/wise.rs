@@ -221,6 +221,7 @@ impl<'a> Heap<'a> {
                 match &mut ints.offs {
                     Offs::U0(s) => go(s, base, &f),
                     Offs::U8(s) => go(s, base, &f),
+                    Offs::U32(s) => go(s, base, &f),
                     Offs::U64(s) => go(s, base, &f),
                 }
                 (ints.lo, ints.hi) = (lo, hi);
