@@ -14,7 +14,7 @@
 //! runs of more than one position left: positions whose rows are equal on the column, still to be
 //! told apart by whatever follows.
 
-use crate::flat::col::{f64_of_key, Affine, ColData, ColRef, Kind};
+use crate::flat::col::{f64_of_key, ColData, ColRef, Kind};
 use crate::flat::heap::{BoundsIn, Heap, NodeKind, MISS, NONE, V};
 use crate::flat::heap::path::Step;
 use super::SIGN;
@@ -125,8 +125,8 @@ impl<'a> Heap<'a> {
         let data = match self.col(col) {
             ColRef::U8(_) => ColData::u8(words.into_iter().map(|w| w as u8).collect()),
             ColRef::F64(_) => ColData::f64(words.into_iter().map(f64_of_key).collect()),
-            ColRef::Affine(f) if f.b == 0 => return self.affine_leaf(Affine::constant(f.a, words.len()), kind),
-            ColRef::I64(_) | ColRef::Affine(_) => ColData::i64(words.into_iter().map(|w| (w ^ SIGN) as i64).collect()),
+            ColRef::Const(f) => return self.const_leaf(f.value, words.len(), kind),
+            ColRef::I64(_) => ColData::i64(words.into_iter().map(|w| (w ^ SIGN) as i64).collect()),
         };
         self.leaf(data)
     }
@@ -145,12 +145,10 @@ impl<'a> Heap<'a> {
     /// the entries name. With `out`, also each position's word after the sort.
     fn sort_leaf(&self, col: usize, at: At, o: &mut Order, ties: &[(usize, usize)], last: bool, out: Option<&mut Vec<u64>>) -> Ties {
         let c = self.col(col);
-        // A constant orders nothing; otherwise `a + b * r` orders as `r` does, or reversed.
-        if let ColRef::Affine(f) = c {
-            if f.b == 0 {
-                if let Some(out) = out { out.clear(); out.resize(o.index.len(), f.a as u64 ^ SIGN); }
-                return ties.to_vec();
-            }
+        // A constant orders nothing.
+        if let ColRef::Const(f) = c {
+            if let Some(out) = out { out.clear(); out.resize(o.index.len(), f.value as u64 ^ SIGN); }
+            return ties.to_vec();
         }
         // `w` the word at a row of the leaf, read at the row entry `i` names: every position's
         // entry names a row, so a word may be read anywhere.

@@ -3,7 +3,7 @@
 //! remainder, or hold a lane's rows out of element order.
 
 use crate::flat::col::ColData;
-use crate::flat::col::Affine;
+use crate::flat::col::Const;
 use crate::flat::heap::{BoundsIn, Ends, Heap, Lens, NodeKind, TagsIn, V};
 use crate::Shape;
 
@@ -92,9 +92,8 @@ impl<'a> Heap<'a> {
         self.flat(&v);
         let out = match self.ends(v.0) {
             // Rows of one length: that length, as a constant.
-            Ends::Affine(f) if f.a == f.b => ColData::affine(Affine::constant(f.a, f.len)),
+            Ends::Stride { k, rows } => ColData::constant(Const::new(k as i64, rows)),
             Ends::Col(e) => { let mut prev = 0; ColData::i64(e.iter().map(|&x| { let d = x - prev; prev = x; d }).collect()) }
-            e => ColData::i64((0..e.rows()).map(|r| (e.end(r) - e.start(r)) as i64).collect()),
         };
         self.release(v);
         self.leaf(out)

@@ -376,7 +376,7 @@ impl Heap<'_> {
     /// as `i64` on the other, read at the named rows through `pa` and `pb`: each row is the slice
     /// of its elements (a miss the empty list), in corgi's order, element by element and a proper
     /// prefix first. False, with `items` untouched, for lists of anything else, or of leaves that
-    /// are affine or at other pairs of storages.
+    /// are constants or at other pairs of storages.
     fn survey_slices(&self, (ea, ex, pa): (usize, Ends, &Path), (eb, ey, pb): (usize, Ends, &Path), items: &mut Items) -> bool {
         let leaf = |e: usize| match self.hdrs[e].kind {
             NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)),

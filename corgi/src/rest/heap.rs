@@ -3,7 +3,7 @@ use super::format::{Record, MAGIC};
 use super::*;
 use crate::flat::{
     col::ColRef,
-    heap::{BoundsIn, Heap, NodeKind, ColIn, NONE, V},
+    heap::{BoundsIn, Heap, ListEnds, NodeKind, ColIn, SumOffs, NONE, V},
 };
 
 impl ValidatedValue<'_> {
@@ -48,19 +48,19 @@ impl<'h> Field<'h> {
 
 impl ValidatedValue<'_> {
     // A literal can outlive its graph in the working heap. Copy the frame's
-    // dense lanes and keep formulas and constant controls compact.
+    // dense lanes and keep constants and constant controls compact.
     pub(crate) fn literal(&self, h: &mut Heap, rows: usize) -> V {
         // All positions are zero. A leaf route can read the frame directly,
         // whereas a compound route needs a base that survives the graph.
         if let Data::Leaf(kind, storage) = self.nodes[0].kind {
             let data = match storage {
                 Storage::Dense(at) => self.lane(at, kind, 1).view().repeat_first(rows),
-                Storage::Formula(f) => ColRef::Affine(f).repeat_first(rows),
+                Storage::Constant(f) => ColRef::Const(f).repeat_first(rows),
             };
             return h.routed_leaf(kind, data);
         }
         let one = import(h, &self.nodes, |at, k, n| self.lane(at, k, n).view().prefix(n).into());
-        let zeros = h.affine_leaf(Affine::constant(0, rows), Kind::I64);
+        let zeros = h.const_leaf(0, rows, Kind::I64);
         let out = h.route_to(&one, &zeros);
         h.release(one);
         h.release(zeros);
@@ -79,7 +79,7 @@ fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], lane: impl Fn(Range, Kind, usize
         let mut take = |child: usize| handles[child].take().unwrap();
         let v = match node.kind {
             Data::Leaf(k, Storage::Dense(at)) => h.leaf(lane(at, k, rows)),
-            Data::Leaf(k, Storage::Formula(f)) => h.affine_leaf(f, k),
+            Data::Leaf(k, Storage::Constant(f)) => h.const_leaf(f.value, f.len, k),
             Data::Prod { count: 0, .. } => h.unit(rows),
             Data::Prod { first, count } => h.prod((first..first + count).map(take)),
             Data::List { child, ends } => {
@@ -92,11 +92,11 @@ fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], lane: impl Fn(Range, Kind, usize
             Data::Sum { first, count, tags } => {
                 let (t, o) = match tags {
                     Tags::Constant(t) => {
-                        (h.push_affine(Affine::constant(t as i64, rows)), h.push_affine(Affine::iota(rows)))
+                        (h.push_const(t as i64, rows), SumOffs::IOTA)
                     }
                     Tags::Columns(t, o) => (
                         h.push_col(lane(t, Kind::U8, rows).into()),
-                        h.push_col(lane(o, Kind::I64, rows).into()),
+                        SumOffs::of(h.push_col(lane(o, Kind::I64, rows).into())),
                     ),
                 };
                 h.finish_sum(rows, t, o, (first..first + count).map(take), true)
@@ -163,7 +163,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                         return Err(INVALID);
                     }
                     match lane {
-                        ColRef::Affine(f) if kind.is_int() => Record::Formula(kind, f.a, f.b),
+                        ColRef::Const(f) if kind.is_int() => Record::Fill(kind, f.value),
                         _ if lane.kind() == kind => Record::Dense(kind),
                         _ => return Err(INVALID),
                     }
@@ -183,24 +183,24 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                 children(1)?;
                 queue.push((elems, depth + 1));
                 let total = h.hdrs[elems].rows;
-                let c = h.col(ends);
-                if c.len() != rows {
-                    return Err(INVALID);
-                }
-                if let Some(f) = c.affine() {
-                    Record::Formula(Kind::I64, f.a, f.b).check(rows)?;
-                }
-                if let Some(f) = c.affine().filter(|f| f.a == f.b && f.a >= 0) {
-                    if rows.checked_mul(f.a as usize) != Some(total) {
-                        return Err(INVALID);
+                match ends {
+                    ListEnds::Stride(k) => {
+                        if rows.checked_mul(k) != Some(total) {
+                            return Err(INVALID);
+                        }
+                        Record::Stride(k)
                     }
-                    Record::Stride(f.a as usize)
-                } else {
-                    Record::Lengths(length_width(c, total)?)
+                    ListEnds::Col(c) => {
+                        let c = h.col(c);
+                        if c.len() != rows {
+                            return Err(INVALID);
+                        }
+                        Record::Lengths(length_width(c, total)?)
+                    }
                 }
             }
             NodeKind::Sum { start, n, in_order, tags, offs } => {
-                if !(1..=256).contains(&n) || h.col(tags).len() != rows || h.col(offs).len() != rows {
+                if !(1..=256).contains(&n) || h.col(tags).len() != rows || offs.column().is_some_and(|c| h.col(c).len() != rows) {
                     return Err(INVALID);
                 }
                 children(n)?;
@@ -246,13 +246,13 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
     for (&(id, _), rec) in queue.iter().zip(records) {
         let rows = h.hdrs[id].rows;
         match (rec, h.hdrs[id].kind) {
-            (Record::Lengths(true), NodeKind::List { ends, .. }) => {
+            (Record::Lengths(true), NodeKind::List { ends: ListEnds::Col(c), .. }) => {
                 let start = out.len();
                 out.resize(start + rows, 0);
-                write_lengths(h.col(ends), &mut out[start..], u64::to_le);
+                write_lengths(h.col(c), &mut out[start..], u64::to_le);
             }
-            (Record::Lengths(false), NodeKind::List { ends, .. }) => {
-                write_lengths(h.col(ends), bytes(&mut out, rows), |n| n as u8);
+            (Record::Lengths(false), NodeKind::List { ends: ListEnds::Col(c), .. }) => {
+                write_lengths(h.col(c), bytes(&mut out, rows), |n| n as u8);
             }
             (Record::Tags(_), NodeKind::Sum { tags, .. }) => {
                 let dst = bytes(&mut out, rows);
@@ -275,7 +275,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                 ColRef::U8(s) => bytes(&mut out, s.len()).copy_from_slice(s),
                 ColRef::I64(s) => wide(&mut out, bytemuck::cast_slice(s)),
                 ColRef::F64(s) => wide(&mut out, bytemuck::cast_slice(s)),
-                ColRef::Affine(_) => {}
+                ColRef::Const(_) => {}
             }
         }
     }

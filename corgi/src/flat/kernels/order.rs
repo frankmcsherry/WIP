@@ -31,7 +31,7 @@ macro_rules! with_words {
             $crate::flat::col::ColRef::I64(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::flat::kernels::order::SIGN; $body }
             $crate::flat::col::ColRef::U8(s) => { let $w = |i: usize| s[i] as u64 ^ $crate::flat::kernels::order::SIGN; $body }
             $crate::flat::col::ColRef::F64(s) => { let $w = |i: usize| $crate::flat::col::key(s[i]); $body }
-            $crate::flat::col::ColRef::Affine(f) => { let $w = |i: usize| f.at(i) as u64 ^ $crate::flat::kernels::order::SIGN; $body }
+            $crate::flat::col::ColRef::Const(f) => { let $w = |_: usize| f.value as u64 ^ $crate::flat::kernels::order::SIGN; $body }
         }
     };
 }
@@ -161,7 +161,7 @@ impl<'a> Heap<'a> {
             ColRef::I64(w) => in_order(w, ends, strict),
             ColRef::U8(w) => in_order(w, ends, strict),
             ColRef::F64(w) => in_order(w, ends, strict),
-            ColRef::Affine(_) => None,
+            ColRef::Const(_) => None,
         }
     }
 

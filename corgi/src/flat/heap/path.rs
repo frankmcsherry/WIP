@@ -97,7 +97,12 @@ impl<'a> Heap<'a> {
     /// sum's offsets. Only rows carrying tag `l` are meaningful there.
     pub(crate) fn lane_through<'h>(&'h self, n: usize, l: usize, path: &Path<'h>) -> (usize, Path<'h>) {
         let NodeKind::Sum { start, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
-        (self.kids[start + l], path.then(Step::At(self.col(offs))))
+        let path = match offs.column() {
+            // Row `r` of the sum is row `r` of its lane.
+            None => path.clone(),
+            Some(c) => path.then(Step::At(self.col(c))),
+        };
+        (self.kids[start + l], path)
     }
 
     /// The tag of sum `n` at its row `r` (lane 0 for a miss, read at its default there).

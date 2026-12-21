@@ -11,8 +11,8 @@ Three vectors hold everything: headers (row count, reference count, node kind), 
 A node owns nothing; every field is an index.
 
 - Columns are the only reference-counted data (`col.rs`), and may be borrowed in place from an input buffer (`parcel_lane`).
-- A list holds one row-ends column, a sum a tags and an offsets column; columns may be shared between headers.
-- A column whose values follow from their position is affine, `a + b * i`, and holds no buffer: constants, row numbers, the ends of rows of one length, constant tags.
+- A list holds one row-ends column, or a stride for rows of one length; a sum a tags column and an offsets column, or the row numbers as its offsets where every row is in one lane. The node says which, so a stride or the row numbers are never read as data. Columns may be shared between headers.
+- A constant column holds its one value and no buffer: constant leaves, constant tags.
 - A route is a node that names rows of another node instead of copying them; gather makes routes and composes them, and ops that do not look through a route resolve it in place, one level deep: leaves are copied, and fields, elements and lanes that are not leaves become routes.
 - A miss (position -1) reads as the default.
 
@@ -67,4 +67,3 @@ Known open items:
 - Index columns are `usize`; `u32` would halve their bytes.
 - The sort's run bookkeeping costs about 6% in SortBy on short rows of integer pairs, against 10% faster text.
 - Some kernels that rarely run still widen integers to i64 first (`ints()`).
-- Affine row ends with `a != b` are handled in three places but never built.

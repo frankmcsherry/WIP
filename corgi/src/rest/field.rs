@@ -58,7 +58,7 @@ impl<'h> Field<'h> {
         let field = self.unwrap_singletons();
         crate::IntReader::from(match field.node().kind {
             Data::Leaf(k, Storage::Dense(at)) if k.is_int() => field.value.lane(at, k, field.len()).view(),
-            Data::Leaf(_, Storage::Formula(f)) => crate::flat::col::ColRef::Affine(f),
+            Data::Leaf(_, Storage::Constant(f)) => crate::flat::col::ColRef::Const(f),
             _ => panic!("expected integers"),
         })
     }
@@ -104,7 +104,7 @@ impl<'h> Field<'h> {
         match self.node().kind {
             Data::Leaf(Kind::F64, _) => Some(Scalar::float(self.floats()[0])),
             Data::Leaf(k, Storage::Dense(at)) => Some(Scalar::Int(self.value.lane(at, k, 1).view().int(0))),
-            Data::Leaf(_, Storage::Formula(f)) => Some(Scalar::Int(f.a)),
+            Data::Leaf(_, Storage::Constant(f)) => Some(Scalar::Int(f.value)),
             _ => None,
         }
     }

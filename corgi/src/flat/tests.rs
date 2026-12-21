@@ -4,6 +4,26 @@ use crate::flat::heap::{BoundsIn, Heap, TagsIn, V};
 use crate::Shape;
 use std::sync::Arc;
 
+/// Test inputs: integers `a + b * i` for `i < len`, a constant when `b = 0`. Corgi holds a
+/// constant as one, and any other such column written out: a step is not a storage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Affine { pub a: i64, pub b: i64, pub len: usize }
+
+impl Affine {
+    pub fn constant(a: i64, len: usize) -> Self { Affine { a, b: 0, len } }
+    pub fn iota(len: usize) -> Self { Affine { a: 0, b: 1, len } }
+    pub fn at(&self, i: usize) -> i64 { self.a + self.b * i as i64 }
+}
+
+impl Heap<'_> {
+    /// A leaf of the integers `f` names, of `kind`: a constant leaf, or the values written out.
+    pub(crate) fn affine_leaf(&mut self, f: Affine, kind: Kind) -> V {
+        if f.b == 0 { return self.const_leaf(f.a, f.len, kind); }
+        assert_eq!(kind, Kind::I64, "a byte leaf with a step");
+        self.leaf(ColData::i64((0..f.len).map(|i| f.at(i)).collect()))
+    }
+}
+
 /// `v + k` on an `i64` leaf, and whether it was written in place.
 fn add_scalar(h: &mut Heap<'_>, v: V, k: i64) -> (V, bool) {
     let wrote = h.leaf_i64s_mut(&v).is_some();
@@ -84,7 +104,7 @@ fn gather_of_one_lane_keeps_constant_tags_and_strides() {
     let l = h.list(BoundsIn::Stride { k: 2, rows: 3 }, e);
     let g = h.gather(&[&l], &[0, 0], &[2, 0]);
     h.flat(&g);
-    assert!(matches!(h.ends(g.id()), crate::flat::heap::Ends::Affine(f) if (f.a, f.b) == (2, 2)));
+    assert!(matches!(h.ends(g.id()), crate::flat::heap::Ends::Stride { k: 2, .. }));
     assert_eq!(h.show_row(&g, 0), "[5, 6]");
     assert_eq!(h.show_row(&g, 1), "[1, 2]");
 }
@@ -170,7 +190,7 @@ fn a_gather_miss_reads_as_the_default() {
 
 #[test]
 fn resolving_a_route_copies_leaf_fields_at_positions_of_any_storage() {
-    use crate::flat::col::Affine;
+    use crate::flat::tests::Affine;
     // A product of leaves of every storage: `i64`s, bytes, floats, an affine column, a constant.
     fn fields(h: &mut Heap) -> V {
         let i = ints(h, &[10, 20, 30, 40]);
@@ -212,7 +232,7 @@ fn floats_gather_from_a_borrowed_lane() {
 /// The column holding a list's row ends.
 fn ends_col(h: &Heap, v: &V) -> usize {
     match h.header(v).kind {
-        crate::flat::heap::NodeKind::List { ends, .. } => ends,
+        crate::flat::heap::NodeKind::List { ends: crate::flat::heap::ListEnds::Col(c), .. } => c,
         k => panic!("a list with row ends expected, found {k:?}"),
     }
 }
@@ -1254,7 +1274,8 @@ mod sort_random {
     /// `corgi-merge-tests.rs`).
     #[test]
     fn survey_and_gather_across_storages() {
-        use crate::flat::col::{Affine, Kind};
+        use crate::flat::col::Kind;
+        use crate::flat::tests::Affine;
         use crate::flat::heap::BoundsIn;
         let n = 300;
         let mut h = Heap::new();
@@ -1400,7 +1421,7 @@ mod sort_random {
     /// An integer leaf at a random storage (`i64`, `u8`, row numbers, a constant, or affine with
     /// any slope), and its values.
     fn any_ints(h: &mut Heap, r: &mut Rng, n: usize) -> (V, Vec<i64>) {
-        use crate::flat::col::Affine;
+        use crate::flat::tests::Affine;
         let xs: Vec<i64> = match r.below(5) {
             0 => (0..n).map(|_| r.below(5) as i64 - 2).collect(),
             1 => (0..n).map(|_| r.below(4) as i64).collect(),
@@ -1512,7 +1533,8 @@ mod sort_random {
     /// review).
     mod review {
         use super::{picks, Rng, Sh};
-        use crate::flat::col::{key, Affine, ColData, ColRef};
+        use crate::flat::col::{key, ColData, ColRef};
+    use crate::flat::tests::Affine;
         use crate::flat::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
         use crate::Run;
         use crate::Red;
@@ -1548,7 +1570,8 @@ mod sort_random {
                 }
                 NodeKind::Sum { tags, offs, start, .. } => {
                     if r >= rows { return Val::S(0, Box::new(val(h, h.kids[start], MISS))); }
-                    let (t, o) = (h.col(tags).int(r) as usize, h.col(offs).int(r) as usize);
+                    let t = h.col(tags).int(r) as usize;
+                    let o = match offs.column() { None => r, Some(c) => h.col(c).int(r) as usize };
                     Val::S(t, Box::new(val(h, h.kids[start + t], o)))
                 }
             }
@@ -1866,7 +1889,7 @@ mod sort_random {
         #[test]
         fn review_generator_makes_routes_and_storages() {
             let mut r = Rng(0xdead_beef_0123_4567);
-            let (mut routes, mut affine, mut bytes, mut sums, mut lists) = (0, 0, 0, 0, 0);
+            let (mut routes, mut consts, mut bytes, mut sums, mut lists) = (0, 0, 0, 0, 0);
             for _ in 0..1500 {
                 let sh = shape(&mut r, 4);
                 let n = 1 + r.below(25) as usize;
@@ -1877,13 +1900,13 @@ mod sort_random {
                         NodeKind::Select { .. } => routes += 1,
                         NodeKind::Sum { .. } => sums += 1,
                         NodeKind::List { .. } => lists += 1,
-                        NodeKind::Leaf { col, .. } if col != NONE => match h.cols[col] { crate::flat::heap::Slot::Dead => {}, _ => match h.col(col) { ColRef::Affine(_) => affine += 1, ColRef::U8(_) => bytes += 1, _ => {} } },
+                        NodeKind::Leaf { col, .. } if col != NONE => match h.cols[col] { crate::flat::heap::Slot::Dead => {}, _ => match h.col(col) { ColRef::Const(_) => consts += 1, ColRef::U8(_) => bytes += 1, _ => {} } },
                         _ => {}
                     }
                 }
             }
-            eprintln!("routes {routes} affine {affine} bytes {bytes} sums {sums} lists {lists}");
-            for (what, count) in [("routes", routes), ("affine leaves", affine), ("byte leaves", bytes), ("sums", sums), ("lists", lists)] {
+            eprintln!("routes {routes} constants {consts} bytes {bytes} sums {sums} lists {lists}");
+            for (what, count) in [("routes", routes), ("constant leaves", consts), ("byte leaves", bytes), ("sums", sums), ("lists", lists)] {
                 assert!(count > 0, "the generator made no {what}");
             }
         }
@@ -2039,7 +2062,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     // A side that is affine (row numbers) is read, not written.
     let mask = h.leaf(ColData::u8(vec![1, 0, 1]));
     let then = h.leaf(ColData::i64(vec![7, 7, 7]));
-    let rows = h.affine_leaf(crate::flat::col::Affine::iota(3), crate::flat::col::Kind::I64);
+    let rows = h.affine_leaf(crate::flat::tests::Affine::iota(3), crate::flat::col::Kind::I64);
     let out = h.select(mask, then, rows);
     assert_eq!(&*h.ints(&out), &[7, 1, 7]);
     // Bytes against words, and a constant against words: written into the words.
@@ -2048,7 +2071,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     let out = h.select(mask, bytes, words);
     assert_eq!(&*h.ints(&out), &[1, 400]);
     let mask = h.leaf(ColData::u8(vec![1, 0]));
-    let (k, words) = (h.affine_leaf(crate::flat::col::Affine::constant(5, 2), crate::flat::col::Kind::I64), h.leaf(ColData::i64(vec![300, 400])));
+    let (k, words) = (h.affine_leaf(crate::flat::tests::Affine::constant(5, 2), crate::flat::col::Kind::I64), h.leaf(ColData::i64(vec![300, 400])));
     let out = h.select(mask, k, words);
     assert_eq!(&*h.ints(&out), &[5, 400]);
     // Bytes blend as bytes.
@@ -2060,7 +2083,8 @@ fn select_writes_in_place_only_into_an_unshared_side() {
 
 /// Survey and find (from the December 3 review): targeted cases and a random test over routes with misses.
 mod review_survey {
-    use crate::flat::col::{Affine, ColData, Kind};
+    use crate::flat::col::{ColData, Kind};
+    use crate::flat::tests::Affine;
     use crate::flat::heap::{BoundsIn, Heap, TagsIn, V};
     use crate::Run;
 
@@ -2294,7 +2318,8 @@ mod review_survey {
 /// random tests do not make (wide integers, all bytes, -0.0 and NaN, affine slopes, stride and
 /// one-per-row lists, constant-tag sums, sums whose lane offsets do not rise, routes).
 mod review_sort {
-    use crate::flat::col::{key, Affine, ColData, ColRef};
+    use crate::flat::col::{key, ColData, ColRef};
+    use crate::flat::tests::Affine;
     use crate::flat::heap::{BoundsIn, Ends, Heap, NodeKind, TagsIn, NONE, V};
 
     struct Rng(u64);
@@ -2316,7 +2341,7 @@ mod review_sort {
                 match h.col(col) {
                     ColRef::I64(s) => R::I(s[i]),
                     ColRef::U8(s) => R::I(s[i] as i64),
-                    ColRef::Affine(f) => R::I(f.at(i)),
+                    ColRef::Const(f) => R::I(f.value),
                     ColRef::F64(s) => R::F(key(s[i])),
                 }
             }
@@ -2922,7 +2947,7 @@ fn inject_checks_declarations_before_building_empty_lanes() {
 
 #[test]
 fn one_row_routes_fill_leaves_and_preserve_misses() {
-    use crate::flat::col::Affine;
+    use crate::flat::tests::Affine;
     let mut h = Heap::new();
     let zeros = h.affine_leaf(Affine::constant(0, 4), Kind::I64);
     let dense = h.u8(vec![0; 3]);
@@ -2973,4 +2998,11 @@ fn scalar_frames_fill_at_their_original_integer_width() {
         assert_eq!(h.const_int(&out), Some(7));
         assert_eq!(h.sh(&out).leaf(), Some(kind));
     }
+}
+
+/// A sum's offsets cost no more header than another node's fields: a header stays 56 bytes,
+/// 40 of them its kind.
+#[test]
+fn node_kind_is_forty_bytes() {
+    assert_eq!(std::mem::size_of::<crate::flat::heap::NodeKind>(), 40);
 }

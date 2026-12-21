@@ -4,10 +4,10 @@
 //! buffer as a read-only [`Lane`]. An op that would write to a lane in place writes
 //! a new column instead.
 //!
-//! An integer column is stored as `i64`, as `u8`, or affine. The ways to read one, by how much of
+//! An integer column is stored as `i64`, as `u8`, or as a constant. The ways to read one, by how much of
 //! it a kernel reads:
 //! - `with_int_slice!`: every element, as a slice at the column's own storage, in a loop
-//!   compiled per storage (an affine column is written out first).
+//!   compiled per storage (a constant column is written out first).
 //! - [`crate::with_ints!`]: elements at rows the kernel names, through a reader compiled per storage.
 //! - [`ColRef::map_ints`]: every element through a function, collected.
 //! - [`ColRef::int`]: one element, matching the storage on each call.
@@ -46,32 +46,24 @@ pub enum Store {
     I64(Vec<i64>),
     U8(Vec<u8>),
     F64(Vec<f64>),
-    /// Integers that are a function of their position, held as that function.
-    Affine(Affine),
+    /// One integer repeated, held as that integer.
+    Const(Const),
 }
 
-/// A column of `len` integers whose element `i` is `a + b * i`, held without a buffer. It covers
-/// every column whose values follow from their position: a constant (`b = 0`), the row numbers
-/// (`a = 0, b = 1`), and the row ends of rows of one length `k` (`a = b = k`). Its kind is `I64`;
-/// a leaf over a byte constant names `U8` in its header (see `Heap::affine_leaf`).
+/// A column of `len` copies of the integer `value`, held without a buffer. Its kind is `I64`; a
+/// leaf over a byte constant names `U8` in its header (see `Heap::const_leaf`). Columns whose
+/// values follow from their position in other ways (the ends of rows of one length, a sum's
+/// offsets when every row is in one lane) are not data: the list or sum node says so itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Affine {
-    pub a: i64,
-    pub b: i64,
+pub struct Const {
+    pub value: i64,
     pub len: usize,
 }
 
-impl Affine {
-    pub fn constant(a: i64, len: usize) -> Self { Affine { a, b: 0, len } }
-    pub fn iota(len: usize) -> Self { Affine { a: 0, b: 1, len } }
-    /// The row ends of `len` rows of `k` elements each.
-    pub fn stride(k: usize, len: usize) -> Self { Affine { a: k as i64, b: k as i64, len } }
-    #[inline]
-    pub fn at(&self, i: usize) -> i64 { self.a + self.b * i as i64 }
-    /// The values in a buffer (a constant as a fill, which a zero makes a zeroed allocation).
-    pub fn to_vec(&self) -> Vec<i64> {
-        if self.b == 0 { vec![self.a; self.len] } else { (0..self.len).map(|i| self.at(i)).collect() }
-    }
+impl Const {
+    pub fn new(value: i64, len: usize) -> Self { Const { value, len } }
+    /// The values in a buffer: a fill, which a zero makes a zeroed allocation.
+    pub fn to_vec(&self) -> Vec<i64> { vec![self.value; self.len] }
 }
 
 /// A column's elements, read-only, wherever they live.
@@ -81,7 +73,7 @@ pub enum ColRef<'s> {
     U8(&'s [u8]),
     F64(&'s [f64]),
     /// No slice to borrow: read it with [`ColRef::int`], or materialize it.
-    Affine(Affine),
+    Const(Const),
 }
 
 /// A borrowed integer column for [`crate::with_ints!`].
@@ -116,9 +108,9 @@ impl<'a> IntReader<'a> {
     }
 
     #[doc(hidden)]
-    pub fn __affine(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
-        let ColRef::Affine(f) = self.0 else { return None };
-        Some(move |i| { assert!(i < f.len, "integer index out of bounds"); f.at(i) })
+    pub fn __constant(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
+        let ColRef::Const(f) = self.0 else { return None };
+        Some(move |i| { assert!(i < f.len, "integer index out of bounds"); f.value })
     }
 
     // A common reader type lets the loop index sources without a storage match.
@@ -135,7 +127,7 @@ impl<'a> IntReader<'a> {
         match self.0 {
             ColRef::I64(xs) => Cow::Borrowed(xs),
             ColRef::U8(xs) => Cow::Owned(xs.iter().map(|&x| i64::from(x)).collect()),
-            ColRef::Affine(f) => Cow::Owned(f.to_vec()),
+            ColRef::Const(f) => Cow::Owned(f.to_vec()),
             ColRef::F64(_) => unreachable!(),
         }
     }
@@ -193,25 +185,25 @@ elems! { i64 => I64, u8 => U8, f64 => F64 }
 #[macro_export]
 macro_rules! with_ints {
     ($col:expr, |$read:ident| $body:expr) => {{
-        // Keep the original type for the affine read. Public IntReader checks
+        // Keep the original type for the constant read. Public IntReader checks
         // the index. Internal ColRef callers have established bounds already.
         let source = $col;
         let col = $crate::IntReader::from(source);
         if let ::core::option::Option::Some($read) = col.__words() { $body }
         else if let ::core::option::Option::Some($read) = col.__bytes() { $body }
-        else if let ::core::option::Option::Some($read) = source.__affine() { $body }
+        else if let ::core::option::Option::Some($read) = source.__constant() { $body }
         else { ::core::unreachable!() }
     }};
     ($cols:expr, |$read:ident| $body:expr, else $mixed:expr) => {{
         let cols: &[$crate::IntReader<'_>] = $cols;
         if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__words) { $body }
         else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__bytes) { $body }
-        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__affine) { $body }
+        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__constant) { $body }
         else { $mixed }
     }};
 }
 
-/// Bind `$xs` to an integer column as a slice at its own storage (`&[i64]` or `&[u8]`; an affine
+/// Bind `$xs` to an integer column as a slice at its own storage (`&[i64]` or `&[u8]`; a constant
 /// column is written out), and evaluate `$body`, which reads elements through `i64::from`: the
 /// storage is matched once, and the body's loop is compiled per storage, with no widening copy.
 macro_rules! with_int_slice {
@@ -219,7 +211,7 @@ macro_rules! with_int_slice {
         match $c {
             $crate::flat::col::ColRef::I64($xs) => $body,
             $crate::flat::col::ColRef::U8($xs) => $body,
-            $crate::flat::col::ColRef::Affine(a) => { let v = a.to_vec(); let $xs = &v[..]; $body }
+            $crate::flat::col::ColRef::Const(a) => { let v = a.to_vec(); let $xs = &v[..]; $body }
             $crate::flat::col::ColRef::F64(_) => panic!("integers expected, found floats"),
         }
     };
@@ -256,30 +248,30 @@ impl<'a> Lane<'a> {
 
 impl<'s> ColRef<'s> {
     // Kernels establish bounds before reading. Check their invariant in debug builds.
-    pub(crate) fn __affine(self) -> Option<impl Fn(usize) -> i64 + Copy> {
-        let ColRef::Affine(f) = self else { return None };
-        Some(move |i| { debug_assert!(i < f.len); f.at(i) })
+    pub(crate) fn __constant(self) -> Option<impl Fn(usize) -> i64 + Copy> {
+        let ColRef::Const(f) = self else { return None };
+        Some(move |i| { debug_assert!(i < f.len); f.value })
     }
 
-    /// The elements, as type `T`; panics if the column holds another type, or is affine.
+    /// The elements, as type `T`; panics if the column holds another type, or is a constant.
     pub fn get<T: Elem>(self) -> &'s [T] { T::of_ref(self).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND)) }
     pub fn i64s(self) -> &'s [i64] { self.get() }
     pub fn kind(self) -> Kind {
-        match self { ColRef::I64(_) | ColRef::Affine(_) => Kind::I64, ColRef::U8(_) => Kind::U8, ColRef::F64(_) => Kind::F64 }
+        match self { ColRef::I64(_) | ColRef::Const(_) => Kind::I64, ColRef::U8(_) => Kind::U8, ColRef::F64(_) => Kind::F64 }
     }
     pub fn len(self) -> usize {
-        match self { ColRef::I64(s) => s.len(), ColRef::U8(s) => s.len(), ColRef::F64(s) => s.len(), ColRef::Affine(f) => f.len }
+        match self { ColRef::I64(s) => s.len(), ColRef::U8(s) => s.len(), ColRef::F64(s) => s.len(), ColRef::Const(f) => f.len }
     }
     /// Integer `i`, from any integer storage.
     #[inline]
     pub fn int(self, i: usize) -> i64 {
-        match self { ColRef::I64(s) => s[i], ColRef::U8(s) => s[i] as i64, ColRef::Affine(f) => f.at(i), ColRef::F64(_) => panic!("integers expected, found floats") }
+        match self { ColRef::I64(s) => s[i], ColRef::U8(s) => s[i] as i64, ColRef::Const(f) => { debug_assert!(i < f.len); f.value }, ColRef::F64(_) => panic!("integers expected, found floats") }
     }
     /// Repeat entry zero without retaining a reference to this column.
     pub(crate) fn repeat_first(self, rows: usize) -> ColData {
         match self {
             ColRef::F64(xs) => ColData::f64(vec![xs[0]; rows]),
-            _ => ColData::affine(Affine::constant(self.int(0), rows)),
+            _ => ColData::constant(Const::new(self.int(0), rows)),
         }
     }
     /// The integers, each through `f`, collected: one match on the storage, not one per element.
@@ -287,15 +279,15 @@ impl<'s> ColRef<'s> {
         match self {
             ColRef::I64(s) => s.iter().map(|&x| f(x)).collect(),
             ColRef::U8(s) => s.iter().map(|&x| f(x as i64)).collect(),
-            ColRef::Affine(a) => (0..a.len).map(|i| f(a.at(i))).collect(),
+            ColRef::Const(a) => (0..a.len).map(|_| f(a.value)).collect(),
             ColRef::F64(_) => panic!("integers expected, found floats"),
         }
     }
-    pub fn affine(self) -> Option<Affine> { if let ColRef::Affine(f) = self { Some(f) } else { None } }
-    /// The first `n` elements, as an owned column (an affine column stays affine).
+    pub fn constant(self) -> Option<Const> { if let ColRef::Const(f) = self { Some(f) } else { None } }
+    /// The first `n` elements, as an owned column (a constant stays a constant).
     pub fn prefix(self, n: usize) -> ColData {
         match self {
-            ColRef::Affine(f) => ColData::affine(Affine { len: n, ..f }),
+            ColRef::Const(f) => ColData::constant(Const { len: n, ..f }),
             _ => by_kind!(self.kind(), T => ColData::new(self.get::<T>()[..n].to_vec())),
         }
     }
@@ -325,12 +317,12 @@ impl ColData {
     pub fn i64(v: Vec<i64>) -> Self { Self::new(v) }
     pub fn u8(v: Vec<u8>) -> Self { Self::new(v) }
     pub fn f64(v: Vec<f64>) -> Self { Self::new(v) }
-    pub fn affine(f: Affine) -> Self { ColData { store: Store::Affine(f) } }
+    pub fn constant(f: Const) -> Self { ColData { store: Store::Const(f) } }
 
     pub fn view(&self) -> ColRef<'_> {
         match &self.store {
             Store::I64(v) => ColRef::I64(v), Store::U8(v) => ColRef::U8(v), Store::F64(v) => ColRef::F64(v),
-            Store::Affine(f) => ColRef::Affine(*f),
+            Store::Const(f) => ColRef::Const(*f),
         }
     }
     pub fn kind(&self) -> Kind { self.view().kind() }
@@ -340,7 +332,7 @@ impl ColData {
     pub fn truncate(&mut self, n: usize) {
         match &mut self.store {
             Store::I64(v) => v.truncate(n), Store::U8(v) => v.truncate(n), Store::F64(v) => v.truncate(n),
-            Store::Affine(f) => f.len = f.len.min(n),
+            Store::Const(f) => f.len = f.len.min(n),
         }
     }
 

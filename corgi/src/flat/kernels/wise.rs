@@ -7,7 +7,7 @@
 //! with one slice replaced by the value.
 
 use crate::{Pred, Scalar, ShiftOp};
-use crate::flat::col::{canon, f64_of_key, key, Affine, ColData, ColRef, Elem, Kind};
+use crate::flat::col::{canon, f64_of_key, key, ColData, ColRef, Elem, Kind};
 use crate::flat::col::{with_int_slice, with_ints};
 use crate::flat::heap::{slot_mut, Ends, Heap, NodeKind, Slot, NONE, V};
 use crate::flat::heap::path::Path;
@@ -101,7 +101,7 @@ macro_rules! with_ints_or_zero {
         match $c {
             ColRef::I64(s) => { let $f = |i: usize| s.get(i).map_or(0, |&x| x); $body }
             ColRef::U8(s) => { let $f = |i: usize| s.get(i).map_or(0, |&x| x as i64); $body }
-            ColRef::Affine(a) => { let $f = |i: usize| if i < a.len { a.at(i) } else { 0 }; $body }
+            ColRef::Const(a) => { let $f = |i: usize| if i < a.len { a.value } else { 0 }; $body }
             ColRef::F64(_) => panic!("integers expected, found floats"),
         }
     };
@@ -447,8 +447,8 @@ impl<'a> Heap<'a> {
             let d: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
             let m = self.mask(mask);
             match self.col(cs) {
-                ColRef::Affine(f) if f.b == 0 => {
-                    for (x, &b) in d.iter_mut().zip(m.iter()) { *x = if (b != 0) == into_then { *x } else { f.a }; }
+                ColRef::Const(f) => {
+                    for (x, &b) in d.iter_mut().zip(m.iter()) { *x = if (b != 0) == into_then { *x } else { f.value }; }
                 }
                 // Each position's choice as a mask of all ones or all zeros, so that it cannot
                 // compile to a branch on the data (a branch here mispredicted on every other row).
@@ -471,7 +471,7 @@ impl<'a> Heap<'a> {
         let (cm, ct, co) = (self.leaf_col(mask), self.leaf_col(then), self.leaf_col(other));
         for (dst, into_then) in [(then, true), (other, false)] {
             let (cd, cs) = if into_then { (ct, co) } else { (co, ct) };
-            // The other side must be stored as `T` too (an affine column is not).
+            // The other side must be stored as `T` too (a constant column is not).
             if cd == NONE || cs == NONE || cd == cs || cd == cm || T::of_ref(self.col(cs)).is_none() || self.leaf_mut::<T>(dst).is_none() { continue; }
             // Lift the written column out of the arena, so the other side and the mask can be read.
             let mut slot = std::mem::replace(&mut self.cols[cd], Slot::Dead);
@@ -500,7 +500,7 @@ impl<'a> Heap<'a> {
     }
 
     /// The order of element pairs of leaves `a` and `b`, read at their own storage: each side's
-    /// storage matched once (an affine column read as `a + b * i`, a `u8` column widened per
+    /// storage matched once (a constant column read as its value, a `u8` column widened per
     /// element), one element compare per pair, no widening copy. A row past a leaf's column (a
     /// miss) reads as the default, zero.
     fn leaf_signs<const EQ: bool>(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
@@ -518,7 +518,7 @@ impl<'a> Heap<'a> {
     /// The order of row pairs of lists whose elements are leaves `a` and `b`, rows given by row
     /// ends `ra` and `rb`, compared as slices up to their first difference: `None` when the
     /// elements are not leaves. The storages and the row ends are matched once, and each pair is
-    /// one slice comparison (floats by their keys; integers at different storages, or affine,
+    /// one slice comparison (floats by their keys; integers at different storages, or constants,
     /// element by element through their readers). A missed row is empty.
     fn row_signs<const EQ: bool>(&self, a: usize, b: usize, ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
         Some(match (self.leaf_ref(a)?, self.leaf_ref(b)?) {
@@ -651,12 +651,12 @@ fn by_ends(ra: Ends, rb: Ends, ia: &[usize], ib: &[usize], f: impl Fn((usize, us
         ia.iter().zip(ib).map(|(&i, &j)| f(sa(i), sb(j))).collect()
     }
     fn col(e: &[i64]) -> impl Fn(usize) -> (usize, usize) + '_ { move |r| if r < e.len() { (if r == 0 { 0 } else { e[r - 1] as usize }, e[r] as usize) } else { (0, 0) } }
-    fn aff(f: Affine) -> impl Fn(usize) -> (usize, usize) { move |r| if r < f.len { (if r == 0 { 0 } else { f.at(r - 1) as usize }, f.at(r) as usize) } else { (0, 0) } }
+    fn stride(k: usize, rows: usize) -> impl Fn(usize) -> (usize, usize) { move |r| if r < rows { (k * r, k * (r + 1)) } else { (0, 0) } }
     match (ra, rb) {
         (Ends::Col(p), Ends::Col(q)) => go(col(p), col(q), ia, ib, f),
-        (Ends::Col(p), Ends::Affine(q)) => go(col(p), aff(q), ia, ib, f),
-        (Ends::Affine(p), Ends::Col(q)) => go(aff(p), col(q), ia, ib, f),
-        (Ends::Affine(p), Ends::Affine(q)) => go(aff(p), aff(q), ia, ib, f),
+        (Ends::Col(p), Ends::Stride { k, rows }) => go(col(p), stride(k, rows), ia, ib, f),
+        (Ends::Stride { k, rows }, Ends::Col(q)) => go(stride(k, rows), col(q), ia, ib, f),
+        (Ends::Stride { k, rows }, Ends::Stride { k: j, rows: n }) => go(stride(k, rows), stride(j, n), ia, ib, f),
     }
 }
 

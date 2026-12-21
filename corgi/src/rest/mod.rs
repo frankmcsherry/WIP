@@ -1,6 +1,6 @@
 //! One self-contained value between evaluations. Only the loader constructs the
 //! directory. Ranges are relative to their owner, so moving it never invalidates them.
-use crate::flat::col::{parcel_lane, Affine, Kind, Lane};
+use crate::flat::col::{parcel_lane, Const, Kind, Lane};
 use std::borrow::Cow;
 
 mod equality;
@@ -46,7 +46,7 @@ enum Data {
 #[derive(Clone, Copy, Debug)]
 enum Storage {
     Dense(Range),
-    Formula(Affine),
+    Constant(Const),
 }
 #[derive(Clone, Copy, Debug)]
 enum Ends {
