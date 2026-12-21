@@ -33,9 +33,8 @@ impl Record {
                     Lay::BYTES => 0,
                     Lay::WORDS => 1,
                     Lay::Float => 2,
-                    // Other integers: offsets of `2^c` bytes from a base, `[0, 5 + c, base]` (one,
-                    // four or eight bytes; two, code 6, is reserved), and a constant, width zero
-                    // with no payload, `[0, 9, base]`.
+                    // Other integers: offsets of `2^c` bytes from a base, `[0, 5 + c, base]`, and
+                    // a constant, width zero with no payload, `[0, 9, base]`.
                     Lay::Int(base, w) => { out.extend([0, 5 + Lay::code(w), base as u64]); return; }
                 },
             ]),
@@ -81,12 +80,10 @@ impl<'a> Cursor<'a> {
             (0, 0) => Dense(Lay::BYTES),
             (0, 1) => Dense(Lay::WORDS),
             (0, 2) => Dense(Lay::Float),
-            (0, c @ (5 | 7 | 8 | 9)) => {
-                let w = match c { 5 => Width::W1, 7 => Width::W4, 8 => Width::W8, _ => Width::W0 };
+            (0, c @ 5..=9) => {
+                let w = [Width::W1, Width::W2, Width::W4, Width::W8, Width::W0][c - 5];
                 Dense(Lay::Int(self.word()? as i64, w))
             }
-            // Offsets of two bytes (code 6) are reserved: not yet held in memory.
-            (0, 6) => return Err(INVALID),
             (1, n) => Prod(n),
             (2, w @ 0..=1) => Lengths(w == 1),
             (2, 2) => Stride(self.count()?),
