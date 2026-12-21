@@ -76,6 +76,68 @@ fn records_and_padding() {
 }
 
 #[test]
+fn read_integers_in_place() {
+    let mut h = Heap::new();
+    let words = h.i64(vec![i64::MIN, -1, 7]);
+    let bytes = h.u8(vec![255, 0, 17]);
+    let mixed = [h.int_reader(&words), h.int_reader(&bytes)];
+    let pair = crate::with_ints!(&mixed, |read| Some(read(0, 0)), else None);
+    assert_eq!(pair, None);
+
+    let formula = h.affine_leaf(Affine { a: 10, b: -3, len: 3 }, Kind::I64);
+    let empty = h.empty_leaf(Kind::I64);
+    for (v, expected) in [(words, &[i64::MIN, -1, 7][..]), (bytes, &[255, 0, 17]), (formula, &[10, 7, 4]), (empty, &[])] {
+        let frame = check(&mut h, &v);
+        let cols = [h.int_reader(&v), frame.root().int_reader()];
+        for col in cols {
+            assert_eq!(col.len(), expected.len());
+            crate::with_ints!(col, |read| {
+                for i in (0..col.len()).rev() { assert_eq!(read(i), expected[i]); }
+            });
+        }
+        crate::with_ints!(&cols, |read| {
+            fn require_copy(_: impl Copy) {}
+            require_copy(read);
+            for i in 0..expected.len() { assert_eq!(read(i % 2, i), expected[i]); }
+        }, else panic!("same storage"));
+        h.release(v);
+    }
+}
+
+#[test]
+#[should_panic(expected = "integer index out of bounds")]
+fn affine_reader_checks_bounds() {
+    let mut h = Heap::new();
+    let v = h.affine_leaf(Affine::iota(3), Kind::I64);
+    crate::with_ints!(h.int_reader(&v), |read| read(3));
+}
+
+#[test]
+fn affine_kernels_handle_misses() {
+    let mut h = Heap::new();
+    let rows = [2, 3, usize::MAX, 0];
+    let values = h.affine_leaf(Affine { a: 7, b: -2, len: 3 }, Kind::I64);
+    let picked = h.gather_rows(&values, &rows);
+    assert_eq!(&*h.ints(&picked), &[3, 0, 0, 7]);
+
+    // The last position is -1. Missing list rows have empty spans.
+    let positions = h.affine_leaf(Affine { a: 2, b: -1, len: 4 }, Kind::I64);
+    let list = h.list_stride(1, 3, values).unwrap();
+    let routed = h.route_to(&list, &positions);
+    assert_eq!(h.row_spans(routed.id()).1, [(2, 3), (1, 2), (0, 1), (0, 0)]);
+    assert_eq!(h.signs(routed.id(), list.id(), &[0, 3, 4, 2], &rows), [0; 4]);
+
+    // Constant tags and consecutive offsets are both affine.
+    let empty = h.unit(0);
+    let sum = h.sum(TagsIn::Const { tag: 1, rows: 3 }, [empty, list]);
+    assert_eq!(h.group_bounds(&sum), [1, 2, 3]);
+    assert_eq!(h.equal_idx(&sum, &sum, &[2, 0, 3, 1], &rows), [0, 1, 0, 1]);
+    let (tags, offsets) = h.lanes_of(sum.id(), &rows);
+    assert_eq!(tags, [1, 0, 0, 1]);
+    assert_eq!(offsets, [2, usize::MAX, usize::MAX, 0]);
+}
+
+#[test]
 fn formulas_and_widths() {
     let mut h = Heap::new();
     for n in [0, 1, 255, 256, 257, 1025] {

@@ -8,7 +8,7 @@
 //! it a kernel reads:
 //! - `with_int_slice!`: every element, as a slice at the column's own storage, in a loop
 //!   compiled per storage (an affine column is written out first).
-//! - `with_ints!`: elements at rows the kernel names, through a reader compiled per storage.
+//! - [`crate::with_ints!`]: elements at rows the kernel names, through a reader compiled per storage.
 //! - [`ColRef::map_ints`]: every element through a function, collected.
 //! - [`ColRef::int`]: one element, matching the storage on each call.
 //! - `Heap::ints`: every element as `i64`, borrowed or widened into a copy.
@@ -84,6 +84,63 @@ pub enum ColRef<'s> {
     Affine(Affine),
 }
 
+/// A borrowed integer column for [`crate::with_ints!`].
+/// See [`crate::Field::int_reader`] and [`crate::Heap::int_reader`].
+#[derive(Clone, Copy)]
+pub struct IntReader<'a>(ColRef<'a>);
+
+// Allow Corgi kernels to pass their ColRef directly to the same macro.
+#[doc(hidden)]
+impl<'a> From<ColRef<'a>> for IntReader<'a> {
+    fn from(col: ColRef<'a>) -> Self {
+        assert!(col.kind().is_int(), "integers expected, found floats");
+        Self(col)
+    }
+}
+
+impl<'a> IntReader<'a> {
+    pub fn len(self) -> usize { self.0.len() }
+    pub fn is_empty(self) -> bool { self.len() == 0 }
+
+    // The public macro needs these projections. Keep the storage types private.
+    #[doc(hidden)]
+    pub fn __words(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
+        let ColRef::I64(xs) = self.0 else { return None };
+        Some(move |i| xs[i])
+    }
+
+    #[doc(hidden)]
+    pub fn __bytes(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
+        let ColRef::U8(xs) = self.0 else { return None };
+        Some(move |i| i64::from(xs[i]))
+    }
+
+    #[doc(hidden)]
+    pub fn __affine(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
+        let ColRef::Affine(f) = self.0 else { return None };
+        Some(move |i| { assert!(i < f.len, "integer index out of bounds"); f.at(i) })
+    }
+
+    // A common reader type lets the loop index sources without a storage match.
+    #[doc(hidden)]
+    pub fn __table<R: Fn(usize) -> i64>(cols: &[Self], project: impl Fn(Self) -> Option<R>)
+        -> Option<impl Fn(usize, usize) -> i64>
+    {
+        let readers = cols.iter().copied().map(project).collect::<Option<Vec<_>>>()?;
+        Some(move |s: usize, i| readers[s](i))
+    }
+
+    pub(crate) fn into_cow(self) -> std::borrow::Cow<'a, [i64]> {
+        use std::borrow::Cow;
+        match self.0 {
+            ColRef::I64(xs) => Cow::Borrowed(xs),
+            ColRef::U8(xs) => Cow::Owned(xs.iter().map(|&x| i64::from(x)).collect()),
+            ColRef::Affine(f) => Cow::Owned(f.to_vec()),
+            ColRef::F64(_) => unreachable!(),
+        }
+    }
+}
+
 /// An element type a column can hold: one line per type below, and the matches on `Kind`,
 /// `Store`, `Lane` and `ColRef` are written once, generically, through it.
 pub trait Elem: bytemuck::Pod + Default {
@@ -107,17 +164,51 @@ macro_rules! elems {
 }
 elems! { i64 => I64, u8 => U8, f64 => F64 }
 
-/// Bind `$f` to a reader of an integer column's elements, `$f(i)` the `i`th as an `i64`, and
-/// evaluate `$body`: the storage is matched once, and the body's loop is compiled per storage.
+/// Dispatch on storage once per invocation. Put the loop inside the macro.
+/// For one [`IntReader`](crate::IntReader), `read(row)` returns an `i64` without allocating.
+///
+/// For a slice of readers, `read(source, row)` uses a table with one entry per
+/// source. Both readers are `Copy`. Mixed storage runs the caller's `else`
+/// expression. Neither form expands the columns. Out-of-bounds indices panic.
+///
+/// ```
+/// use corgi::{Heap, with_ints};
+/// let mut h = Heap::new();
+/// let a = h.u8(vec![10, 20, 30]);
+/// let b = h.i64(vec![1, 2, 3]);
+/// let cols = [h.int_reader(&a), h.int_reader(&b)];
+/// let sum = with_ints!(cols[0], |read| (0..cols[0].len()).map(read).sum::<i64>());
+/// assert_eq!(sum, 60);
+/// // For sparse picks, dispatch per pick on mixed storage. For dense scans,
+/// // process each column with its own single-column invocation instead.
+/// fn total(read: impl Fn(usize, usize) -> i64) -> i64 {
+///     [(0, 2), (1, 0)].iter().map(|&(s, i)| read(s, i)).sum()
+/// }
+/// let sum = with_ints!(&cols, |read| total(read),
+///     else total(|s, i| with_ints!(cols[s], |one| one(i))));
+/// assert_eq!(sum, 31);
+/// h.release(a);
+/// h.release(b);
+/// ```
+#[macro_export]
 macro_rules! with_ints {
-    ($c:expr, |$f:ident| $body:expr) => {
-        match $c {
-            $crate::flat::col::ColRef::I64(s) => { let $f = |i: usize| s[i]; $body }
-            $crate::flat::col::ColRef::U8(s) => { let $f = |i: usize| s[i] as i64; $body }
-            $crate::flat::col::ColRef::Affine(a) => { let $f = |i: usize| a.at(i); $body }
-            $crate::flat::col::ColRef::F64(_) => panic!("integers expected, found floats"),
-        }
-    };
+    ($col:expr, |$read:ident| $body:expr) => {{
+        // Keep the original type for the affine read. Public IntReader checks
+        // the index. Internal ColRef callers have established bounds already.
+        let source = $col;
+        let col = $crate::IntReader::from(source);
+        if let ::core::option::Option::Some($read) = col.__words() { $body }
+        else if let ::core::option::Option::Some($read) = col.__bytes() { $body }
+        else if let ::core::option::Option::Some($read) = source.__affine() { $body }
+        else { ::core::unreachable!() }
+    }};
+    ($cols:expr, |$read:ident| $body:expr, else $mixed:expr) => {{
+        let cols: &[$crate::IntReader<'_>] = $cols;
+        if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__words) { $body }
+        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__bytes) { $body }
+        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__affine) { $body }
+        else { $mixed }
+    }};
 }
 
 /// Bind `$xs` to an integer column as a slice at its own storage (`&[i64]` or `&[u8]`; an affine
@@ -147,7 +238,7 @@ macro_rules! by_kind {
 
 pub(crate) use {by_kind, with_int_slice, with_ints};
 
-impl Lane<'_> {
+impl<'a> Lane<'a> {
     /// Keep the first `n` elements.
     pub fn truncate(&mut self, n: usize) {
         match self {
@@ -158,12 +249,18 @@ impl Lane<'_> {
     }
     pub fn kind(&self) -> Kind { match self { Lane::I64(_) => Kind::I64, Lane::U8(_) => Kind::U8, Lane::F64(_) => Kind::F64 } }
     pub fn len(&self) -> usize { self.view().len() }
-    pub fn view(&self) -> ColRef<'_> {
+    pub fn view(&self) -> ColRef<'a> {
         match self { Lane::I64(s) => ColRef::I64(s), Lane::U8(s) => ColRef::U8(s), Lane::F64(s) => ColRef::F64(s) }
     }
 }
 
 impl<'s> ColRef<'s> {
+    // Kernels establish bounds before reading. Check their invariant in debug builds.
+    pub(crate) fn __affine(self) -> Option<impl Fn(usize) -> i64 + Copy> {
+        let ColRef::Affine(f) = self else { return None };
+        Some(move |i| { debug_assert!(i < f.len); f.at(i) })
+    }
+
     /// The elements, as type `T`; panics if the column holds another type, or is affine.
     pub fn get<T: Elem>(self) -> &'s [T] { T::of_ref(self).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND)) }
     pub fn i64s(self) -> &'s [i64] { self.get() }
