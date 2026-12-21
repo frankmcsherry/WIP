@@ -5,7 +5,7 @@
 //! source that is not a leaf makes a route rather than a copy. Resolving a route is a gather, so
 //! routes and gather depend on each other, and both live in the arena's module.
 
-use crate::flat::col::{with_ints, with_offs, BLOCK};
+use crate::flat::col::{with_ints, with_offs};
 use crate::flat::col::{ColData, ColRef, IntRef, IntWriter, Ints, Kind, Off};
 use crate::flat::heap::{Ends, Heap, ListEnds, NodeKind, Slot, SumOffs, MISS, NONE, V};
 use crate::flat::kernels::by_lane;
@@ -304,8 +304,8 @@ impl<'a> Heap<'a> {
     /// Integer leaves `ids` gathered by runs (see [`Heap::gather_runs`]): by rows a start past its
     /// source's rows is a miss, and reads as zero. Sources in one frame (one base and width) copy
     /// their offsets, a miss as zero's offset, when the frame holds zero or there is
-    /// no miss. Otherwise the values are read at each source's storage and written at the width
-    /// the sources' bounds (and zero, for a miss) need, a block at a time.
+    /// no miss. Otherwise the offsets are written at the frame the sources' bounds (and zero, for
+    /// a miss) need, each source's runs in one loop at its storage.
     fn gather_ints(&self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens, rows: usize) -> Ints {
         let by_rows = matches!(lens, Lens::All(1));
         let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
@@ -338,35 +338,67 @@ impl<'a> Heap<'a> {
                 return Ints { base: r.base, lo, hi, offs };
             }
         }
-        let mut w = IntWriter::new(lo, hi, rows);
-        let mut buf = crate::flat::col::block_buf(rows);
-        if by_rows {
-            if let [c] = &cols[..] {
-                let len = c.len();
-                with_ints!(*c, |f| for chunk in starts.chunks(BLOCK) {
-                    for (b, &o) in buf.iter_mut().zip(chunk) { *b = if o < len { f(o) } else { 0 }; }
-                    w.extend(&buf[..chunk.len()]);
-                });
-            } else {
-                // Several sources: a match per row on the source's storage, which needs no pass to
-                // split the rows by source.
-                for (ct, co) in tags.chunks(BLOCK).zip(starts.chunks(BLOCK)) {
-                    for ((b, &t), &o) in buf.iter_mut().zip(ct).zip(co) { let c = cols[t]; *b = if o < c.len() { c.int(o) } else { 0 }; }
-                    w.extend(&buf[..ct.len()]);
-                }
+        // Several sources by rows: a match per row on the source's storage, which needs no pass
+        // to split the rows by source.
+        if by_rows && cols.len() > 1 {
+            let mut w = crate::flat::col::IntWriter::new(lo, hi, rows);
+            let mut buf = crate::flat::col::block_buf(rows);
+            for (ct, co) in tags.chunks(crate::flat::col::BLOCK).zip(starts.chunks(crate::flat::col::BLOCK)) {
+                for ((b, &t), &o) in buf.iter_mut().zip(ct).zip(co) { let c = cols[t]; *b = if o < c.len() { c.int(o) } else { 0 }; }
+                w.extend(&buf[..ct.len()]);
             }
-        } else {
-            for i in 0..tags.len() {
-                let (mut a, z) = (starts[i], starts[i] + lens.at(i));
-                while a < z {
-                    let m = BLOCK.min(z - a);
-                    cols[tags[i]].decode(a, &mut buf[..m]);
-                    w.extend(&buf[..m]);
-                    a += m;
-                }
+            return w.finish();
+        }
+        // Sources in different frames: the output's frame from the bounds, and each source's runs
+        // copied into it in one loop per source, its offsets moved to the output's base. The runs
+        // are listed by source first, so that each source's storage is matched once.
+        let (base, width) = crate::flat::col::plan(lo, hi);
+        let n = tags.len();
+        // `order` the runs by source, source `t`'s at `bounds[t] .. bounds[t + 1]`.
+        let mut bounds = vec![0usize; cols.len() + 1];
+        let order: Option<Vec<usize>> = (cols.len() > 1).then(|| {
+            for &t in tags { bounds[t + 1] += 1; }
+            for t in 0..cols.len() { bounds[t + 1] += bounds[t]; }
+            let mut at = bounds.clone();
+            let mut order = vec![0usize; n];
+            for (i, &t) in tags.iter().enumerate() { order[at[t]] = i; at[t] += 1; }
+            order
+        });
+        if order.is_none() { bounds[1] = n; }
+        // Where each run starts in the output: `i * k` for runs of one length `k`.
+        let dst: Vec<usize> = match lens {
+            Lens::All(_) => Vec::new(),
+            Lens::Each(ls) => { let mut d = 0; ls.iter().map(|&l| { d += l; d - l }).collect() }
+        };
+        let stride = match lens { Lens::All(k) => k, Lens::Each(_) => 0 };
+        let zero = 0i64.wrapping_sub(base) as u64;
+        // Source `src`'s runs, `qs` (positions in `order`, or every run for one source), into `out`.
+        #[allow(clippy::too_many_arguments)]
+        fn copy<S: Off, D: Off>(src: &[S], delta: i64, qs: std::ops::Range<usize>, order: Option<&[usize]>, starts: &[usize], lens: Lens, dst: &[usize], stride: usize, by_rows: bool, out: &mut [D]) {
+            // By rows (one source), each run one row: a read at each start, a miss (past the
+            // source) left as zero.
+            if by_rows {
+                debug_assert!(order.is_none());
+                for (o, &a) in out.iter_mut().zip(starts) { if let Some(x) = src.get(a) { *o = D::new((x.get() as i64).wrapping_add(delta) as u64); } }
+                return;
+            }
+            for q in qs {
+                let i = order.map_or(q, |o| o[q]);
+                let (a, d) = (starts[i], if dst.is_empty() { i * stride } else { dst[i] });
+                for (o, x) in out[d..d + lens.at(i)].iter_mut().zip(&src[a..]) { *o = D::new((x.get() as i64).wrapping_add(delta) as u64); }
             }
         }
-        w.finish()
+        let offs = crate::flat::col::by_width!(width, D => {
+            let mut out: Vec<D> = vec![D::new(zero); rows];
+            for (t, c) in cols.iter().enumerate() {
+                let ColRef::Int(r) = c else { unreachable!("integer sources") };
+                let qs = bounds[t]..bounds[t + 1];
+                let delta = r.base.wrapping_sub(base);
+                crate::flat::col::by_width!(r.offs.width(), S => copy::<S, D>(r.offs_as::<S>().unwrap(), delta, qs, order.as_deref(), starts, lens, &dst, stride, by_rows, &mut out));
+            }
+            D::wrap(out)
+        });
+        Ints { base, lo, hi, offs }
     }
 
     fn is_route(&self, n: usize) -> bool { matches!(self.hdrs[n].kind, NodeKind::Select { .. }) }
