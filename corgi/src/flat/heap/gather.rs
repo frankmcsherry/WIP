@@ -5,8 +5,8 @@
 //! source that is not a leaf makes a route rather than a copy. Resolving a route is a gather, so
 //! routes and gather depend on each other, and both live in the arena's module.
 
-use crate::flat::col::{by_kind, with_ints};
-use crate::flat::col::{ColData, ColRef, Kind};
+use crate::flat::col::{with_ints, with_offs};
+use crate::flat::col::{ColData, ColRef, IntRef, IntWriter, Ints, Kind, Off};
 use crate::flat::heap::{Ends, Heap, ListEnds, NodeKind, Slot, SumOffs, MISS, NONE, V};
 use crate::flat::kernels::by_lane;
 use std::borrow::Cow;
@@ -23,7 +23,7 @@ impl<'a> Heap<'a> {
         if let [src] = srcs {
             if !matches!(self.hdrs[src.0].kind, NodeKind::Leaf { .. }) {
                 let rows = self.hdrs[src.0].rows;
-                let positions = self.leaf(ColData::i64(offs.iter().map(|&o| if o < rows { o as i64 } else { -1 }).collect()));
+                let positions = self.leaf(ColData::ints(positions_ints(offs, rows)));
                 let out = self.route(src.0, positions.0);
                 self.release(positions);
                 return V(out);
@@ -83,34 +83,16 @@ impl<'a> Heap<'a> {
                 if let [src] = ids {
                     if let Some(k) = self.const_int(&V(*src)) {
                         let len = self.hdrs[*src].rows;
-                        if !by_rows || starts.iter().all(|&o| o < len) { return self.const_leaf(k, rows, kind).0; }
+                        if !by_rows || starts.iter().all(|&o| o < len) { return self.leaf(ColData::constant(k, rows)).0; }
                     }
                 }
-                // Integers stored at different widths, or constants, are read at their own storage
-                // and written as `i64`, or as bytes when every source stands for bytes (a byte
-                // constant among them).
-                let Some(kind) = self.slice_kind(ids) else {
-                    let out = if by_rows { self.ints_at(ids, tags, starts) } else { self.int_runs(ids, tags, starts, lens, rows) };
-                    let (data, kind) = match self.common_kind(ids) {
-                        Some(Kind::U8) => (ColData::u8(out.into_iter().map(|x| x as u8).collect()), Kind::U8),
-                        _ => (ColData::i64(out), Kind::I64),
-                    };
-                    let col = self.push_col(Slot::Local(data));
-                    return self.push(rows, NodeKind::Leaf { col, kind });
+                let d = if kind == Kind::F64 {
+                    let mut out: Vec<f64> = Vec::with_capacity(rows);
+                    self.with_leaves(ids, |c| c.f64s(), |srcs| copy_rows(&mut out, srcs, tags, starts, lens, 0.0));
+                    ColData::f64(out)
+                } else {
+                    ColData::ints(self.gather_ints(ids, tags, starts, lens, rows))
                 };
-                let d = by_kind!(kind, T => {
-                    let mut out: Vec<T> = Vec::with_capacity(rows);
-                    self.with_leaves(ids, |c| c.get::<T>(), |srcs| {
-                        // By rows, a start past its source's rows is a miss, and reads as the
-                        // default; from one source the starts are read alone, not the tags.
-                        match (by_rows, srcs) {
-                            (true, [src]) => out.extend(starts.iter().map(|&o| src.get(o).copied().unwrap_or_default())),
-                            (true, _) => out.extend(tags.iter().zip(starts).map(|(&t, &o)| srcs[t].get(o).copied().unwrap_or_default())),
-                            (false, _) => copy_runs(&mut out, srcs, tags, starts, lens),
-                        }
-                    });
-                    ColData::new(out)
-                });
                 let col = self.push_col(Slot::Local(d));
                 self.push(rows, NodeKind::Leaf { col, kind })
             }
@@ -145,10 +127,10 @@ impl<'a> Heap<'a> {
                     }
                 }
                 let (mut ea, mut el) = (Vec::with_capacity(tags.len()), Vec::with_capacity(tags.len()));
-                let mut ends = Vec::with_capacity(if uniform { 0 } else { rows });
+                let mut ends: Vec<usize> = Vec::with_capacity(if uniform { 0 } else { rows });
                 // Each source's row ends, read once.
-                per_source(ids.len(), Ends::Col(&[]), |i| self.ends(ids[i]), |views| {
-                    let mut acc = 0i64;
+                per_source(ids.len(), Ends::Stride { k: 0, rows: 0 }, |i| self.ends(ids[i]), |views| {
+                    let mut acc = 0usize;
                     for i in 0..tags.len() {
                         let a = starts[i];
                         let e = views[tags[i]];
@@ -163,13 +145,14 @@ impl<'a> Heap<'a> {
                         let z = a + lens.at(i);
                         let (ra, rz) = if a == z { (0, 0) } else { (e.start(a), e.end(z - 1)) };
                         if !uniform {
-                            let shift = acc - ra as i64;
+                            // Each end moved by the same amount, `acc - ra`, which may be negative.
+                            let shift = acc.wrapping_sub(ra);
                             match e {
-                                Ends::Col(c) => ends.extend(c[a..z].iter().map(|&x| x + shift)),
-                                Ends::Stride { .. } => ends.extend((a..z).map(|r| e.end(r) as i64 + shift)),
+                                Ends::Col(c) => with_offs!(c.offs, |s| { let b = c.base; ends.extend(s[a..z].iter().map(|&x| (b.wrapping_add(x.get() as i64) as usize).wrapping_add(shift))) }),
+                                Ends::Stride { .. } => ends.extend((a..z).map(|r| e.end(r).wrapping_add(shift))),
                             }
                         }
-                        acc += (rz - ra) as i64;
+                        acc += rz - ra;
                         ea.push(ra);
                         el.push(rz - ra);
                     }
@@ -177,7 +160,7 @@ impl<'a> Heap<'a> {
                 let elems = self.gather_runs(&eids, tags, &ea, Lens::Each(&el));
                 let ends = match (uniform, stride) {
                     (true, k) => ListEnds::Stride(k.unwrap_or(0)),
-                    _ => ListEnds::Col(self.push_col(Slot::Local(ColData::i64(ends)))),
+                    _ => ListEnds::Col(self.push_col(Slot::Local(ColData::ints(crate::flat::heap::ends_ints(&ends))))),
                 };
                 self.push(rows, NodeKind::List { ends, elems })
             }
@@ -216,7 +199,8 @@ impl<'a> Heap<'a> {
                     None => {
                         let mut t8 = Vec::new();
                         t8.extend(lane_of.iter().map(|&l| l as u8));
-                        (self.push_col(Slot::Local(ColData::u8(t8))), SumOffs::of(self.push_col(Slot::Local(ColData::i64(by.places)))))
+                        let tags = ColData::ints(Ints::bytes(t8, 0, n as i64 - 1));
+                        (self.push_col(Slot::Local(tags)), SumOffs::of(self.push_col(Slot::Local(ColData::ints(places_ints(&by.places, rows))))))
                     }
                 };
                 let (start, n) = self.push_kids(out);
@@ -317,57 +301,104 @@ impl<'a> Heap<'a> {
         col
     }
 
-    /// The storage that leaves `ids` share, ignoring empty leaves; `None` when integer leaves are
-    /// stored at different widths.
-    pub(super) fn common_kind(&self, ids: &[usize]) -> Option<Kind> {
-        let kind_of = |s: usize| match self.hdrs[s].kind {
-            NodeKind::Leaf { col, kind } => (col != NONE).then_some(kind),
-            _ => panic!("gather: shape mismatch"),
+    /// Integer leaves `ids` gathered by runs (see [`Heap::gather_runs`]): by rows a start past its
+    /// source's rows is a miss, and reads as zero. Sources in one frame (one base and width) copy
+    /// their offsets, a miss as zero's offset, when the frame holds zero or there is
+    /// no miss. Otherwise the offsets are written at the frame the sources' bounds (and zero, for
+    /// a miss) need, each source's runs in one loop at its storage.
+    fn gather_ints(&self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens, rows: usize) -> Ints {
+        let by_rows = matches!(lens, Lens::All(1));
+        let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
+        let live = || cols.iter().filter(|c| c.len() > 0);
+        let (mut lo, mut hi) = live().map(|c| c.int_bounds()).fold((i64::MAX, i64::MIN), |(l, h), (a, b)| (l.min(a), h.max(b)));
+        if lo > hi { (lo, hi) = (0, 0); }
+        // One frame: the offsets copy.
+        let frame: Option<IntRef> = match live().next() {
+            Some(ColRef::Int(r)) if live().all(|c| matches!(c, ColRef::Int(q) if q.same_frame(*r))) => Some(*r),
+            _ => None,
         };
-        let mut kinds = ids.iter().filter_map(|&s| kind_of(s));
-        let Some(first) = kinds.next() else { return match self.hdrs[ids[0]].kind { NodeKind::Leaf { kind, .. } => Some(kind), _ => None } };
-        if kinds.all(|k| k == first) { return Some(first); }
-        assert!(ids.iter().filter_map(|&s| kind_of(s)).all(|k| k != Kind::F64), "gather: floats and integers in one column");
-        None
-    }
-
-    /// The storage that leaves `ids` share as slices, as [`Heap::common_kind`]; `None` also when a
-    /// leaf is a constant, which has no slice to read.
-    pub(super) fn slice_kind(&self, ids: &[usize]) -> Option<Kind> {
-        let constant = ids.iter().any(|&s| matches!(self.hdrs[s].kind, NodeKind::Leaf { col, .. } if col != NONE && self.col(col).constant().is_some()));
-        if constant { None } else { self.common_kind(ids) }
-    }
-
-    /// Integer leaves `ids` read at rows `offs` (row `i` from source `tags[i]`) as `i64`, each at
-    /// its own storage (a constant column as its value). A position past a source's rows is a
-    /// miss, and reads as zero. One source is read with its storage matched once; several by a
-    /// match per row on the source's storage, which needs no pass to split the rows by source.
-    fn ints_at(&self, ids: &[usize], tags: &[usize], offs: &[usize]) -> Vec<i64> {
-        if let [s] = ids {
-            let c = self.int_col(&V(*s));
-            let len = c.len();
-            return with_ints!(c, |f| offs.iter().map(|&o| if o < len { f(o) } else { 0 }).collect());
-        }
-        let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
-        tags.iter().zip(offs).map(|(&t, &o)| { let c = cols[t]; if o < c.len() { c.int(o) } else { 0 } }).collect()
-    }
-
-    /// Integer leaves `ids` read at runs of `lens.at(i)` rows from `starts[i]` of source `tags[i]`,
-    /// appended in order as `i64` (`rows` in all), each run at its source's storage: a slice of
-    /// `i64` copied as one, bytes widened, a constant column as its value.
-    fn int_runs(&self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens, rows: usize) -> Vec<i64> {
-        let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
-        let mut out = Vec::with_capacity(rows);
-        for i in 0..tags.len() {
-            let (a, z) = (starts[i], starts[i] + lens.at(i));
-            match cols[tags[i]] {
-                ColRef::I64(s) => out.extend_from_slice(&s[a..z]),
-                ColRef::U8(s) => out.extend(s[a..z].iter().map(|&x| x as i64)),
-                ColRef::Const(f) => out.extend(std::iter::repeat_n(f.value, z - a)),
-                ColRef::F64(_) => panic!("integers expected, found floats"),
+        // Whether a start misses: only by rows. A frame from zero holds zero, and then the
+        // bounds take zero whether or not a start misses, with no pass to find out.
+        let holds_zero = frame.is_some_and(|r| r.base == 0);
+        let misses = by_rows && (holds_zero || match &cols[..] {
+            [c] => { let len = c.len(); starts.iter().any(|&o| o >= len) }
+            _ => tags.iter().zip(starts).any(|(&t, &o)| o >= cols[t].len()),
+        });
+        if misses { (lo, hi) = (lo.min(0), hi.max(0)); }
+        if let Some(r) = frame {
+            let zero = 0i64.wrapping_sub(r.base) as u64;
+            if !misses || (r.base <= 0 && zero <= r.offs.width().max()) {
+                fn go<W: Off>(cols: &[ColRef], tags: &[usize], starts: &[usize], lens: Lens, rows: usize, zero: u64) -> Vec<W> {
+                    let srcs: Vec<&[W]> = cols.iter().map(|c| match c { ColRef::Int(q) => q.offs_as::<W>().unwrap_or(&[]), _ => &[] }).collect();
+                    let mut out = Vec::with_capacity(rows);
+                    copy_rows(&mut out, &srcs, tags, starts, lens, W::new(zero));
+                    out
+                }
+                let offs = crate::flat::col::by_width!(r.offs.width(), W => W::wrap(go::<W>(&cols, tags, starts, lens, rows, zero)));
+                return Ints { base: r.base, lo, hi, offs };
             }
         }
-        out
+        // Several sources by rows: a match per row on the source's storage, which needs no pass
+        // to split the rows by source.
+        if by_rows && cols.len() > 1 {
+            let mut w = crate::flat::col::IntWriter::new(lo, hi, rows);
+            let mut buf = crate::flat::col::block_buf(rows);
+            for (ct, co) in tags.chunks(crate::flat::col::BLOCK).zip(starts.chunks(crate::flat::col::BLOCK)) {
+                for ((b, &t), &o) in buf.iter_mut().zip(ct).zip(co) { let c = cols[t]; *b = if o < c.len() { c.int(o) } else { 0 }; }
+                w.extend(&buf[..ct.len()]);
+            }
+            return w.finish();
+        }
+        // Sources in different frames: the output's frame from the bounds, and each source's runs
+        // copied into it in one loop per source, its offsets moved to the output's base. The runs
+        // are listed by source first, so that each source's storage is matched once.
+        let (base, width) = crate::flat::col::plan(lo, hi);
+        let n = tags.len();
+        // `order` the runs by source, source `t`'s at `bounds[t] .. bounds[t + 1]`.
+        let mut bounds = vec![0usize; cols.len() + 1];
+        let order: Option<Vec<usize>> = (cols.len() > 1).then(|| {
+            for &t in tags { bounds[t + 1] += 1; }
+            for t in 0..cols.len() { bounds[t + 1] += bounds[t]; }
+            let mut at = bounds.clone();
+            let mut order = vec![0usize; n];
+            for (i, &t) in tags.iter().enumerate() { order[at[t]] = i; at[t] += 1; }
+            order
+        });
+        if order.is_none() { bounds[1] = n; }
+        // Where each run starts in the output: `i * k` for runs of one length `k`.
+        let dst: Vec<usize> = match lens {
+            Lens::All(_) => Vec::new(),
+            Lens::Each(ls) => { let mut d = 0; ls.iter().map(|&l| { d += l; d - l }).collect() }
+        };
+        let stride = match lens { Lens::All(k) => k, Lens::Each(_) => 0 };
+        let zero = 0i64.wrapping_sub(base) as u64;
+        // Source `src`'s runs, `qs` (positions in `order`, or every run for one source), into `out`.
+        #[allow(clippy::too_many_arguments)]
+        fn copy<S: Off, D: Off>(src: &[S], delta: i64, qs: std::ops::Range<usize>, order: Option<&[usize]>, starts: &[usize], lens: Lens, dst: &[usize], stride: usize, by_rows: bool, out: &mut [D]) {
+            // By rows (one source), each run one row: a read at each start, a miss (past the
+            // source) left as zero.
+            if by_rows {
+                debug_assert!(order.is_none());
+                for (o, &a) in out.iter_mut().zip(starts) { if let Some(x) = src.get(a) { *o = D::new((x.get() as i64).wrapping_add(delta) as u64); } }
+                return;
+            }
+            for q in qs {
+                let i = order.map_or(q, |o| o[q]);
+                let (a, d) = (starts[i], if dst.is_empty() { i * stride } else { dst[i] });
+                for (o, x) in out[d..d + lens.at(i)].iter_mut().zip(&src[a..]) { *o = D::new((x.get() as i64).wrapping_add(delta) as u64); }
+            }
+        }
+        let offs = crate::flat::col::by_width!(width, D => {
+            let mut out: Vec<D> = vec![D::new(zero); rows];
+            for (t, c) in cols.iter().enumerate() {
+                let ColRef::Int(r) = c else { unreachable!("integer sources") };
+                let qs = bounds[t]..bounds[t + 1];
+                let delta = r.base.wrapping_sub(base);
+                crate::flat::col::by_width!(r.offs.width(), S => copy::<S, D>(r.offs_as::<S>().unwrap(), delta, qs, order.as_deref(), starts, lens, &dst, stride, by_rows, &mut out));
+            }
+            D::wrap(out)
+        });
+        Ints { base, lo, hi, offs }
     }
 
     fn is_route(&self, n: usize) -> bool { matches!(self.hdrs[n].kind, NodeKind::Select { .. }) }
@@ -381,14 +412,14 @@ impl<'a> Heap<'a> {
             _ => None,
         }).collect();
         // Each source's picks demuxed, and read through its positions with their storage matched
-        // once. A stored miss is -1, which reads back as `MISS`.
+        // once. A stored miss is past the base's rows, or -1, which reads back as `MISS`.
         let mut out = offs.to_vec();
         let by_source = by_lane(tags.len(), ids.len(), |i| tags[i], |i| i, false);
         for (s, &p) in at.iter().enumerate() {
             let Some(p) = p else { continue };
             let picks = by_source.lane(s);
             let len = p.len();
-            with_ints!(p, |q| for &i in picks { let o = offs[i]; out[i] = if o < len { q(o) as usize } else { MISS }; });
+            with_ints!(p, |q| for &i in picks { let o = offs[i]; out[i] = if o < len { pos(q(o)) } else { MISS }; });
         }
         (bases, out)
     }
@@ -445,13 +476,14 @@ fn as_rows<'s>(tags: &'s [usize], starts: &'s [usize], lens: Lens) -> (Cow<'s, [
 }
 
 /// Runs of `lens.at(i)` elements from `starts[i]` of source `tags[i]`, appended in order. Runs of
-/// one element are read by index, from one source without reading the tags. A short run is copied
+/// one element are a gather by rows, where a start past its source's rows is a miss and reads as
+/// `miss`; from one source the starts are read alone, not the tags. A short run is copied
 /// element by element: a `memcpy` call per run costs more than the copy for the runs of a few
 /// elements that appending enlisted values makes.
-fn copy_runs<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: &[S], tags: &[usize], starts: &[usize], lens: Lens) {
+fn copy_rows<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: &[S], tags: &[usize], starts: &[usize], lens: Lens, miss: T) {
     match (lens, srcs) {
-        (Lens::All(1), [src]) => out.extend(starts.iter().map(|&o| src[o])),
-        (Lens::All(1), _) => out.extend(tags.iter().zip(starts).map(|(&t, &o)| srcs[t][o])),
+        (Lens::All(1), [src]) => out.extend(starts.iter().map(|&o| src.get(o).copied().unwrap_or(miss))),
+        (Lens::All(1), _) => out.extend(tags.iter().zip(starts).map(|(&t, &o)| srcs[t].get(o).copied().unwrap_or(miss))),
         _ => for i in 0..tags.len() {
             let src = &srcs[tags[i]][starts[i]..starts[i] + lens.at(i)];
             if src.len() <= 8 { for &x in src { out.push(x); } } else { out.extend_from_slice(src); }
@@ -487,4 +519,34 @@ pub(crate) fn runs_of(tags: &[usize], starts: &[usize], lens: Lens) -> Option<(V
         rl.push(starts[z - 1] + lens.at(z - 1) - starts[a]);
     }
     Some((rt, rs, rl))
+}
+
+/// A stored position as a row: a negative one, or one past every row, is [`MISS`].
+#[inline]
+pub(crate) fn pos(x: i64) -> usize { if x < 0 { MISS } else { x as usize } }
+
+/// Route positions into a node of `rows` rows, at the narrowest width that holds every row and
+/// one more value, the width's largest, which is past every row and so a miss: a position past the
+/// rows is written as it. The base is zero, so a position reads as its offset.
+pub(crate) fn positions_ints(offs: &[usize], rows: usize) -> Ints {
+    let w = crate::flat::col::Width::of_span(rows as u64);
+    let miss = w.max();
+    // The bounds hold the miss only if some position misses, so that a reader can tell from
+    // the bounds that every position is inside.
+    fn go<W: Off>(offs: &[usize], rows: usize, miss: u64) -> (Vec<W>, bool) {
+        let mut misses = false;
+        let out = offs.iter().map(|&o| { let inside = o < rows; misses |= !inside; W::new(if inside { o as u64 } else { miss }) }).collect();
+        (out, misses)
+    }
+    let (offs, misses) = crate::flat::col::by_width!(w, W => { let (o, m) = go::<W>(offs, rows, miss); (W::wrap(o), m) });
+    let hi = if misses { miss.min(i64::MAX as u64) as i64 } else { rows.saturating_sub(1) as i64 };
+    Ints { base: 0, lo: 0, hi, offs }
+}
+
+/// A sum's offsets, each a place within its lane, in a node of `rows` rows: bounds `0 .. rows`
+/// without a pass.
+pub(crate) fn places_ints(places: &[i64], rows: usize) -> Ints {
+    let mut w = IntWriter::new(0, rows.saturating_sub(1) as i64, places.len());
+    w.extend(places);
+    w.finish()
 }

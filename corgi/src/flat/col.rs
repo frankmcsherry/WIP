@@ -4,114 +4,421 @@
 //! buffer as a read-only [`Lane`]. An op that would write to a lane in place writes
 //! a new column instead.
 //!
-//! An integer column is stored as `i64`, as `u8`, or as a constant. The ways to read one, by how much of
-//! it a kernel reads:
-//! - `with_int_slice!`: every element, as a slice at the column's own storage, in a loop
-//!   compiled per storage (a constant column is written out first).
-//! - [`crate::with_ints!`]: elements at rows the kernel names, through a reader compiled per storage.
+//! An integer column is stored by frame of reference ([`Ints`]); a constant is width zero. A frame-of-reference
+//! column holds a base and unsigned offsets of one or eight bytes, element `i` being
+//! `base + offs[i]` (wrapping), with bounds `lo ..= hi` that hold every element. The width is the
+//! narrowest that holds the bounds' span; the base is zero where that costs no width, so bytes of
+//! text, masks, small counts, positions and row ends read as their offsets ([`plan`]). The ways to
+//! read one, by how much of it a kernel reads:
+//! - `with_int_slice!`: every element, as a slice of offsets and a function from an offset to its
+//!   integer, in a loop compiled per width.
+//! - [`crate::with_ints!`]: elements at rows the kernel names, through a reader compiled per width.
+//! - [`ColRef::decode`]: a range of elements as `i64`, into a buffer: kernels that compute in
+//!   blocks read each operand this way, one match on the storage per block.
 //! - [`ColRef::map_ints`]: every element through a function, collected.
 //! - [`ColRef::int`]: one element, matching the storage on each call.
 //! - `Heap::ints`: every element as `i64`, borrowed or widened into a copy.
+//!
+//! Integer results are written at a width planned from bounds, through an [`IntWriter`].
 //!
 //! The order kernels read order words, which cover floats too, through `with_words!`
 //! (`kernels/order.rs`).
 
 use std::sync::Arc;
 
-/// The element type of a column. This is storage, not meaning: whether a `u8` column holds
-/// bytes of text or small integers is for the layer above to say.
+/// The element type of a column: integers, or floats. Integer widths are storage inside an
+/// integer column, not kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    I64,
-    U8,
+    Int,
     F64,
 }
 
 impl Kind {
-    /// An integer storage (corgi's `Int`), of either width.
+    /// An integer storage (corgi's `Int`).
     pub fn is_int(self) -> bool { !matches!(self, Kind::F64) }
 }
+
+/// The width of a column's offsets, in bytes. Widths of two and four bytes are not yet held in
+/// memory; the wire format reserves their codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Width {
+    /// No offsets: every element is the base, a constant.
+    W0 = 0,
+    W1 = 1,
+    W8 = 8,
+}
+
+impl Width {
+    /// The largest offset the width holds.
+    pub fn max(self) -> u64 {
+        match self { Width::W0 => 0, Width::W1 => u8::MAX as u64, Width::W8 => u64::MAX }
+    }
+    pub fn bytes(self) -> usize { self as usize }
+    /// The narrowest width whose offsets hold `span`.
+    pub fn of_span(span: u64) -> Width {
+        if span == 0 { Width::W0 } else if span <= u8::MAX as u64 { Width::W1 } else { Width::W8 }
+    }
+}
+
+/// The base and width that hold integers in `lo ..= hi`: the narrowest width that holds the span,
+/// and a base of zero when the values fit that width from zero, else `lo`.
+pub fn plan(lo: i64, hi: i64) -> (i64, Width) {
+    debug_assert!(lo <= hi, "bounds out of order: {lo} > {hi}");
+    let w = Width::of_span(hi.wrapping_sub(lo) as u64);
+    let base = if lo >= 0 && hi as u64 <= w.max() { 0 } else { lo };
+    (base, w)
+}
+
+/// An unsigned offset type: `()` (width zero, a constant), `u8` or `u64`.
+pub trait Off: bytemuck::Pod + Default + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static {
+    const WIDTH: Width;
+    /// The offset as a word.
+    fn get(self) -> u64;
+    /// A word as an offset, keeping its low bits.
+    fn new(x: u64) -> Self;
+    fn wrap(v: Vec<Self>) -> Offs;
+    fn wrap_ref(s: &[Self]) -> OffsRef<'_>;
+    fn of_mut(o: &mut Offs) -> Option<&mut Vec<Self>>;
+}
+
+macro_rules! offs {
+    ($($t:ty => $V:ident, $W:ident),* $(,)?) => {$(
+        impl Off for $t {
+            const WIDTH: Width = Width::$W;
+            #[inline(always)]
+            fn get(self) -> u64 { self as u64 }
+            #[inline(always)]
+            fn new(x: u64) -> Self { x as $t }
+            fn wrap(v: Vec<Self>) -> Offs { Offs::$V(v) }
+            fn wrap_ref(s: &[Self]) -> OffsRef<'_> { OffsRef::$V(s) }
+            fn of_mut(o: &mut Offs) -> Option<&mut Vec<Self>> { if let Offs::$V(v) = o { Some(v) } else { None } }
+        }
+    )*};
+}
+offs! { u8 => U8, W1, u64 => U64, W8 }
+
+// Offsets of width zero occupy no memory: a `Vec<()>` of any length allocates nothing.
+impl Off for () {
+    const WIDTH: Width = Width::W0;
+    #[inline(always)]
+    fn get(self) -> u64 { 0 }
+    #[inline(always)]
+    fn new(_: u64) -> Self {}
+    fn wrap(v: Vec<Self>) -> Offs { Offs::U0(v) }
+    fn wrap_ref(s: &[Self]) -> OffsRef<'_> { OffsRef::U0(s) }
+    fn of_mut(o: &mut Offs) -> Option<&mut Vec<Self>> { if let Offs::U0(v) = o { Some(v) } else { None } }
+}
+
+/// `n` offsets of width zero, borrowed for any lifetime: a slice of `()` holds no memory.
+pub fn units(n: usize) -> &'static [()] { Vec::leak(vec![(); n]) }
+
+/// Offsets, owned, at one of the three widths.
+pub enum Offs {
+    U0(Vec<()>),
+    U8(Vec<u8>),
+    U64(Vec<u64>),
+}
+
+/// Offsets, borrowed.
+#[derive(Clone, Copy, Debug)]
+pub enum OffsRef<'s> {
+    U0(&'s [()]),
+    U8(&'s [u8]),
+    U64(&'s [u64]),
+}
+
+/// Bind `$s` to the offsets as a slice of their own type, and evaluate `$body`, compiled per width.
+macro_rules! with_offs {
+    ($o:expr, |$s:ident| $body:expr) => {
+        match $o {
+            $crate::flat::col::OffsRef::U0($s) => $body,
+            $crate::flat::col::OffsRef::U8($s) => $body,
+            $crate::flat::col::OffsRef::U64($s) => $body,
+        }
+    };
+}
+
+impl<'s> OffsRef<'s> {
+    pub fn len(self) -> usize { with_offs!(self, |s| s.len()) }
+    pub fn width(self) -> Width {
+        match self { OffsRef::U0(_) => Width::W0, OffsRef::U8(_) => Width::W1, OffsRef::U64(_) => Width::W8 }
+    }
+    /// Offset `i`, matching the width on each call.
+    #[inline]
+    pub fn at(self, i: usize) -> u64 { with_offs!(self, |s| s[i].get()) }
+    /// The offsets as bytes, as they lie in memory (none at width zero).
+    pub fn bytes(self) -> &'s [u8] {
+        match self { OffsRef::U0(_) => &[], o => with_offs!(o, |s| bytemuck::cast_slice(s)) }
+    }
+    fn slice(self, a: usize, z: usize) -> OffsRef<'s> {
+        match self { OffsRef::U0(s) => OffsRef::U0(&s[a..z]), OffsRef::U8(s) => OffsRef::U8(&s[a..z]), OffsRef::U64(s) => OffsRef::U64(&s[a..z]) }
+    }
+    fn to_owned(self) -> Offs { with_offs!(self, |s| Off::wrap(s.to_vec())) }
+    pub fn as_ptr(self) -> *const u8 { self.bytes().as_ptr() }
+}
+
+impl Offs {
+    pub fn view(&self) -> OffsRef<'_> {
+        match self { Offs::U0(v) => OffsRef::U0(v), Offs::U8(v) => OffsRef::U8(v), Offs::U64(v) => OffsRef::U64(v) }
+    }
+    fn truncate(&mut self, n: usize) {
+        match self { Offs::U0(v) => v.truncate(n), Offs::U8(v) => v.truncate(n), Offs::U64(v) => v.truncate(n) }
+    }
+}
+
+/// Integers by frame of reference, owned: element `i` is `base + offs[i]`, wrapping, and every
+/// element lies in `lo ..= hi`.
+pub struct Ints {
+    pub base: i64,
+    pub lo: i64,
+    pub hi: i64,
+    pub offs: Offs,
+}
+
+/// Integers by frame of reference, borrowed (see [`Ints`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IntRef<'s> {
+    pub base: i64,
+    pub lo: i64,
+    pub hi: i64,
+    pub offs: OffsRef<'s>,
+}
+
+impl<'s> IntRef<'s> {
+    pub fn len(self) -> usize { self.offs.len() }
+    /// Element `i`, matching the width on each call.
+    #[inline]
+    pub fn at(self, i: usize) -> i64 { self.base.wrapping_add(self.offs.at(i) as i64) }
+    /// `i64` words read in place: eight-byte offsets from a base of zero.
+    pub fn as_i64s(self) -> Option<&'s [i64]> {
+        match self.offs { OffsRef::U64(s) if self.base == 0 => Some(bytemuck::cast_slice(s)), _ => None }
+    }
+    /// Bytes read in place: one-byte offsets from a base of zero.
+    pub fn as_bytes(self) -> Option<&'s [u8]> {
+        match self.offs { OffsRef::U8(s) if self.base == 0 => Some(s), _ => None }
+    }
+    /// The offsets as type `W`, if they are stored so.
+    pub fn offs_as<W: Off>(self) -> Option<&'s [W]> {
+        if self.offs.width() != W::WIDTH { return None; }
+        if W::WIDTH == Width::W0 { return Some(bytemuck::cast_slice(units(self.len()))); }
+        Some(bytemuck::cast_slice(self.offs.bytes()))
+    }
+    /// Over a slice of `i64` words, as eight-byte offsets from zero (no bounds known).
+    pub fn wide(s: &'s [i64]) -> Self {
+        IntRef { base: 0, lo: i64::MIN, hi: i64::MAX, offs: OffsRef::U64(bytemuck::cast_slice(s)) }
+    }
+    /// Elements `a .. z`, with the same base and bounds.
+    pub fn slice(self, a: usize, z: usize) -> Self { IntRef { offs: self.offs.slice(a, z), ..self } }
+    pub fn to_owned(self) -> Ints { Ints { base: self.base, lo: self.lo, hi: self.hi, offs: self.offs.to_owned() } }
+    /// Whether `other` has the same base and width, so that its offsets compare and copy with these.
+    pub fn same_frame(self, other: IntRef<'_>) -> bool { self.base == other.base && self.offs.width() == other.offs.width() }
+    /// Whether the offsets order as the integers do: the bounds lie from the base to the base
+    /// plus the width's largest offset, so that no integer wraps. A frame [`plan`] chooses always
+    /// does; words borrowed as offsets from zero do when none is negative.
+    pub fn monotone(self) -> bool {
+        self.lo >= self.base && (self.hi as i128 - self.base as i128) <= self.offs.width().max() as i128
+    }
+    /// Whether two columns' offsets compare as their integers do: one frame, and monotone.
+    pub fn orders_with(self, other: IntRef<'_>) -> bool {
+        self.same_frame(other) && self.monotone() && other.monotone()
+    }
+}
+
+impl Ints {
+    pub fn view(&self) -> IntRef<'_> { IntRef { base: self.base, lo: self.lo, hi: self.hi, offs: self.offs.view() } }
+    /// `xs`, at the width their bounds need: one pass for the bounds and one to write.
+    pub fn encode(xs: &[i64]) -> Ints {
+        let (lo, hi) = bounds(xs);
+        let mut w = IntWriter::new(lo, hi, xs.len());
+        w.extend(xs);
+        w.finish()
+    }
+    /// Whether the frame holds every integer in `lo ..= hi` as an offset, none wrapping.
+    pub fn holds(&self, lo: i64, hi: i64) -> bool {
+        lo >= self.base && (hi as i128 - self.base as i128) <= self.offs.view().width().max() as i128
+    }
+    /// Whether results in `lo ..= hi` can be written over this column's offsets: eight-byte offsets
+    /// take any `i64` (wrapping past the base, so the frame may stop being monotone), and
+    /// narrower ones what the frame [`holds`](Ints::holds).
+    pub fn takes(&self, lo: i64, hi: i64) -> bool { self.offs.view().width() == Width::W8 || self.holds(lo, hi) }
+    /// Integers `a .. z` (at most [`BLOCK`]) decoded into a buffer, passed to `f`, and written back
+    /// in place: every result must be one the column [`takes`](Ints::takes), and lie in the
+    /// bounds, which the caller sets.
+    pub fn rewrite_block(&mut self, a: usize, z: usize, f: impl FnOnce(&mut [i64])) {
+        // Words from zero are the integers themselves: rewritten in place, with no copy.
+        if let (0, Offs::U64(s)) = (self.base, &mut self.offs) { return f(bytemuck::cast_slice_mut(&mut s[a..z])); }
+        fn go<W: Off>(s: &mut [W], base: i64, f: impl FnOnce(&mut [i64])) {
+            let mut buf = vec![0i64; s.len()];
+            let b = &mut buf[..];
+            for (o, x) in b.iter_mut().zip(s.iter()) { *o = base.wrapping_add(x.get() as i64); }
+            f(b);
+            for (x, &o) in s.iter_mut().zip(b.iter()) { *x = W::new(o.wrapping_sub(base) as u64); }
+        }
+        let base = self.base;
+        match &mut self.offs {
+            Offs::U0(s) => go(&mut s[a..z], base, f),
+            Offs::U8(s) => go(&mut s[a..z], base, f),
+            Offs::U64(s) => go(&mut s[a..z], base, f),
+        }
+    }
+    /// Integers held as themselves (eight-byte offsets from zero), with bounds `lo ..= hi`
+    /// (which the caller vouches for): no pass for bounds.
+    pub fn words(v: Vec<i64>, lo: i64, hi: i64) -> Ints {
+        // Collected in place: the allocation is reused.
+        let v: Vec<u64> = v.into_iter().map(|x| x as u64).collect();
+        Ints { base: 0, lo, hi, offs: Offs::U64(v) }
+    }
+    /// `n` copies of `k`: width zero, no offsets.
+    pub fn constant(k: i64, n: usize) -> Ints { Ints { base: k, lo: k, hi: k, offs: Offs::U0(vec![(); n]) } }
+    /// Bytes, as offsets from zero, with bounds `lo ..= hi` (which the caller vouches for).
+    pub fn bytes(v: Vec<u8>, lo: i64, hi: i64) -> Ints { Ints { base: 0, lo, hi, offs: Offs::U8(v) } }
+}
+
+/// The least and greatest of `xs`, `(0, 0)` when it is empty.
+pub fn bounds(xs: &[i64]) -> (i64, i64) {
+    if xs.is_empty() { return (0, 0); }
+    xs.iter().fold((i64::MAX, i64::MIN), |(l, h), &x| (l.min(x), h.max(x)))
+}
+
+/// Integers written at a width planned from bounds: every value pushed must lie in the bounds.
+pub struct IntWriter {
+    base: i64,
+    lo: i64,
+    hi: i64,
+    offs: Offs,
+    /// The offsets written so far; `offs` holds zeros past them, up to the capacity asked for.
+    len: usize,
+}
+
+impl IntWriter {
+    /// A writer for `cap` integers in `lo ..= hi`, at [`plan`]'s base and width. The offsets are
+    /// reserved, not zeroed: zeroing them was a pass over the output before it was written.
+    pub fn new(lo: i64, hi: i64, cap: usize) -> IntWriter {
+        let (base, w) = plan(lo, hi);
+        let offs = match w {
+            Width::W0 => Offs::U0(Vec::with_capacity(cap)),
+            Width::W1 => Offs::U8(Vec::with_capacity(cap)),
+            Width::W8 => Offs::U64(Vec::with_capacity(cap)),
+        };
+        IntWriter { base, lo, hi, offs, len: 0 }
+    }
+    /// Append `xs`, each written as its offset from the base: one match on the width per call.
+    pub fn extend(&mut self, xs: &[i64]) {
+        let (base, len) = (self.base, self.len);
+        debug_assert!(xs.iter().all(|&x| self.lo <= x && x <= self.hi), "a value outside the planned bounds {}..={}", self.lo, self.hi);
+        fn go<W: Off>(v: &mut Vec<W>, len: usize, base: i64, xs: &[i64]) {
+            v.truncate(len);
+            v.extend(xs.iter().map(|&x| W::new(x.wrapping_sub(base) as u64)));
+        }
+        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs), Offs::U8(v) => go(v, len, base, xs), Offs::U64(v) => go(v, len, base, xs) }
+        self.len += xs.len();
+    }
+    /// Append `f(x, y)` over pairs of `xs` and `ys`, written as offsets in the same loop that
+    /// computes them: one match on the width per call.
+    #[inline]
+    pub fn extend_zip(&mut self, xs: &[i64], ys: &[i64], f: impl Fn(i64, i64) -> i64) {
+        let (base, len, n) = (self.base, self.len, xs.len().min(ys.len()));
+        #[inline(always)]
+        fn go<W: Off>(v: &mut Vec<W>, len: usize, base: i64, xs: &[i64], ys: &[i64], f: impl Fn(i64, i64) -> i64) {
+            v.truncate(len);
+            v.extend(xs.iter().zip(ys).map(|(&x, &y)| W::new(f(x, y).wrapping_sub(base) as u64)));
+        }
+        let (xs, ys) = (&xs[..n], &ys[..n]);
+        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs, ys, f), Offs::U8(v) => go(v, len, base, xs, ys, f), Offs::U64(v) => go(v, len, base, xs, ys, f) }
+        self.len += n;
+    }
+    /// Append `f(x)` over `xs`, written as offsets in the same loop that computes them.
+    #[inline]
+    pub fn extend_map(&mut self, xs: &[i64], f: impl Fn(i64) -> i64) {
+        let (base, len) = (self.base, self.len);
+        #[inline(always)]
+        fn go<W: Off>(v: &mut Vec<W>, len: usize, base: i64, xs: &[i64], f: impl Fn(i64) -> i64) {
+            v.truncate(len);
+            v.extend(xs.iter().map(|&x| W::new(f(x).wrapping_sub(base) as u64)));
+        }
+        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs, f), Offs::U8(v) => go(v, len, base, xs, f), Offs::U64(v) => go(v, len, base, xs, f) }
+        self.len += xs.len();
+    }
+    /// Append `0 .. k` for each `k` of `ks` (nothing for `k <= 0`), and return the length after
+    /// each: one match on the width per call.
+    pub fn extend_iotas(&mut self, ks: &[i64]) -> Vec<usize> {
+        let (base, len) = (self.base, self.len);
+        fn go<W: Off>(v: &mut Vec<W>, len: usize, base: i64, ks: &[i64]) -> Vec<usize> {
+            v.truncate(len);
+            ks.iter().map(|&k| { v.extend((0..k.max(0)).map(|j| W::new(j.wrapping_sub(base) as u64))); v.len() }).collect()
+        }
+        let ends = match &mut self.offs { Offs::U0(v) => go(v, len, base, ks), Offs::U8(v) => go(v, len, base, ks), Offs::U64(v) => go(v, len, base, ks) };
+        self.len = ends.last().copied().unwrap_or(len);
+        ends
+    }
+    pub fn finish(mut self) -> Ints {
+        let len = self.len;
+        match &mut self.offs { Offs::U0(v) => v.truncate(len), Offs::U8(v) => v.truncate(len), Offs::U64(v) => v.truncate(len) }
+        Ints { base: self.base, lo: self.lo, hi: self.hi, offs: self.offs }
+    }
+}
+
+/// The number of elements a block kernel reads, decodes and writes at a time: the operands'
+/// blocks as `i64` fit in the first-level cache together.
+pub const BLOCK: usize = 1024;
+
+/// A zeroed buffer for blocks of `n` integers: at most [`BLOCK`] long, so that a short column
+/// zeroes only what it uses (a stack array of `BLOCK` zeroed 8 KiB on every call).
+pub fn block_buf(n: usize) -> Vec<i64> { vec![0; n.min(BLOCK)] }
 
 /// A lane borrowed from an input: a read-only range of its buffer, held for the life of the arena
 /// that evaluates over it.
 #[derive(Clone, Copy)]
 pub enum Lane<'a> {
-    I64(&'a [i64]),
-    U8(&'a [u8]),
+    Int(IntRef<'a>),
     F64(&'a [f64]),
 }
 
 /// Where a column's elements live.
 pub enum Store {
-    I64(Vec<i64>),
-    U8(Vec<u8>),
+    Int(Ints),
     F64(Vec<f64>),
-    /// One integer repeated, held as that integer.
-    Const(Const),
-}
-
-/// A column of `len` copies of the integer `value`, held without a buffer. Its kind is `I64`; a
-/// leaf over a byte constant names `U8` in its header (see `Heap::const_leaf`). Columns whose
-/// values follow from their position in other ways (the ends of rows of one length, a sum's
-/// offsets when every row is in one lane) are not data: the list or sum node says so itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Const {
-    pub value: i64,
-    pub len: usize,
-}
-
-impl Const {
-    pub fn new(value: i64, len: usize) -> Self { Const { value, len } }
-    /// The values in a buffer: a fill, which a zero makes a zeroed allocation.
-    pub fn to_vec(&self) -> Vec<i64> { vec![self.value; self.len] }
 }
 
 /// A column's elements, read-only, wherever they live.
 #[derive(Clone, Copy)]
 pub enum ColRef<'s> {
-    I64(&'s [i64]),
-    U8(&'s [u8]),
+    Int(IntRef<'s>),
     F64(&'s [f64]),
-    /// No slice to borrow: read it with [`ColRef::int`], or materialize it.
-    Const(Const),
 }
 
 /// A borrowed integer column for [`crate::with_ints!`].
 /// See [`crate::Field::int_reader`] and [`crate::Heap::int_reader`].
 #[derive(Clone, Copy)]
-pub struct IntReader<'a>(ColRef<'a>);
+pub struct IntReader<'a>(IntRef<'a>);
 
 // Allow Corgi kernels to pass their ColRef directly to the same macro.
 #[doc(hidden)]
 impl<'a> From<ColRef<'a>> for IntReader<'a> {
-    fn from(col: ColRef<'a>) -> Self {
-        assert!(col.kind().is_int(), "integers expected, found floats");
-        Self(col)
-    }
+    fn from(col: ColRef<'a>) -> Self { Self(col.ints_ref()) }
+}
+
+/// One projection of [`IntReader`] per offset width, for the public macro: a reader when the
+/// column has that width.
+macro_rules! width_readers {
+    ($($name:ident => $V:ident),*) => {$(
+        #[doc(hidden)]
+        pub fn $name(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
+            let OffsRef::$V(s) = self.0.offs else { return None };
+            let base = self.0.base;
+            Some(move |i: usize| base.wrapping_add(Off::get(s[i]) as i64))
+        }
+    )*};
 }
 
 impl<'a> IntReader<'a> {
     pub fn len(self) -> usize { self.0.len() }
     pub fn is_empty(self) -> bool { self.len() == 0 }
 
-    // The public macro needs these projections. Keep the storage types private.
-    #[doc(hidden)]
-    pub fn __words(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
-        let ColRef::I64(xs) = self.0 else { return None };
-        Some(move |i| xs[i])
-    }
-
-    #[doc(hidden)]
-    pub fn __bytes(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
-        let ColRef::U8(xs) = self.0 else { return None };
-        Some(move |i| i64::from(xs[i]))
-    }
-
-    #[doc(hidden)]
-    pub fn __constant(self) -> Option<impl Fn(usize) -> i64 + Copy + 'a> {
-        let ColRef::Const(f) = self.0 else { return None };
-        Some(move |i| { assert!(i < f.len, "integer index out of bounds"); f.value })
-    }
+    // The public macro needs these projections. Keep the storage types private. Each reads a
+    // slice, so an index past the column panics, at width zero too (a slice of `()`).
+    width_readers! { __w0 => U0, __w1 => U8, __w8 => U64 }
 
     // A common reader type lets the loop index sources without a storage match.
     #[doc(hidden)]
@@ -124,37 +431,12 @@ impl<'a> IntReader<'a> {
 
     pub(crate) fn into_cow(self) -> std::borrow::Cow<'a, [i64]> {
         use std::borrow::Cow;
-        match self.0 {
-            ColRef::I64(xs) => Cow::Borrowed(xs),
-            ColRef::U8(xs) => Cow::Owned(xs.iter().map(|&x| i64::from(x)).collect()),
-            ColRef::Const(f) => Cow::Owned(f.to_vec()),
-            ColRef::F64(_) => unreachable!(),
+        match self.0.as_i64s() {
+            Some(s) => Cow::Borrowed(s),
+            None => { let mut v = vec![0; self.len()]; ColRef::Int(self.0).decode(0, &mut v); Cow::Owned(v) }
         }
     }
 }
-
-/// An element type a column can hold: one line per type below, and the matches on `Kind`,
-/// `Store`, `Lane` and `ColRef` are written once, generically, through it.
-pub trait Elem: bytemuck::Pod + Default {
-    const KIND: Kind;
-    fn store(v: Vec<Self>) -> Store;
-    fn of_store_mut(s: &mut Store) -> Option<&mut [Self]>;
-    fn lane(s: &[Self]) -> Lane<'_>;
-    fn of_ref(r: ColRef<'_>) -> Option<&[Self]>;
-}
-
-macro_rules! elems {
-    ($($t:ty => $V:ident),* $(,)?) => {$(
-        impl Elem for $t {
-            const KIND: Kind = Kind::$V;
-            fn store(v: Vec<Self>) -> Store { Store::$V(v) }
-            fn of_store_mut(s: &mut Store) -> Option<&mut [Self]> { if let Store::$V(v) = s { Some(v) } else { None } }
-            fn lane(s: &[Self]) -> Lane<'_> { Lane::$V(s) }
-            fn of_ref(r: ColRef<'_>) -> Option<&[Self]> { if let ColRef::$V(s) = r { Some(s) } else { None } }
-        }
-    )*};
-}
-elems! { i64 => I64, u8 => U8, f64 => F64 }
 
 /// Dispatch on storage once per invocation. Put the loop inside the macro.
 /// For one [`IntReader`](crate::IntReader), `read(row)` returns an `i64` without allocating.
@@ -185,122 +467,159 @@ elems! { i64 => I64, u8 => U8, f64 => F64 }
 #[macro_export]
 macro_rules! with_ints {
     ($col:expr, |$read:ident| $body:expr) => {{
-        // Keep the original type for the constant read. Public IntReader checks
-        // the index. Internal ColRef callers have established bounds already.
-        let source = $col;
-        let col = $crate::IntReader::from(source);
-        if let ::core::option::Option::Some($read) = col.__words() { $body }
-        else if let ::core::option::Option::Some($read) = col.__bytes() { $body }
-        else if let ::core::option::Option::Some($read) = source.__constant() { $body }
+        let col = $crate::IntReader::from($col);
+        if let ::core::option::Option::Some($read) = col.__w0() { $body }
+        else if let ::core::option::Option::Some($read) = col.__w1() { $body }
+        else if let ::core::option::Option::Some($read) = col.__w8() { $body }
         else { ::core::unreachable!() }
     }};
     ($cols:expr, |$read:ident| $body:expr, else $mixed:expr) => {{
         let cols: &[$crate::IntReader<'_>] = $cols;
-        if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__words) { $body }
-        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__bytes) { $body }
-        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__constant) { $body }
+        if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__w0) { $body }
+        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__w1) { $body }
+        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__w8) { $body }
         else { $mixed }
     }};
 }
 
-/// Bind `$xs` to an integer column as a slice at its own storage (`&[i64]` or `&[u8]`; a constant
-/// column is written out), and evaluate `$body`, which reads elements through `i64::from`: the
-/// storage is matched once, and the body's loop is compiled per storage, with no widening copy.
+/// Bind `$xs` to an integer column's offsets as a slice of their own type, and `$v` to the
+/// function from an offset to its integer, and evaluate `$body`, which reads elements as
+/// `$v(x)`: the storage is matched once, and the body's loop is compiled per width, with no
+/// widening copy.
 macro_rules! with_int_slice {
-    ($c:expr, |$xs:ident| $body:expr) => {
-        match $c {
-            $crate::flat::col::ColRef::I64($xs) => $body,
-            $crate::flat::col::ColRef::U8($xs) => $body,
-            $crate::flat::col::ColRef::Const(a) => { let v = a.to_vec(); let $xs = &v[..]; $body }
-            $crate::flat::col::ColRef::F64(_) => panic!("integers expected, found floats"),
+    ($c:expr, |$xs:ident, $v:ident| $body:expr) => {{
+        let r = $crate::flat::col::ColRef::ints_ref($c);
+        let base = r.base;
+        match r.offs {
+            $crate::flat::col::OffsRef::U0($xs) => { let $v = move |_: ()| base; $body }
+            $crate::flat::col::OffsRef::U8($xs) => { let $v = move |x: u8| base.wrapping_add(x as i64); $body }
+            $crate::flat::col::OffsRef::U64($xs) => { let $v = move |x: u64| base.wrapping_add(x as i64); $body }
+        }
+    }};
+}
+
+/// Run `$body` with `$W` bound to the offset type of width `$w`.
+macro_rules! by_width {
+    ($w:expr, $W:ident => $body:expr) => {
+        match $w {
+            $crate::flat::col::Width::W0 => { type $W = (); $body }
+            $crate::flat::col::Width::W1 => { type $W = u8; $body }
+            $crate::flat::col::Width::W8 => { type $W = u64; $body }
         }
     };
 }
 
-/// Run `$body` with `$T` bound to the element type that `$kind` names.
-macro_rules! by_kind {
-    ($kind:expr, $T:ident => $body:expr) => {
-        match $kind {
-            $crate::flat::col::Kind::I64 => { type $T = i64; $body }
-            $crate::flat::col::Kind::U8 => { type $T = u8; $body }
-            $crate::flat::col::Kind::F64 => { type $T = f64; $body }
-        }
-    };
-}
-
-pub(crate) use {by_kind, with_int_slice, with_ints};
+pub(crate) use {by_width, with_int_slice, with_ints, with_offs};
 
 impl<'a> Lane<'a> {
     /// Keep the first `n` elements.
     pub fn truncate(&mut self, n: usize) {
         match self {
-            Lane::I64(s) => *s = &s[..n],
-            Lane::U8(s) => *s = &s[..n],
+            Lane::Int(r) => *r = r.slice(0, n),
             Lane::F64(s) => *s = &s[..n],
         }
     }
-    pub fn kind(&self) -> Kind { match self { Lane::I64(_) => Kind::I64, Lane::U8(_) => Kind::U8, Lane::F64(_) => Kind::F64 } }
+    pub fn kind(&self) -> Kind { match self { Lane::Int(_) => Kind::Int, Lane::F64(_) => Kind::F64 } }
     pub fn len(&self) -> usize { self.view().len() }
     pub fn view(&self) -> ColRef<'a> {
-        match self { Lane::I64(s) => ColRef::I64(s), Lane::U8(s) => ColRef::U8(s), Lane::F64(s) => ColRef::F64(s) }
+        match self { Lane::Int(r) => ColRef::Int(*r), Lane::F64(s) => ColRef::F64(s) }
     }
 }
 
 impl<'s> ColRef<'s> {
-    // Kernels establish bounds before reading. Check their invariant in debug builds.
-    pub(crate) fn __constant(self) -> Option<impl Fn(usize) -> i64 + Copy> {
-        let ColRef::Const(f) = self else { return None };
-        Some(move |i| { debug_assert!(i < f.len); f.value })
+    pub fn f64s(self) -> &'s [f64] {
+        if let ColRef::F64(s) = self { s } else { panic!("floats expected") }
     }
-
-    /// The elements, as type `T`; panics if the column holds another type, or is a constant.
-    pub fn get<T: Elem>(self) -> &'s [T] { T::of_ref(self).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND)) }
-    pub fn i64s(self) -> &'s [i64] { self.get() }
+    /// The frame-of-reference view of an integer column; panics on floats.
+    pub fn ints_ref(self) -> IntRef<'s> {
+        if let ColRef::Int(r) = self { r } else { panic!("integers expected, found floats") }
+    }
     pub fn kind(self) -> Kind {
-        match self { ColRef::I64(_) | ColRef::Const(_) => Kind::I64, ColRef::U8(_) => Kind::U8, ColRef::F64(_) => Kind::F64 }
+        match self { ColRef::Int(_) => Kind::Int, ColRef::F64(_) => Kind::F64 }
     }
     pub fn len(self) -> usize {
-        match self { ColRef::I64(s) => s.len(), ColRef::U8(s) => s.len(), ColRef::F64(s) => s.len(), ColRef::Const(f) => f.len }
+        match self { ColRef::Int(r) => r.len(), ColRef::F64(s) => s.len() }
     }
     /// Integer `i`, from any integer storage.
     #[inline]
     pub fn int(self, i: usize) -> i64 {
-        match self { ColRef::I64(s) => s[i], ColRef::U8(s) => s[i] as i64, ColRef::Const(f) => { debug_assert!(i < f.len); f.value }, ColRef::F64(_) => panic!("integers expected, found floats") }
+        match self { ColRef::Int(r) => r.at(i), ColRef::F64(_) => panic!("integers expected, found floats") }
+    }
+    /// Bounds that hold every integer of the column.
+    pub fn int_bounds(self) -> (i64, i64) {
+        match self { ColRef::Int(r) => (r.lo, r.hi), ColRef::F64(_) => panic!("integers expected, found floats") }
+    }
+    /// Integers `a .. a + buf.len()` as `i64`: borrowed in place when they are words from zero,
+    /// and otherwise decoded into `buf`.
+    #[inline]
+    pub fn block<'b>(self, a: usize, buf: &'b mut [i64]) -> &'b [i64] where 's: 'b {
+        if let ColRef::Int(r) = self { if let Some(s) = r.as_i64s() { return &s[a..a + buf.len()]; } }
+        self.decode(a, buf);
+        buf
+    }
+    /// Integers `a .. a + out.len()`, as `i64`, into `out`: one match on the storage per call.
+    #[inline]
+    pub fn decode(self, a: usize, out: &mut [i64]) {
+        fn go<W: Off>(s: &[W], base: i64, out: &mut [i64]) { for (o, &x) in out.iter_mut().zip(s) { *o = base.wrapping_add(x.get() as i64); } }
+        let z = a + out.len();
+        match self {
+            ColRef::Int(r) => with_offs!(r.offs, |s| go(&s[a..z], r.base, out)),
+            ColRef::F64(_) => panic!("integers expected, found floats"),
+        }
     }
     /// Repeat entry zero without retaining a reference to this column.
     pub(crate) fn repeat_first(self, rows: usize) -> ColData {
         match self {
             ColRef::F64(xs) => ColData::f64(vec![xs[0]; rows]),
-            _ => ColData::constant(Const::new(self.int(0), rows)),
+            _ => ColData::constant(self.int(0), rows),
         }
     }
     /// The integers, each through `f`, collected: one match on the storage, not one per element.
     pub fn map_ints<R>(self, f: impl Fn(i64) -> R) -> Vec<R> {
+        with_int_slice!(self, |xs, v| xs.iter().map(|&x| f(v(x))).collect())
+    }
+    /// The integer every element is, for a column held at width zero.
+    pub fn constant(self) -> Option<i64> {
         match self {
-            ColRef::I64(s) => s.iter().map(|&x| f(x)).collect(),
-            ColRef::U8(s) => s.iter().map(|&x| f(x as i64)).collect(),
-            ColRef::Const(a) => (0..a.len).map(|_| f(a.value)).collect(),
-            ColRef::F64(_) => panic!("integers expected, found floats"),
+            ColRef::Int(r) if r.offs.width() == Width::W0 => Some(r.base),
+            _ => None,
         }
     }
-    pub fn constant(self) -> Option<Const> { if let ColRef::Const(f) = self { Some(f) } else { None } }
     /// The first `n` elements, as an owned column (a constant stays a constant).
     pub fn prefix(self, n: usize) -> ColData {
         match self {
-            ColRef::Const(f) => ColData::constant(Const { len: n, ..f }),
-            _ => by_kind!(self.kind(), T => ColData::new(self.get::<T>()[..n].to_vec())),
+            ColRef::Int(r) => ColData::ints(r.slice(0, n).to_owned()),
+            ColRef::F64(s) => ColData::f64(s[..n].to_vec()),
         }
     }
 }
 
-/// Borrow a lane of `len` elements from aligned words. The read-only
-/// lanes may overlap. Word alignment suffices for each bytemuck cast.
-pub(crate) fn parcel_lane(buf: &[i64], kind: Kind, len: usize) -> Lane<'_> {
-    by_kind!(kind, T => {
-        let elems: &[T] = bytemuck::cast_slice(buf);
-        assert!(len <= elems.len(), "parcel: lane length does not fit its words");
-        T::lane(&elems[..len])
-    })
+/// Borrow a lane of `len` elements from aligned words: floats, or integer offsets of width `w`
+/// from `base`. The read-only lanes may overlap. Word alignment suffices for each bytemuck cast.
+pub(crate) fn parcel_lane(buf: &[i64], kind: Kind, base: i64, w: Width, len: usize) -> Lane<'_> {
+    match kind {
+        Kind::F64 => {
+            let elems: &[f64] = bytemuck::cast_slice(buf);
+            assert!(len <= elems.len(), "parcel: lane length does not fit its words");
+            Lane::F64(&elems[..len])
+        }
+        // Width zero has no words: the constant is the base.
+        Kind::Int if w == Width::W0 => Lane::Int(IntRef { base, lo: base, hi: base, offs: OffsRef::U0(units(len)) }),
+        Kind::Int => by_width!(w, W => {
+            let elems: &[W] = bytemuck::cast_slice(buf);
+            assert!(len <= elems.len(), "parcel: lane length does not fit its words");
+            let (lo, hi) = loose(base, w);
+            Lane::Int(IntRef { base, lo, hi, offs: W::wrap_ref(&elems[..len]) })
+        }),
+    }
+}
+
+/// The bounds a base and width allow, when nothing more is known: `base ..= base + max`, clipped
+/// to the integers.
+pub fn loose(base: i64, w: Width) -> (i64, i64) {
+    // Offsets that can carry an integer past `i64::MAX` wrap, and then bound nothing narrower.
+    let hi = base as i128 + w.max() as i128;
+    if hi > i64::MAX as i128 { (i64::MIN, i64::MAX) } else { (base, hi as i64) }
 }
 
 
@@ -313,16 +632,23 @@ pub struct ColData {
 pub type Col = Arc<ColData>;
 
 impl ColData {
-    pub fn new<T: Elem>(v: Vec<T>) -> Self { ColData { store: T::store(v) } }
-    pub fn i64(v: Vec<i64>) -> Self { Self::new(v) }
-    pub fn u8(v: Vec<u8>) -> Self { Self::new(v) }
-    pub fn f64(v: Vec<f64>) -> Self { Self::new(v) }
-    pub fn constant(f: Const) -> Self { ColData { store: Store::Const(f) } }
+    pub fn ints(i: Ints) -> Self { ColData { store: Store::Int(i) } }
+    /// Integers from `i64` words, at the width their bounds need (a pass for the bounds).
+    pub fn i64(v: Vec<i64>) -> Self { Self::ints(Ints::encode(&v)) }
+    /// Integers from bytes, as offsets from zero (a pass for the bounds).
+    pub fn u8(v: Vec<u8>) -> Self {
+        let (lo, hi) = if v.is_empty() { (0, 0) } else { v.iter().fold((u8::MAX, 0), |(l, h), &x| (l.min(x), h.max(x))) };
+        Self::ints(Ints::bytes(v, lo as i64, hi as i64))
+    }
+    /// A mask: bytes 0 and 1.
+    pub fn mask(v: Vec<u8>) -> Self { Self::ints(Ints::bytes(v, 0, 1)) }
+    pub fn f64(v: Vec<f64>) -> Self { ColData { store: Store::F64(v) } }
+    /// `n` copies of `k`, at width zero.
+    pub fn constant(k: i64, n: usize) -> Self { Self::ints(Ints::constant(k, n)) }
 
     pub fn view(&self) -> ColRef<'_> {
         match &self.store {
-            Store::I64(v) => ColRef::I64(v), Store::U8(v) => ColRef::U8(v), Store::F64(v) => ColRef::F64(v),
-            Store::Const(f) => ColRef::Const(*f),
+            Store::Int(i) => ColRef::Int(i.view()), Store::F64(v) => ColRef::F64(v),
         }
     }
     pub fn kind(&self) -> Kind { self.view().kind() }
@@ -331,20 +657,26 @@ impl ColData {
     /// Keep the first `n` elements.
     pub fn truncate(&mut self, n: usize) {
         match &mut self.store {
-            Store::I64(v) => v.truncate(n), Store::U8(v) => v.truncate(n), Store::F64(v) => v.truncate(n),
-            Store::Const(f) => f.len = f.len.min(n),
+            Store::Int(i) => i.offs.truncate(n), Store::F64(v) => v.truncate(n),
         }
     }
 
-    /// The elements, writable. The caller has `&mut`, so it holds the only reference.
-    pub fn get_mut<T: Elem>(&mut self) -> &mut [T] {
-        T::of_store_mut(&mut self.store).unwrap_or_else(|| panic!("column is not a slice of {:?}", T::KIND))
+    /// Floats, writable. The caller has `&mut`, so it holds the only reference.
+    pub fn f64s_mut(&mut self) -> Option<&mut [f64]> {
+        if let Store::F64(v) = &mut self.store { Some(v) } else { None }
+    }
+    /// Integers by frame of reference, writable.
+    pub fn ints_mut(&mut self) -> Option<&mut Ints> {
+        if let Store::Int(i) = &mut self.store { Some(i) } else { None }
     }
 }
 
 impl std::fmt::Debug for ColData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Col({:?}, {} rows)", self.kind(), self.len())
+        match self.view() {
+            ColRef::Int(r) => write!(f, "Col(Int {:?} from {}, {} rows)", r.offs.width(), r.base, self.len()),
+            _ => write!(f, "Col({:?}, {} rows)", self.kind(), self.len()),
+        }
     }
 }
 

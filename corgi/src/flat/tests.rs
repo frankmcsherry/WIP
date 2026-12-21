@@ -1,11 +1,11 @@
 use crate::columns as col;
-use crate::flat::col::{parcel_lane, ColData, Kind};
+use crate::flat::col::{parcel_lane, ColData, Kind, Width};
 use crate::flat::heap::{BoundsIn, Heap, TagsIn, V};
 use crate::Shape;
 use std::sync::Arc;
 
 /// Test inputs: integers `a + b * i` for `i < len`, a constant when `b = 0`. Corgi holds a
-/// constant as one, and any other such column written out: a step is not a storage.
+/// constant at width zero, and any other such column written out: a step is not a storage.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Affine { pub a: i64, pub b: i64, pub len: usize }
 
@@ -16,18 +16,19 @@ impl Affine {
 }
 
 impl Heap<'_> {
-    /// A leaf of the integers `f` names, of `kind`: a constant leaf, or the values written out.
-    pub(crate) fn affine_leaf(&mut self, f: Affine, kind: Kind) -> V {
-        if f.b == 0 { return self.const_leaf(f.a, f.len, kind); }
-        assert_eq!(kind, Kind::I64, "a byte leaf with a step");
+    /// A leaf of the integers `f` names: a constant at width zero, else written out.
+    pub(crate) fn affine_leaf(&mut self, f: Affine) -> V {
+        if f.b == 0 { return self.leaf(ColData::constant(f.a, f.len)); }
         self.leaf(ColData::i64((0..f.len).map(|i| f.at(i)).collect()))
     }
 }
 
 /// `v + k` on an `i64` leaf, and whether it was written in place.
 fn add_scalar(h: &mut Heap<'_>, v: V, k: i64) -> (V, bool) {
-    let wrote = h.leaf_i64s_mut(&v).is_some();
-    (h.map_i64(v, |x| x + k), wrote)
+    let id = v.id();
+    let out = h.map_ints(v, |x| x + k);
+    let wrote = out.id() == id;
+    (out, wrote)
 }
 
 fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
@@ -143,7 +144,7 @@ fn fields_of_a_route_share_its_positions_and_leaves_are_copied() {
     let f1 = h.field(g1, 1);
     let (_, pos1) = h.peek(&f1).expect("a product field stays a route");
     assert_eq!(pos1, positions, "the field's route shares the positions");
-    assert_eq!(h.show_row(&f1, 0), "([b122, b122, b122], [b113])");
+    assert_eq!(h.show_row(&f1, 0), "([122, 122, 122], [113])");
 }
 
 #[test]
@@ -196,15 +197,15 @@ fn resolving_a_route_copies_leaf_fields_at_positions_of_any_storage() {
         let i = ints(h, &[10, 20, 30, 40]);
         let b = h.leaf(ColData::u8(vec![1, 2, 3, 4]));
         let f = h.leaf(ColData::f64(vec![1.5, -0.0, f64::NAN, 2.5]));
-        let a = h.affine_leaf(Affine { a: 5, b: 3, len: 4 }, Kind::I64);
-        let k = h.affine_leaf(Affine::constant(7, 4), Kind::I64);
+        let a = h.affine_leaf(Affine { a: 5, b: 3, len: 4 });
+        let k = h.affine_leaf(Affine::constant(7, 4));
         h.prod([i, b, f, a, k])
     }
     // Positions as `i64`s with misses, as bytes, and affine.
     let cases: [(fn(&mut Heap) -> V, Vec<usize>); 3] = [
         (|h| ints(h, &[3, -1, 0, 9, 2]), vec![3, 99, 0, 99, 2]),
         (|h| h.leaf(ColData::u8(vec![3, 0, 2])), vec![3, 0, 2]),
-        (|h| h.affine_leaf(Affine::iota(4), Kind::I64), vec![0, 1, 2, 3]),
+        (|h| h.affine_leaf(Affine::iota(4)), vec![0, 1, 2, 3]),
     ];
     for (positions, offs) in cases {
         let mut h = Heap::new();
@@ -224,7 +225,7 @@ fn floats_gather_from_a_borrowed_lane() {
     let mut words = vec![0i64; 3];
     bytemuck::cast_slice_mut::<i64, f64>(&mut words).copy_from_slice(&[1.5, -0.0, f64::NAN]);
     let mut h = Heap::new();
-    let f = h.leaf(parcel_lane(&words, Kind::F64, 3));
+    let f = h.leaf(parcel_lane(&words, Kind::F64, 0, Width::W8, 3));
     let g = h.gather(&[&f], &[0; 4], &[2, 0, 1, 7]);
     assert_eq!(h.plain(&g), crate::flat::inspect::Plain::Floats(vec![f64::NAN.to_bits(), 1.5f64.to_bits(), (-0.0f64).to_bits(), 0.0f64.to_bits()]));
 }
@@ -290,8 +291,8 @@ fn weave_inverts_unweave() {
     let l = h.list(BoundsIn::Ends(ColData::i64(vec![3, 4]).into()), s);
     let before = (h.show_row(&l, 0), h.show_row(&l, 1));
     let u = h.apply_shape(&ShapeOp::Unweave, l);
-    assert_eq!(h.show_row(&u, 0), "([b1, b0, b0], [1, 2], [7])");
-    assert_eq!(h.show_row(&u, 1), "([b1], [], [8])");
+    assert_eq!(h.show_row(&u, 0), "([1, 0, 0], [1, 2], [7])");
+    assert_eq!(h.show_row(&u, 1), "([1], [], [8])");
     let w = h.apply_shape(&ShapeOp::Weave, u);
     assert_eq!((h.show_row(&w, 0), h.show_row(&w, 1)), before);
 }
@@ -309,7 +310,7 @@ fn an_empty_list_constant_keeps_its_element_shape() {
     let x = b.add(crate::Op::Lit(literal), vec![input]);
     let anchor = h.unit(1);
     let c = h.eval(&b.finish(x), anchor).unwrap();
-    assert_eq!(h.sh(&c).elem().unwrap().elem().unwrap().leaf(), Some(Kind::U8));
+    assert_eq!(h.sh(&c).elem().unwrap().elem().unwrap().leaf(), Some(Kind::Int));
     assert_eq!(h.plain(&c), Plain::List(vec![0], Box::new(Plain::List(vec![], Box::new(Plain::Ints(vec![]))))));
 }
 
@@ -374,7 +375,7 @@ fn empty_values_have_zero_rows_and_gather() {
     assert_eq!(h.rows(&e), 0);
     assert_eq!(h.headers(), 8);
     assert_eq!(h.shape(&e), shape);
-    assert_eq!(h.sh(&e).lane(2).elem().unwrap().leaf(), Some(Kind::I64));
+    assert_eq!(h.sh(&e).lane(2).elem().unwrap().leaf(), Some(Kind::Int));
     let g = h.gather(&[&e], &[], &[]);
     assert_eq!(h.rows(&g), 0);
 }
@@ -388,9 +389,9 @@ fn lanes_hydrate_a_value_without_copying() {
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words[6..8]);
     bytes[..11].copy_from_slice(b"helloworld!");
     let ptr = words.as_ptr();
-    let ints_l = parcel_lane(&words[..3], Kind::I64, 3);
-    let ends_l = parcel_lane(&words[3..6], Kind::I64, 3);
-    let bytes_l = parcel_lane(&words[6..], Kind::U8, 11);
+    let ints_l = parcel_lane(&words[..3], Kind::Int, 0, Width::W8, 3);
+    let ends_l = parcel_lane(&words[3..6], Kind::Int, 0, Width::W8, 3);
+    let bytes_l = parcel_lane(&words[6..], Kind::Int, 0, Width::W1, 11);
     let mut h = Heap::new();
     let n = h.leaf(ints_l);
     let b = h.leaf(bytes_l);
@@ -400,9 +401,9 @@ fn lanes_hydrate_a_value_without_copying() {
     let f = h.field(x, 0);
     assert_eq!(h.ints(&f).as_ptr(), ptr, "the leaf reads the input buffer itself");
     h.release(f);
-    assert_eq!(h.show_row(&v, 0), "(10, [b104, b101, b108, b108, b111])");
+    assert_eq!(h.show_row(&v, 0), "(10, [104, 101, 108, 108, 111])");
     assert_eq!(h.show_row(&v, 1), "(20, [])");
-    assert_eq!(h.show_row(&v, 2), "(30, [b119, b111, b114, b108, b100, b33])");
+    assert_eq!(h.show_row(&v, 2), "(30, [119, 111, 114, 108, 100, 33])");
 }
 
 #[test]
@@ -410,8 +411,8 @@ fn a_borrowed_lane_is_never_written() {
     let words = vec![1i64, 2, 3, 4];
     {
         // Lanes are read-only, and may share words.
-        let a = parcel_lane(&words[..2], Kind::I64, 2);
-        let b = parcel_lane(&words[1..], Kind::I64, 3);
+        let a = parcel_lane(&words[..2], Kind::Int, 0, Width::W8, 2);
+        let b = parcel_lane(&words[1..], Kind::Int, 0, Width::W8, 3);
         let mut h = Heap::new();
         let a = h.leaf(a);
         let b = h.leaf(b);
@@ -563,8 +564,8 @@ mod eval_tests {
             let y = copy.import(&mut b);
             assert_eq!(a.plain(&x), b.plain(&y), "{v:?}");
         }
-        // The leaf is the corgi column itself.
-        let v = col::ints(vec![5, 6, 7]);
+        // The leaf is the corgi column itself (values that need words, which borrow as `i64`).
+        let v = col::ints(vec![5, 6, 1 << 40]);
         let std::borrow::Cow::Borrowed(xs) = v.root().ints() else { panic!("expected a borrowed lane") };
         let ptr = xs.as_ptr();
         let mut h = Heap::new();
@@ -578,7 +579,7 @@ mod eval_tests {
         let mut h = Heap::new();
         let e = h.leaf(ColData::i64(vec![3, 1, 2, 2, 2, 2]));
         let v = h.list(BoundsIn::Ends(ColData::u8(vec![2, 4, 6]).into()), e);
-        let (perm, _) = h.sort_rows(&v, crate::flat::heap::Ends::Col(&[3]));
+        let (perm, _) = h.sort_rows(&v, crate::flat::heap::Ends::wide(&[3]));
         assert_eq!(perm, vec![1, 2, 0]);
         let s = h.gather(&[&v], &[0, 0, 0], &perm);
         assert_eq!(h.group_bounds(&s), vec![2, 3]);
@@ -602,6 +603,22 @@ mod eval_tests {
         h.list(BoundsIn::Ends(ColData::i64(ends).into()), e)
     }
 
+    /// A route's positions take the width the base's rows need, with room for the miss: one byte
+    /// for a base of three rows, however many rows the route has.
+    #[test]
+    fn route_positions_are_narrow() {
+        let mut h = Heap::new();
+        let base = list(&mut h, &[&[1, 2, 3], &[], &[10, 20]]);
+        let at: Vec<usize> = (0..10_000).map(|i| if i % 7 == 0 { usize::MAX } else { i % 3 }).collect();
+        let routed = h.gather_rows(&base, &at);
+        let crate::flat::heap::NodeKind::Select { positions, .. } = h.header(&routed).kind else { panic!("the list is a route") };
+        let crate::flat::col::ColRef::Int(r) = h.positions(positions) else { panic!("positions are a column") };
+        assert_eq!((r.base, r.offs.width()), (0, crate::flat::col::Width::W1));
+        assert_eq!(r.len(), 10_000);
+        h.release(routed);
+        h.release(base);
+    }
+
     /// `input map (x -> ((x, 3) mul, 1) add)`
     fn map_affine() -> Graph<NumOp> {
         let mut body = Builder::<NumOp>::default();
@@ -619,11 +636,13 @@ mod eval_tests {
     fn map_writes_a_unique_list_in_place() {
         let mut h = Heap::new();
         let v = list(&mut h, &[&[1, 2], &[], &[3]]);
-        let before = { let s = h.share(&v); let e = h.elems(s); let p = h.ints(&e).as_ptr(); h.release(e); p };
+        // The elements' offsets, where they are (`ints` would read narrow offsets as a copy).
+        let offs = |h: &Heap, e: &V| match h.int_col(e) { crate::flat::col::ColRef::Int(r) => r.offs.as_ptr(), _ => panic!("a frame") };
+        let before = { let s = h.share(&v); let e = h.elems(s); let p = offs(&h, &e); h.release(e); p };
         let out = h.eval(&map_affine(), v).unwrap();
         assert_eq!(h.plain(&out), Plain::List(vec![2, 2, 3], Box::new(Plain::Ints(vec![4, 7, 10]))));
         let e = h.elems(out);
-        assert_eq!(h.ints(&e).as_ptr(), before, "the elements were written where they were");
+        assert_eq!(offs(&h, &e), before, "the elements were written where they were");
     }
 
     #[test]
@@ -944,7 +963,7 @@ mod sort_random {
             let (n, k) = (1 + r.below(30) as usize, 1 + r.below(10) as usize);
             let mut h = Heap::new();
             let hay = value(&mut h, &mut r, &sh, n);
-            let (perm, _) = h.sort_rows(&hay, Ends::Col(&[n as i64]));
+            let (perm, _) = h.sort_rows(&hay, Ends::wide(&[n as i64]));
             let sorted = h.gather(&[&hay], &vec![0; n], &perm);
             let picks: Vec<usize> = (0..k).map(|_| r.below(n as u64) as usize).collect();
             let fresh = value(&mut h, &mut r, &sh, k);
@@ -975,7 +994,7 @@ mod sort_random {
             let sh = shape(&mut r, 3);
             let (n, m) = (r.below(40) as usize, r.below(40) as usize);
             let mut h = Heap::new();
-            let sorted = |h: &mut Heap, v: V, n: usize| { let (perm, _) = h.sort_rows(&v, Ends::Col(&[n as i64])); h.gather(&[&v], &vec![0; n], &perm) };
+            let sorted = |h: &mut Heap, v: V, n: usize| { let (perm, _) = h.sort_rows(&v, Ends::wide(&[n as i64])); h.gather(&[&v], &vec![0; n], &perm) };
             let x = value(&mut h, &mut r, &sh, n);
             let fresh = value(&mut h, &mut r, &sh, m);
             // The second side: some rows of the first, some fresh.
@@ -1093,7 +1112,7 @@ mod sort_random {
             let mut side = |h: &mut Heap| {
                 let n = rng.below(75) as usize;
                 let v = value(h, &mut rng, &sh, n);
-                let (perm, _) = h.sort_rows(&v, Ends::Col(&[n as i64]));
+                let (perm, _) = h.sort_rows(&v, Ends::wide(&[n as i64]));
                 h.gather_rows(&v, &perm)
             };
             let (x, y) = (side(&mut h), side(&mut h));
@@ -1154,7 +1173,7 @@ mod sort_random {
                 let k = if n == 0 { 0 } else { r.below(n as u64 + 1) as usize };
                 let picks: Vec<usize> = (0..k).map(|_| r.below(n as u64) as usize).collect();
                 let v = h.gather_rows(pool, &picks);
-                let (perm, _) = h.sort_rows(&v, Ends::Col(&[k as i64]));
+                let (perm, _) = h.sort_rows(&v, Ends::wide(&[k as i64]));
                 let sorted = h.gather_rows(&v, &perm);
                 if case % 2 == 0 { h.flat_all(&sorted); }
                 sorted
@@ -1212,7 +1231,7 @@ mod sort_random {
                     let k = r.below(50) as usize;
                     let picks: Vec<usize> = (0..k).map(|_| r.below(p as u64) as usize).collect();
                     let v = h.gather_rows(&pool, &picks);
-                    let (perm, starts) = h.sort_rows(&v, Ends::Col(&[k as i64]));
+                    let (perm, starts) = h.sort_rows(&v, Ends::wide(&[k as i64]));
                     let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
                     h.gather_copy(&[&v], &vec![0; unique.len()], &unique)
                 };
@@ -1256,7 +1275,7 @@ mod sort_random {
                 let last: Vec<u8> = (0..n).map(|_| r.below(200) as u8).collect();
                 let f5 = h.leaf(if wide { ColData::i64(last.iter().map(|&x| x as i64).collect()) } else { ColData::u8(last) });
                 let v = h.prod([f0, f1, f2, f3, f4, f5]);
-                let (perm, starts) = h.sort_rows(&v, Ends::Col(&[n as i64]));
+                let (perm, starts) = h.sort_rows(&v, Ends::wide(&[n as i64]));
                 let unique: Vec<_> = perm.iter().zip(starts).filter_map(|(&i, s)| s.then_some(i)).collect();
                 let rows = h.gather_copy(&[&v], &vec![0; unique.len()], &unique);
                 (rows, first)
@@ -1274,13 +1293,12 @@ mod sort_random {
     /// `corgi-merge-tests.rs`).
     #[test]
     fn survey_and_gather_across_storages() {
-        use crate::flat::col::Kind;
         use crate::flat::tests::Affine;
         use crate::flat::heap::BoundsIn;
         let n = 300;
         let mut h = Heap::new();
         let a = {
-            let f0 = h.affine_leaf(Affine { a: 0, b: 2, len: n }, Kind::I64);
+            let f0 = h.affine_leaf(Affine { a: 0, b: 2, len: n });
             let f1 = h.leaf(ColData::u8((0..n).map(|i| (i % 3) as u8).collect()));
             let e = h.leaf(ColData::u8((0..2 * n).map(|i| (i % 5) as u8).collect()));
             let f2 = h.list(BoundsIn::Stride { k: 2, rows: n }, e);
@@ -1374,7 +1392,7 @@ mod sort_random {
     fn check_sort(h: &mut Heap, r: &mut Rng, v: &V, n: usize, case: usize, sh: &Sh) {
         let mut ends: Vec<i64> = (1..n).filter(|_| r.below(8) == 0).map(|i| i as i64).collect();
         ends.push(n as i64);
-        let (perm, starts) = h.sort_rows(v, Ends::Col(&ends));
+        let (perm, starts) = h.sort_rows(v, Ends::wide(&ends));
         let mut sorted = perm.clone();
         sorted.sort();
         assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "case {case} {sh:?}: a permutation");
@@ -1391,13 +1409,13 @@ mod sort_random {
             assert_eq!(starts[q], boundary || signs[q - 1] != 0, "case {case} {sh:?}: run start at {q}");
         }
         // The rows the sort emits are the rows at the sorted positions.
-        let (perm2, _, sorted) = h.sort_within(v.id(), &Ends::Col(&ends), true);
+        let (perm2, _, sorted) = h.sort_within(v.id(), &Ends::wide(&ends), true);
         assert_eq!(perm2, perm, "case {case}: the same order with and without emitting");
         let sorted = sorted.unwrap();
         let gathered = h.gather_copy(&[v], &vec![0; n], &perm);
         assert_eq!(h.plain(&sorted), h.plain(&gathered), "case {case} {sh:?}: emitted rows");
         // Read dense ranks from the public sort's run starts over a single segment.
-        let (order, starts) = h.sort_rows(v, Ends::Col(&[n as i64]));
+        let (order, starts) = h.sort_rows(v, Ends::wide(&[n as i64]));
         let mut ranks = vec![0; n];
         let mut rank = 0;
         for (i, start) in order.into_iter().zip(starts) {
@@ -1459,7 +1477,7 @@ mod sort_random {
         };
         let v = match r.below(5) {
             _ if xs.iter().all(|&x| (0..256).contains(&x)) && r.below(2) == 0 => h.leaf(ColData::u8(xs.iter().map(|&x| x as u8).collect())),
-            _ if n > 1 && xs.windows(2).all(|w| w[1] - w[0] == xs[1] - xs[0]) => h.affine_leaf(Affine { a: xs[0], b: xs[1] - xs[0], len: n }, crate::flat::col::Kind::I64),
+            _ if n > 1 && xs.windows(2).all(|w| w[1] - w[0] == xs[1] - xs[0]) => h.affine_leaf(Affine { a: xs[0], b: xs[1] - xs[0], len: n }),
             _ => h.leaf(ColData::i64(xs.clone())),
         };
         (v, xs)
@@ -1598,8 +1616,7 @@ mod sort_random {
                 }
                 NodeKind::Sum { tags, offs, start, .. } => {
                     if r >= rows { return Val::S(0, Box::new(val(h, h.kids[start], MISS))); }
-                    let t = h.col(tags).int(r) as usize;
-                    let o = match offs.column() { None => r, Some(c) => h.col(c).int(r) as usize };
+                    let (t, o) = (h.col(tags).int(r) as usize, offs.column().map_or(r, |c| h.col(c).int(r) as usize));
                     Val::S(t, Box::new(val(h, h.kids[start + t], o)))
                 }
             }
@@ -1610,8 +1627,8 @@ mod sort_random {
             match r.below(4) {
                 0 => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
                 1 => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
-                2 => h.affine_leaf(Affine::constant(r.below(3) as i64, n), crate::flat::col::Kind::I64),
-                _ => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }, crate::flat::col::Kind::I64),
+                2 => h.affine_leaf(Affine::constant(r.below(3) as i64, n)),
+                _ => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }),
             }
         }
 
@@ -1819,7 +1836,7 @@ mod sort_random {
                 let segs = 1 + r.below(3) as usize;
                 let ends = cuts(&mut r, n, segs);
                 let ends_i: Vec<i64> = ends.iter().map(|&z| z as i64).collect();
-                let (perm, starts) = h.sort_rows(&v, Ends::Col(&ends_i));
+                let (perm, starts) = h.sort_rows(&v, Ends::wide(&ends_i));
                 let (mut ep, mut es, mut a) = (Vec::new(), Vec::new(), 0);
                 for &z in &ends {
                     let mut s: Vec<usize> = (a..z).collect();
@@ -1928,7 +1945,7 @@ mod sort_random {
                         NodeKind::Select { .. } => routes += 1,
                         NodeKind::Sum { .. } => sums += 1,
                         NodeKind::List { .. } => lists += 1,
-                        NodeKind::Leaf { col, .. } if col != NONE => match h.cols[col] { crate::flat::heap::Slot::Dead => {}, _ => match h.col(col) { ColRef::Const(_) => consts += 1, ColRef::U8(_) => bytes += 1, _ => {} } },
+                        NodeKind::Leaf { col, .. } if col != NONE => match h.cols[col] { crate::flat::heap::Slot::Dead => {}, _ => match h.col(col) { c if c.constant().is_some() => consts += 1, ColRef::Int(r) if r.as_bytes().is_some() => bytes += 1, _ => {} } },
                         _ => {}
                     }
                 }
@@ -2090,7 +2107,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     // A side that is affine (row numbers) is read, not written.
     let mask = h.leaf(ColData::u8(vec![1, 0, 1]));
     let then = h.leaf(ColData::i64(vec![7, 7, 7]));
-    let rows = h.affine_leaf(crate::flat::tests::Affine::iota(3), crate::flat::col::Kind::I64);
+    let rows = h.affine_leaf(Affine::iota(3));
     let out = h.select(mask, then, rows);
     assert_eq!(&*h.ints(&out), &[7, 1, 7]);
     // Bytes against words, and a constant against words: written into the words.
@@ -2099,7 +2116,7 @@ fn select_writes_in_place_only_into_an_unshared_side() {
     let out = h.select(mask, bytes, words);
     assert_eq!(&*h.ints(&out), &[1, 400]);
     let mask = h.leaf(ColData::u8(vec![1, 0]));
-    let (k, words) = (h.affine_leaf(crate::flat::tests::Affine::constant(5, 2), crate::flat::col::Kind::I64), h.leaf(ColData::i64(vec![300, 400])));
+    let (k, words) = (h.affine_leaf(Affine::constant(5, 2)), h.leaf(ColData::i64(vec![300, 400])));
     let out = h.select(mask, k, words);
     assert_eq!(&*h.ints(&out), &[5, 400]);
     // Bytes blend as bytes.
@@ -2139,7 +2156,7 @@ mod review_survey {
     #[test]
     fn no_column_leaf_through_a_miss() {
         let mut h = Heap::new();
-        let e = h.empty_leaf(Kind::I64);
+        let e = h.empty_leaf(Kind::Int);
         let u = h.unit(0);
         let base = h.prod([e, u]);
         let x = h.gather(&[&base], &[0], &[0]);
@@ -2154,7 +2171,7 @@ mod review_survey {
     #[test]
     fn empty_lane_zero_through_a_miss() {
         let mut h = Heap::new();
-        let (l0, l1) = (h.empty_leaf(Kind::I64), ints(&mut h, &[9]));
+        let (l0, l1) = (h.empty_leaf(Kind::Int), ints(&mut h, &[9]));
         let base = h.sum(TagsIn::Column { tags: vec![1], offs: vec![0] }, [l0, l1]);
         let x = h.gather(&[&base], &[0], &[usize::MAX]);
         let (m0, m1) = (ints(&mut h, &[5]), ints(&mut h, &[]));
@@ -2168,7 +2185,7 @@ mod review_survey {
     #[test]
     fn route_to_past_the_end_over_affine() {
         let mut h = Heap::new();
-        let a = h.affine_leaf(Affine::iota(3), crate::flat::col::Kind::I64);
+        let a = h.affine_leaf(Affine::iota(3));
         let u = h.unit(3);
         let base = h.prod([a, u]);
         let pos = ints(&mut h, &[7]);
@@ -2203,13 +2220,13 @@ mod review_survey {
     fn value(h: &mut Heap, r: &mut Rng, sh: &Sh, n: usize) -> V {
         match sh {
             Sh::Int | Sh::Byte | Sh::Float | Sh::Affine if n == 0 && std::env::var("REVIEW_NONONE").is_err() && r.below(2) == 0 => {
-                let k = match sh { Sh::Byte => Kind::U8, Sh::Float => Kind::F64, _ => Kind::I64 };
+                let k = match sh { Sh::Float => Kind::F64, _ => Kind::Int };
                 h.empty_leaf(k)
             }
             Sh::Int => h.leaf(ColData::i64((0..n).map(|_| r.below(5) as i64 - 2).collect())),
             Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| r.below(4) as u8).collect())),
             Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.5, 0.0, 1.5, f64::INFINITY][r.below(4) as usize]).collect())),
-            Sh::Affine => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }, crate::flat::col::Kind::I64),
+            Sh::Affine => h.affine_leaf(Affine { a: r.below(5) as i64 - 2, b: r.below(3) as i64 - 1, len: n }),
             Sh::Prod(fs) if fs.is_empty() => h.unit(n),
             Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
             Sh::Sum(ls) => {
@@ -2245,7 +2262,7 @@ mod review_survey {
     fn sorted_route(h: &mut Heap, v: &V, picks: &[usize]) -> (V, V) {
         let k = picks.len();
         let copy = h.gather_copy(&[v], &vec![0; k], picks);
-        let (perm, _) = h.sort_rows(&copy, crate::flat::heap::Ends::Col(&[k as i64]));
+        let (perm, _) = h.sort_rows(&copy, crate::flat::heap::Ends::wide(&[k as i64]));
         let q: Vec<usize> = perm.iter().map(|&i| picks[i]).collect();
         let route = h.gather(&[v], &vec![0; k], &q);
         let sorted_copy = h.gather_copy(&[v], &vec![0; k], &q);
@@ -2363,13 +2380,11 @@ mod review_sort {
     fn row(h: &Heap, n: usize, i: usize) -> R {
         match h.hdrs[n].kind {
             NodeKind::Opaque(_) => unreachable!("no concrete opaque values"),
-            NodeKind::Select { base, positions } => { let p = h.positions_of(positions)[i]; row(h, base, p) }
+            NodeKind::Select { base, positions } => { let p = h.positions_of(positions, h.hdrs[base].rows)[i]; row(h, base, p) }
             NodeKind::Leaf { col, .. } => {
                 assert!(col != NONE, "a no-column leaf read at a row");
                 match h.col(col) {
-                    ColRef::I64(s) => R::I(s[i]),
-                    ColRef::U8(s) => R::I(s[i] as i64),
-                    ColRef::Const(f) => R::I(f.value),
+                    c @ ColRef::Int(_) => R::I(c.int(i)),
                     ColRef::F64(s) => R::F(key(s[i])),
                 }
             }
@@ -2399,8 +2414,8 @@ mod review_sort {
             Sh::Wide => h.leaf(ColData::i64((0..n).map(|_| if r.below(3) == 0 { 1 } else { r.next() as i64 }).collect())),
             Sh::Byte => h.leaf(ColData::u8((0..n).map(|_| if r.below(2) == 0 { r.below(3) as u8 } else { 253 + r.below(3) as u8 }).collect())),
             Sh::Float => h.leaf(ColData::f64((0..n).map(|_| [-0.0, 0.0, 1.5, -1.5, f64::NAN, -f64::NAN, f64::NEG_INFINITY][r.below(7) as usize]).collect())),
-            Sh::Const => h.affine_leaf(Affine::constant(r.below(5) as i64 - 2, n), crate::flat::col::Kind::I64),
-            Sh::Slope => { let b = [-3i64, -1, 1, 2][r.below(4) as usize]; h.affine_leaf(Affine { a: r.below(7) as i64 - 3, b, len: n }, crate::flat::col::Kind::I64) }
+            Sh::Const => h.affine_leaf(Affine::constant(r.below(5) as i64 - 2, n)),
+            Sh::Slope => { let b = [-3i64, -1, 1, 2][r.below(4) as usize]; h.affine_leaf(Affine { a: r.below(7) as i64 - 3, b, len: n }) }
             Sh::Unit => h.unit(n),
             Sh::Prod(fs) if fs.is_empty() => h.unit(n),
             Sh::Prod(fs) => { let vs: Vec<V> = fs.iter().map(|f| value(h, r, f, n)).collect(); h.prod(vs) }
@@ -2464,9 +2479,9 @@ mod review_sort {
             a = z;
         }
         // Without emitting rows, which lets a product hand later fields only its tied positions.
-        let (perm, st) = h.sort_rows(v, Ends::Col(ends));
+        let (perm, st) = h.sort_rows(v, Ends::wide(ends));
         assert_eq!((perm, st), (expect.clone(), starts.clone()), "{ctx}: permutation and run starts, rows not emitted");
-        let (perm, st, sorted) = h.sort_within(v.id(), &Ends::Col(ends), true);
+        let (perm, st, sorted) = h.sort_within(v.id(), &Ends::wide(ends), true);
         assert_eq!(perm, expect, "{ctx}: permutation");
         assert_eq!(st, starts, "{ctx}: run starts");
         let sorted = sorted.unwrap();
@@ -2474,7 +2489,7 @@ mod review_sort {
             assert_eq!(row(h, sorted.id(), q), rows[perm[q]], "{ctx}: emitted row {q}");
         }
         // Sorted again through a node of the emitted shape (exercises it as input too).
-        let (perm2, _) = h.sort_rows(&sorted, Ends::Col(ends));
+        let (perm2, _) = h.sort_rows(&sorted, Ends::wide(ends));
         let mut s2: Vec<usize> = perm2.clone(); s2.sort();
         assert_eq!(perm2, s2, "{ctx}: the emitted rows sort as already sorted");
     }
@@ -2615,7 +2630,7 @@ mod review_sort {
             let vd: Vec<R> = (0..total).map(|e| row(&h, vals.id(), e)).collect();
             let ke = h.elems_of(kl.id());
             let ends: Vec<i64> = h.ends(kl.id()).iter().map(|z| z as i64).collect();
-            let (_, _, sorted) = h.sort_within(ke, &Ends::Col(&ends), true);
+            let (_, _, sorted) = h.sort_within(ke, &Ends::wide(&ends), true);
             let pair = h.prod([sorted.unwrap(), vals]);
             let x = h.list_like(kl.id(), pair);
             h.release(kl);
@@ -2644,7 +2659,7 @@ mod review_sort {
     #[test]
     fn rows_in_order_move_nothing() {
         let ends = [3i64, 3, 7];
-        let sorted = |h: &mut Heap, v: &V| { let (perm, starts, out) = h.sort_within(v.id(), &Ends::Col(&ends), true); (perm, starts, out.unwrap().id() == v.id()) };
+        let sorted = |h: &mut Heap, v: &V| { let (perm, starts, out) = h.sort_within(v.id(), &Ends::wide(&ends), true); (perm, starts, out.unwrap().id() == v.id()) };
         let mut h = Heap::new();
         // A leaf: rows 0..3 and 3..7, with equal neighbours, and the drop at the segment boundary.
         let leaf = h.leaf(ColData::i64(vec![1, 2, 2, -5, 0, 0, 9]));
@@ -2946,7 +2961,7 @@ fn literal_routes_retain_empty_byte_lanes_and_raw_bits() {
         let arg = h.unit(rows);
         let out = h.eval(&b.finish(x), arg).unwrap();
         let sum = h.sh(&out).elem().unwrap().elem().unwrap();
-        assert_eq!(sum.lane(0).leaf(), Some(Kind::U8));
+        assert_eq!(sum.lane(0).leaf(), Some(Kind::Int));
         let result = crate::publish(&mut h, out).unwrap();
         let sum = result.root().child(0).unwrap().child(0).unwrap();
         assert_eq!(&*sum.tags(), &[1, 2, 1].repeat(rows));
@@ -2977,16 +2992,16 @@ fn inject_checks_declarations_before_building_empty_lanes() {
 fn one_row_routes_fill_leaves_and_preserve_misses() {
     use crate::flat::tests::Affine;
     let mut h = Heap::new();
-    let zeros = h.affine_leaf(Affine::constant(0, 4), Kind::I64);
+    let zeros = h.affine_leaf(Affine::constant(0, 4));
     let dense = h.u8(vec![0; 3]);
     let misses = h.i64(vec![0, -1, 1, 0]);
-    let descending = h.affine_leaf(Affine { a: 0, b: -1, len: 2 }, Kind::I64);
-    let ascending = h.affine_leaf(Affine::iota(2), Kind::I64);
-    let empty = h.affine_leaf(Affine::iota(0), Kind::I64);
+    let descending = h.affine_leaf(Affine { a: 0, b: -1, len: 2 });
+    let ascending = h.affine_leaf(Affine::iota(2));
+    let empty = h.affine_leaf(Affine::iota(0));
     for (source, kind, value) in [
-        (h.u8(vec![253]), Kind::U8, 253),
-        (h.i64(vec![-7]), Kind::I64, -7),
-        (h.affine_leaf(Affine { a: 9, b: 2, len: 1 }, Kind::I64), Kind::I64, 9),
+        (h.u8(vec![253]), Kind::Int, 253),
+        (h.i64(vec![-7]), Kind::Int, -7),
+        (h.affine_leaf(Affine { a: 9, b: 2, len: 1 }), Kind::Int, 9),
     ] {
         for pos in [&zeros, &dense] {
             let out = h.route_to(&source, pos);
@@ -3015,7 +3030,7 @@ fn one_row_routes_fill_leaves_and_preserve_misses() {
 
 #[test]
 fn scalar_frames_fill_at_their_original_integer_width() {
-    for (frame, kind) in [(col::bytes(vec![7]), Kind::U8), (col::ints(vec![7]), Kind::I64)] {
+    for (frame, kind) in [(col::bytes(vec![7]), Kind::Int), (col::ints(vec![7]), Kind::Int)] {
         let mut b = crate::Builder::<crate::NumOp>::default();
         let i = b.input();
         let x = b.add(crate::Op::Lit(frame), vec![i]);

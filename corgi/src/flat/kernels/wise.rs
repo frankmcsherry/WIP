@@ -1,15 +1,14 @@
 //! Family 3: element-wise kernels on leaves, and the structural comparison that `eq`, `lt` and
 //! `order`'s `adjacent` share.
 //!
-//! One loop shape: read each operand as a typed slice (integers of any storage widen to `i64`
-//! as they are read), apply the scalar function, write a new column, or the first operand's
-//! column in place when it is an `i64` column held alone. A constant operand is the same loop
-//! with one slice replaced by the value.
+//! One loop shape: read each operand as a typed slice (integers of any width widen to `i64`
+//! as they are read), apply the scalar function, write a new column. A constant operand is the
+//! same loop with one slice replaced by the value.
 
 use crate::{Pred, Scalar, ShiftOp};
-use crate::flat::col::{canon, f64_of_key, key, ColData, ColRef, Elem, Kind};
-use crate::flat::col::{with_int_slice, with_ints};
-use crate::flat::heap::{slot_mut, Heap, NodeKind, Slot, NONE, V};
+use crate::flat::col::{block_buf, canon, f64_of_key, key, ColData, ColRef, IntWriter, Ints, Kind, Off, Offs, BLOCK};
+use crate::flat::col::{with_int_slice, with_ints, with_offs};
+use crate::flat::heap::{slot_data_mut, Heap, NodeKind, Slot, EMPTY_INTS, NONE, V};
 use crate::flat::heap::path::Path;
 use std::hint::select_unpredictable;
 
@@ -66,6 +65,39 @@ macro_rules! with_int_op {
     };
 }
 
+impl Bin {
+    /// The bounds of `x op y` over `x` in `a` and `y` in `b`, as the integer op computes it,
+    /// when no result can wrap: `None` when one might, or when the op has no rule here.
+    pub(crate) fn bounds(self, (al, ah): (i64, i64), (bl, bh): (i64, i64)) -> Option<(i64, i64)> {
+        let fit = |l: i128, h: i128| (l >= i64::MIN as i128 && h <= i64::MAX as i128).then_some((l as i64, h as i64));
+        let (al, ah, bl, bh) = (al as i128, ah as i128, bl as i128, bh as i128);
+        match self {
+            Bin::Add => fit(al + bl, ah + bh),
+            Bin::Sub => fit(al - bh, ah - bl),
+            Bin::Mul => {
+                let c = [al * bl, al * bh, ah * bl, ah * bh];
+                fit(*c.iter().min().unwrap(), *c.iter().max().unwrap())
+            }
+            Bin::Min => fit(al.min(bl), ah.min(bh)),
+            Bin::Max => fit(al.max(bl), ah.max(bh)),
+            // A quotient is no larger than its dividend (and `x / 0` is zero), except `MIN / -1`.
+            Bin::Div if al >= 0 && bl >= 0 => fit(0, ah),
+            Bin::Div if al > i64::MIN as i128 => { let m = al.abs().max(ah.abs()); fit(-m, m) }
+            // A remainder has its dividend's sign and is no larger (and `x % 0` is `x`).
+            Bin::Rem => fit(al.min(0), ah.max(0)),
+            Bin::And if al >= 0 && bl >= 0 => fit(0, ah.min(bh)),
+            Bin::And if al >= 0 => fit(0, ah),
+            Bin::And if bl >= 0 => fit(0, bh),
+            // Bits of two nonnegative integers stay below the next power of two of the larger.
+            Bin::Or | Bin::Xor if al >= 0 && bl >= 0 => fit(0, ((ah.max(bh) as u64 + 1).next_power_of_two() - 1) as i128),
+            _ => None,
+        }
+    }
+}
+
+/// Bounds, or every `i64` when there are none.
+fn all(b: Option<(i64, i64)>) -> (i64, i64) { b.unwrap_or((i64::MIN, i64::MAX)) }
+
 /// [`with_int_op`] for floats; arithmetic gives [`canon`]'s NaN. Min and max follow the total order of the floats' keys, as corgi's do.
 macro_rules! with_float_op {
     ($op:expr, $f:ident => $body:expr) => {
@@ -99,9 +131,7 @@ macro_rules! with_pred {
 macro_rules! with_ints_or_zero {
     ($c:expr, |$f:ident| $body:expr) => {
         match $c {
-            ColRef::I64(s) => { let $f = |i: usize| s.get(i).map_or(0, |&x| x); $body }
-            ColRef::U8(s) => { let $f = |i: usize| s.get(i).map_or(0, |&x| x as i64); $body }
-            ColRef::Const(a) => { let $f = |i: usize| if i < a.len { a.value } else { 0 }; $body }
+            ColRef::Int(r) => { let base = r.base; with_offs!(r.offs, |s| { let $f = |i: usize| s.get(i).map_or(0, |&x| base.wrapping_add(x.get() as i64)); $body }) }
             ColRef::F64(_) => panic!("integers expected, found floats"),
         }
     };
@@ -169,38 +199,97 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// `f(x)` for each element of an `i64` leaf: in place when the leaf is unique, else into a
-    /// new column.
-    pub(crate) fn map_i64(&mut self, v: V, f: impl Fn(i64) -> i64) -> V {
-        if let Some(xs) = self.leaf_i64s_mut(&v) {
-            for x in xs.iter_mut() { *x = f(*x); }
-            return v;
+    /// `f(x)` for each integer of a leaf. A first pass a block at a time finds the results'
+    /// bounds; the second writes them in place when the leaf is writable and its frame holds them,
+    /// and otherwise into a new column at the width the bounds need.
+    pub(crate) fn map_ints(&mut self, v: V, f: impl Fn(i64) -> i64) -> V {
+        let c = self.int_col(&v);
+        let n = c.len();
+        let mut buf = block_buf(n);
+        let (mut lo, mut hi) = if n == 0 { (0, 0) } else { (i64::MAX, i64::MIN) };
+        for a in (0..n).step_by(BLOCK) {
+            let b = &mut buf[..(n - a).min(BLOCK)];
+            c.decode(a, b);
+            for x in b.iter() { let y = f(*x); lo = lo.min(y); hi = hi.max(y); }
         }
-        let out: Vec<i64> = self.ints(&v).iter().map(|&x| f(x)).collect();
+        if let Some(ints) = self.leaf_ints_mut(&v) {
+            let base = ints.base;
+            if lo >= base && hi.wrapping_sub(base) as u64 <= ints.offs.view().width().max() {
+                fn go<W: Off>(s: &mut [W], base: i64, f: impl Fn(i64) -> i64) {
+                    for x in s.iter_mut() { *x = W::new(f(base.wrapping_add(x.get() as i64)).wrapping_sub(base) as u64); }
+                }
+                match &mut ints.offs {
+                    Offs::U0(s) => go(s, base, &f),
+                    Offs::U8(s) => go(s, base, &f),
+                    Offs::U64(s) => go(s, base, &f),
+                }
+                (ints.lo, ints.hi) = (lo, hi);
+                return v;
+            }
+        }
+        let c = self.int_col(&v);
+        let mut out = IntWriter::new(lo, hi, n);
+        for a in (0..n).step_by(BLOCK) {
+            let b = &mut buf[..(n - a).min(BLOCK)];
+            c.decode(a, b);
+            for x in b.iter_mut() { *x = f(*x); }
+            out.extend(b);
+        }
         self.release(v);
-        self.leaf(ColData::i64(out))
+        self.leaf(ColData::ints(out.finish()))
     }
 
-    /// `f(x, y)` element by element over two `i64` leaves of one length: into `x` in place when
-    /// it is unique and not the same column as `y`, else into a new column.
-    pub(crate) fn zip_i64(&mut self, x: V, y: V, f: impl Fn(i64, i64) -> i64) -> V {
-        let (cx, cy) = (self.leaf_col(&x), self.leaf_col(&y));
-        if cx != NONE && cx != cy && self.leaf_i64s_mut(&x).is_some() {
-            // Lift x's slot out of the vector, so y's column can be read while x's is written.
-            let mut slot = std::mem::replace(&mut self.cols[cx], Slot::Dead);
-            {
-                let ys = self.ints(&y);
-                let xs: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
-                for (a, &b) in xs.iter_mut().zip(ys.iter()) { *a = f(*a, b); }
+    /// `f(x)` for each integer of a leaf, every result in `lo ..= hi` (planned from the operand's
+    /// bounds): written in place a block at a time when the leaf is writable and its column
+    /// takes the bounds, and otherwise decoded, computed and written a block at a time at the width the
+    /// bounds need.
+    pub(crate) fn map_planned(&mut self, v: V, (lo, hi): (i64, i64), f: impl Fn(i64) -> i64) -> V {
+        if let Some(ints) = self.leaf_ints_mut(&v).filter(|i| i.takes(lo, hi)) {
+            let n = ints.offs.view().len();
+            for a in (0..n).step_by(BLOCK) { ints.rewrite_block(a, (a + BLOCK).min(n), |b| for x in b.iter_mut() { *x = f(*x); }); }
+            (ints.lo, ints.hi) = (lo, hi);
+            return v;
+        }
+        let c = self.int_col(&v);
+        let n = c.len();
+        let (mut out, mut buf) = (IntWriter::new(lo, hi, n), block_buf(n));
+        for a in (0..n).step_by(BLOCK) {
+            let b = c.block(a, &mut buf[..(n - a).min(BLOCK)]);
+            out.extend_map(b, &f);
+        }
+        self.release(v);
+        self.leaf(ColData::ints(out.finish()))
+    }
+
+    /// `f(x, y)` over two integer leaves of one length, every result in `lo ..= hi`: written into
+    /// `x`'s column in place when it is writable and takes the bounds, and otherwise
+    /// into a new column at the width the bounds need, a block at a time either way.
+    pub(crate) fn zip_planned(&mut self, x: V, y: V, (lo, hi): (i64, i64), f: impl Fn(i64, i64) -> i64) -> V {
+        let n = self.rows(&x);
+        let mut ys = block_buf(n);
+        if self.leaf_ints_mut(&x).is_some_and(|i| i.takes(lo, hi)) {
+            for a in (0..n).step_by(BLOCK) {
+                let z = (a + BLOCK).min(n);
+                let yb = &mut ys[..z - a];
+                self.int_col(&y).decode(a, yb);
+                let ints = self.leaf_ints_mut(&x).expect("writable");
+                ints.rewrite_block(a, z, |b| for (p, &q) in b.iter_mut().zip(yb.iter()) { *p = f(*p, q); });
             }
-            self.cols[cx] = slot;
+            let ints = self.leaf_ints_mut(&x).expect("writable");
+            (ints.lo, ints.hi) = (lo, hi);
             self.release(y);
             return x;
         }
-        let out: Vec<i64> = self.ints(&x).iter().zip(self.ints(&y).iter()).map(|(&a, &b)| f(a, b)).collect();
+        let (cx, cy) = (self.int_col(&x), self.int_col(&y));
+        let (mut out, mut xs) = (IntWriter::new(lo, hi, n), block_buf(n));
+        for a in (0..n).step_by(BLOCK) {
+            let m = (n - a).min(BLOCK);
+            let (xb, yb) = (cx.block(a, &mut xs[..m]), cy.block(a, &mut ys[..m]));
+            out.extend_zip(xb, yb, &f);
+        }
         self.release(x);
         self.release(y);
-        self.leaf(ColData::i64(out))
+        self.leaf(ColData::ints(out.finish()))
     }
 
     /// `op` element by element over two leaves of one length.
@@ -214,10 +303,9 @@ impl<'a> Heap<'a> {
         // An operand that is a constant is the op with a constant.
         if let Some(k) = self.const_int(&b) { self.release(b); return self.bin_k(a, op, Scalar::Int(k), false); }
         if let Some(k) = self.const_int(&a) { self.release(a); return self.bin_k(b, op, Scalar::Int(k), true); }
-        if self.is_i64(&a) && self.is_i64(&b) { return with_int_op!(op, f => self.zip_i64(a, b, f)); }
         // Ops closed over bytes keep two byte columns as bytes: the result fits, and what follows
         // reads an eighth of the memory.
-        if let (ColRef::U8(x), ColRef::U8(y)) = (self.int_col(&a), self.int_col(&b)) {
+        if let (Some(x), Some(y)) = (self.bytes_of(&a), self.bytes_of(&b)) {
             // Each op its own loop (a function pointer per element would not vectorize).
             let out: Option<Vec<u8>> = match op {
                 Bin::Min => Some(x.iter().zip(y).map(|(&p, &q)| p.min(q)).collect()),
@@ -233,11 +321,10 @@ impl<'a> Heap<'a> {
                 return self.leaf(ColData::u8(out));
             }
         }
-        let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| with_int_slice!(self.int_col(&b), |ys|
-            with_int_op!(op, f => xs.iter().zip(ys).map(|(&x, &y)| f(i64::from(x), i64::from(y))).collect())));
-        self.release(a);
-        self.release(b);
-        self.leaf(ColData::i64(out))
+        // The output's bounds from the operands' (every `i64` when the op could wrap), written at
+        // the width they need, a block at a time.
+        let bounds = all(op.bounds(self.int_col(&a).int_bounds(), self.int_col(&b).int_bounds()));
+        with_int_op!(op, f => self.zip_planned(a, b, bounds, f))
     }
 
     /// `op` with a constant: `x op k`, or `k op x` when `left`.
@@ -255,26 +342,24 @@ impl<'a> Heap<'a> {
                 // multiply-high (see `Divisor`). Both truncate toward zero, as `wrapping_div` does.
                 if !left && matches!(op, Bin::Div | Bin::Rem) && k.unsigned_abs() >= 2 && k != i64::MIN {
                     let rem = matches!(op, Bin::Rem);
+                    let db = all(op.bounds(self.int_col(&a).int_bounds(), (k, k)));
                     if k > 1 && k.count_ones() == 1 {
                         // A negative dividend is biased by `k - 1` first, so the quotient rounds toward zero.
                         let s = k.trailing_zeros();
                         let q = move |x: i64| (x + ((x >> 63) & (k - 1))) >> s;
-                        return if rem { self.map_ints(a, move |x| x - (q(x) << s)) } else { self.map_ints(a, q) };
+                        return if rem { self.map_planned(a, db, move |x| x - (q(x) << s)) } else { self.map_planned(a, db, q) };
                     }
                     let d = Divisor::new(k);
                     macro_rules! go {
                         ($fix:literal) => {
-                            if rem { self.map_ints(a, move |x| x.wrapping_sub(d.div::<$fix>(x).wrapping_mul(k))) } else { self.map_ints(a, move |x| d.div::<$fix>(x)) }
+                            if rem { self.map_planned(a, db, move |x| x.wrapping_sub(d.div::<$fix>(x).wrapping_mul(k))) } else { self.map_planned(a, db, move |x| d.div::<$fix>(x)) }
                         };
                     }
                     return match d.fix { 1 => go!(1), -1 => go!(-1), _ => go!(0) };
                 }
-                if self.is_i64(&a) {
-                    return with_int_op!(op, f => if left { self.map_i64(a, |x| f(k, x)) } else { self.map_i64(a, |x| f(x, k)) });
-                }
                 // Ops closed over bytes keep a byte column with a byte constant as bytes, as
                 // corgi does. Each is commutative, so the side does not matter.
-                if let (ColRef::U8(xs), Ok(c)) = (self.int_col(&a), u8::try_from(k)) {
+                if let (Some(xs), Ok(c)) = (self.bytes_of(&a), u8::try_from(k)) {
                     let out: Option<Vec<u8>> = match op {
                         Bin::Min => Some(xs.iter().map(|&x| x.min(c)).collect()),
                         Bin::Max => Some(xs.iter().map(|&x| x.max(c)).collect()),
@@ -288,20 +373,29 @@ impl<'a> Heap<'a> {
                         return self.leaf(ColData::u8(out));
                     }
                 }
-                // Read at the column's own storage (bytes are not widened first).
-                let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| with_int_op!(op, f => if left { xs.iter().map(|&x| f(k, i64::from(x))).collect() } else { xs.iter().map(|&x| f(i64::from(x), k)).collect() }));
-                self.release(a);
-                self.leaf(ColData::i64(out))
+                // The output's bounds from the operand's and the constant (every `i64` when the op
+                // could wrap). Adding a constant to a writable leaf moves its base, when no result
+                // wraps: the offsets stay as they are.
+                let ab = self.int_col(&a).int_bounds();
+                let bounds = if left { op.bounds((k, k), ab) } else { op.bounds(ab, (k, k)) };
+                let shift = match (op, left) { (Bin::Add, _) => Some(k), (Bin::Sub, false) => k.checked_neg(), _ => None };
+                if let (Some(d), Some((lo, hi))) = (shift, bounds) {
+                    if let Some(ints) = self.leaf_ints_mut(&a) {
+                        if let Some(base) = ints.base.checked_add(d) {
+                            (ints.base, ints.lo, ints.hi) = (base, lo, hi);
+                            return a;
+                        }
+                    }
+                }
+                let bounds = all(bounds);
+                with_int_op!(op, f => if left { self.map_planned(a, bounds, |x| f(k, x)) } else { self.map_planned(a, bounds, |x| f(x, k)) })
             }
         }
     }
 
-    /// `f` on each integer of `a`, read at its own storage, written as `i64`.
-    fn map_ints(&mut self, a: V, f: impl Fn(i64) -> i64) -> V {
-        if self.is_i64(&a) { return self.map_i64(a, f); }
-        let out: Vec<i64> = with_int_slice!(self.int_col(&a), |xs| xs.iter().map(|&x| f(i64::from(x))).collect());
-        self.release(a);
-        self.leaf(ColData::i64(out))
+    /// A leaf's elements as bytes in place: one-byte offsets from zero.
+    fn bytes_of(&self, v: &V) -> Option<&[u8]> {
+        match self.int_col(v) { ColRef::Int(r) => r.as_bytes(), _ => None }
     }
 
     pub(crate) fn neg(&mut self, a: V) -> V {
@@ -310,10 +404,7 @@ impl<'a> Heap<'a> {
             self.release(a);
             return self.leaf(ColData::f64(out));
         }
-        if self.is_i64(&a) { return self.map_i64(a, i64::wrapping_neg); }
-        let out: Vec<i64> = self.ints(&a).iter().map(|&x| x.wrapping_neg()).collect();
-        self.release(a);
-        self.leaf(ColData::i64(out))
+        self.map_ints(a, i64::wrapping_neg)
     }
 
     pub(crate) fn to_float(&mut self, a: V) -> V {
@@ -332,21 +423,24 @@ impl<'a> Heap<'a> {
                 ShiftOp::RotrB64 => w.rotate_right(n),
             }) as i64
         };
-        if self.is_i64(&a) { return self.map_i64(a, f); }
-        let out: Vec<i64> = self.ints(&a).iter().map(|&x| f(x)).collect();
-        self.release(a);
-        self.leaf(ColData::i64(out))
+        self.map_ints(a, f)
     }
 
     /// Rows compared with a constant: a mask of 0 and 1.
     pub(crate) fn cmp_k(&mut self, a: V, p: Pred, k: Scalar) -> V {
         let out: Vec<u8> = match k {
-            Scalar::Int(k) => with_int_slice!(self.int_col(&a), |xs| with_pred!(p, t => xs.iter().map(|&x| t(i64::from(x).cmp(&k)) as u8).collect())),
+            // Offsets that order as their integers (a monotone frame) are compared with the
+            // constant's offset at their own width, so a narrow column compares in narrow lanes.
+            Scalar::Int(k) => {
+                let c = self.int_col(&a);
+                let ordered = matches!(c, ColRef::Int(r) if r.monotone());
+                with_int_slice!(c, |xs, v| with_pred!(p, t => if ordered { cmp_offsets(xs, k as i128 - v(Default::default()) as i128, t) } else { xs.iter().map(|&x| t(v(x).cmp(&k)) as u8).collect() }))
+            }
             // The immediate is already in the order used for comparisons.
             Scalar::Float(k) => { let xs = self.floats(&a); with_pred!(p, t => xs.iter().map(|&x| t(key(x).cmp(&k)) as u8).collect()) }
         };
         self.release(a);
-        self.leaf(ColData::u8(out))
+        self.leaf(ColData::mask(out))
     }
 
     /// Two values compared row by row, in structural order: a mask of 0 and 1.
@@ -357,39 +451,28 @@ impl<'a> Heap<'a> {
                 let (x, y) = (self.floats(&a), self.floats(&b));
                 with_pred!(p, t => x.iter().zip(y).map(|(&i, &j)| t(key(i).cmp(&key(j))) as u8).collect())
             } else {
-                with_int_slice!(self.int_col(&a), |x| with_int_slice!(self.int_col(&b), |y|
-                    with_pred!(p, t => x.iter().zip(y).map(|(&i, &j)| t(i64::from(i).cmp(&i64::from(j))) as u8).collect())))
+                with_int_slice!(self.int_col(&a), |x, vx| with_int_slice!(self.int_col(&b), |y, vy|
+                    with_pred!(p, t => x.iter().zip(y).map(|(&i, &j)| t(vx(i).cmp(&vy(j))) as u8).collect())))
             };
             self.release(a);
             self.release(b);
-            return self.leaf(ColData::u8(out));
+            return self.leaf(ColData::mask(out));
         }
         let rows = self.rows(&a);
         let at: Vec<usize> = (0..rows).collect();
         let signs = self.signs(a.id(), b.id(), &at, &at);
         self.release(a);
         self.release(b);
-        self.leaf(ColData::u8(signs.into_iter().map(|s| p.test(s) as u8).collect()))
+        self.leaf(ColData::mask(signs.into_iter().map(|s| p.test(s) as u8).collect()))
     }
 
     /// Per-row blend: row `i` is `then[i]` where `mask[i]` is set, else `other[i]`. Leaves blend
     /// element by element; other shapes gather from the two sources by the mask.
     pub(crate) fn select(&mut self, mask: V, then: V, other: V) -> V {
-        // Two leaves at one storage: a branch-free blend written into whichever side is held
-        // only here, as a conditional move would.
-        if let (NodeKind::Leaf { kind: kt, .. }, NodeKind::Leaf { kind: ko, .. }) = (self.hdrs[then.id()].kind, self.hdrs[other.id()].kind) {
-            let done = match (kt, ko) {
-                (Kind::U8, Kind::U8) => self.blend_in_place::<u8>(&mask, &then, &other),
-                (Kind::F64, Kind::F64) => self.blend_in_place::<f64>(&mask, &then, &other),
-                // Integers into an i64 side, the other side read at its storage (or as a constant).
-                (Kind::I64, k) | (k, Kind::I64) if k != Kind::F64 => {
-                    if kt == Kind::I64 && self.blend_into_i64(&mask, &then, &other, true) { Some(true) }
-                    else if ko == Kind::I64 && self.blend_into_i64(&mask, &other, &then, false) { Some(false) }
-                    else { None }
-                }
-                _ => None,
-            };
-            if let Some(into_then) = done {
+        // Two leaves at one storage (floats, or integers in one frame): a branch-free blend
+        // written into whichever side is held only here, as a conditional move would.
+        if matches!(self.hdrs[then.id()].kind, NodeKind::Leaf { .. }) && matches!(self.hdrs[other.id()].kind, NodeKind::Leaf { .. }) {
+            if let Some(into_then) = self.blend_in_place(&mask, &then, &other) {
                 self.release(mask);
                 let (keep, drop) = if into_then { (then, other) } else { (other, then) };
                 self.release(drop);
@@ -402,23 +485,23 @@ impl<'a> Heap<'a> {
                 if self.is_float(&then) {
                     let (t, o) = (self.floats(&then), self.floats(&other));
                     ColData::f64(m.iter().zip(t).zip(o).map(|((&b, &x), &y)| select_unpredictable(b != 0, x, y)).collect())
-                } else if let (ColRef::U8(xs), ColRef::U8(ys)) = (self.int_col(&then), self.int_col(&other)) {
-                    // Two byte columns blend as bytes.
-                    ColData::u8(m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| select_unpredictable(b != 0, x, y)).collect())
                 } else {
-                    // A constant on either side is read as itself, not filled first; a column at its
-                    // own storage. Each choice is a select: with two storages, an `if` compiled to
-                    // a branch on each mask byte.
-                    let out: Vec<i64> = match (self.const_int(&then), self.const_int(&other)) {
-                        (Some(x), Some(y)) => m.iter().map(|&b| select_unpredictable(b != 0, x, y)).collect(),
-                        (Some(x), None) => with_int_slice!(self.int_col(&other), |ys| m.iter().zip(ys).map(|(&b, &y)| select_unpredictable(b != 0, x, i64::from(y))).collect()),
-                        (None, Some(y)) => with_int_slice!(self.int_col(&then), |xs| m.iter().zip(xs).map(|(&b, &x)| select_unpredictable(b != 0, i64::from(x), y)).collect()),
-                        (None, None) => with_int_slice!(self.int_col(&then), |xs| with_int_slice!(self.int_col(&other), |ys|
-                            m.iter().zip(xs).zip(ys).map(|((&b, &x), &y)| select_unpredictable(b != 0, i64::from(x), i64::from(y))).collect())),
-                    };
-                    // Two sides that stand for bytes (a byte constant among them) blend to bytes,
-                    // as corgi's do.
-                    if self.is_u8(&then) && self.is_u8(&other) { ColData::u8(out.into_iter().map(|x| x as u8).collect()) } else { ColData::i64(out) }
+                    // Each side at its own storage (a constant is made a block at a time, not filled
+                    // first), the output at the width the two sides' bounds together need. Each
+                    // choice is a select: with two storages, an `if` compiled to a branch on each
+                    // mask byte.
+                    let (ct, co) = (self.int_col(&then), self.int_col(&other));
+                    let ((tl, th), (ol, oh)) = (ct.int_bounds(), co.int_bounds());
+                    let n = m.len();
+                    let mut w = IntWriter::new(tl.min(ol), th.max(oh), n);
+                    let (mut tbuf, mut obuf, mut sel) = (block_buf(n), block_buf(n), block_buf(n));
+                    for a in (0..n).step_by(BLOCK) {
+                        let k = (n - a).min(BLOCK);
+                        let (tb, ob) = (ct.block(a, &mut tbuf[..k]), co.block(a, &mut obuf[..k]));
+                        for (((s, &b), &x), &y) in sel[..k].iter_mut().zip(&m[a..a + k]).zip(tb).zip(ob) { *s = select_unpredictable(b != 0, x, y); }
+                        w.extend(&sel[..k]);
+                    }
+                    ColData::ints(w.finish())
                 }
             };
             self.release(mask);
@@ -435,52 +518,43 @@ impl<'a> Heap<'a> {
         out
     }
 
-    /// Blend into `dst`, an `i64` leaf, in place when it can be written: position `i` keeps `dst`'s
-    /// value where the mask says `dst`'s side (`then` when `into_then`), else takes `src`'s, read at
-    /// its storage, or as its one value when it is a constant. Whether it was written.
-    fn blend_into_i64(&mut self, mask: &V, dst: &V, src: &V, into_then: bool) -> bool {
-        let (cm, cd, cs) = (self.leaf_col(mask), self.leaf_col(dst), self.leaf_col(src));
-        if cd == NONE || cs == NONE || cd == cs || cd == cm || self.leaf_mut::<i64>(dst).is_none() { return false; }
-        // Lift the written column out of the arena, so the other side and the mask can be read.
-        let mut slot = std::mem::replace(&mut self.cols[cd], Slot::Dead);
-        {
-            let d: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
-            let m = self.mask(mask);
-            match self.col(cs) {
-                ColRef::Const(f) => {
-                    for (x, &b) in d.iter_mut().zip(m.iter()) { *x = if (b != 0) == into_then { *x } else { f.value }; }
-                }
-                // Each position's choice as a mask of all ones or all zeros, so that it cannot
-                // compile to a branch on the data (a branch here mispredicted on every other row).
-                c => with_int_slice!(c, |s| if into_then {
-                    for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) { let k = -((b != 0) as i64); *x = (*x & k) | (i64::from(y) & !k); }
-                } else {
-                    for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) { let k = -((b != 0) as i64); *x = (i64::from(y) & k) | (*x & !k); }
-                }),
-            }
-        }
-        self.cols[cd] = slot;
-        true
-    }
-
-    /// Blend `then` and `other` (leaves stored as `T`) by `mask` into one of them in place: into
-    /// `then` if it can be written, else into `other`. `Some(true)` if into `then`, `Some(false)` if
-    /// into `other`, `None` if neither can be written (or they share a column with each other or
-    /// the mask).
-    fn blend_in_place<T: Elem + Copy>(&mut self, mask: &V, then: &V, other: &V) -> Option<bool> {
+    /// Blend `then` and `other` (two float leaves, or two integer leaves in one frame) by `mask`
+    /// into one of them in place: into `then` if it can be written, else into `other`.
+    /// `Some(true)` if into `then`, `Some(false)` if into `other`, `None` if neither can be written
+    /// (or they share a column with each other or the mask, or are stored differently). Integers
+    /// blend their offsets, and the written side's bounds take in the other's.
+    fn blend_in_place(&mut self, mask: &V, then: &V, other: &V) -> Option<bool> {
         let (cm, ct, co) = (self.leaf_col(mask), self.leaf_col(then), self.leaf_col(other));
         for (dst, into_then) in [(then, true), (other, false)] {
             let (cd, cs) = if into_then { (ct, co) } else { (co, ct) };
-            // The other side must be stored as `T` too (a constant column is not).
-            if cd == NONE || cs == NONE || cd == cs || cd == cm || T::of_ref(self.col(cs)).is_none() || self.leaf_mut::<T>(dst).is_none() { continue; }
+            if cd == NONE || cs == NONE || cd == cs || cd == cm || self.writable(dst).is_none() { continue; }
+            let same = match (self.col(cd), self.col(cs)) {
+                (ColRef::F64(_), ColRef::F64(_)) => true,
+                (ColRef::Int(x), ColRef::Int(y)) => x.same_frame(y),
+                _ => false,
+            };
+            if !same { continue; }
+            fn blend<T: Copy>(d: &mut [T], s: &[T], m: &[u8], into_then: bool) {
+                for ((x, &y), &b) in d.iter_mut().zip(s).zip(m) { *x = if (b != 0) == into_then { *x } else { y }; }
+            }
             // Lift the written column out of the arena, so the other side and the mask can be read.
             let mut slot = std::mem::replace(&mut self.cols[cd], Slot::Dead);
             {
-                let d: &mut [T] = slot_mut(&mut slot).expect("checked writable");
-                let s: &[T] = T::of_ref(self.col(cs)).expect("one storage");
+                let d = slot_data_mut(&mut slot).expect("checked writable");
                 let m = self.mask(mask);
-                for ((x, &y), &b) in d.iter_mut().zip(s).zip(m.iter()) {
-                    *x = if (b != 0) == into_then { *x } else { y };
+                match (d.f64s_mut(), self.col(cs)) {
+                    (Some(d), ColRef::F64(s)) => blend(d, s, &m, into_then),
+                    _ => {
+                        let ColRef::Int(s) = self.col(cs) else { unreachable!() };
+                        let d: &mut Ints = d.ints_mut().expect("integers");
+                        d.lo = d.lo.min(s.lo);
+                        d.hi = d.hi.max(s.hi);
+                        fn go<W: Off>(d: &mut Ints, s: crate::flat::col::IntRef, m: &[u8], into_then: bool) {
+                            let dv: &mut Vec<W> = W::of_mut(&mut d.offs).expect("one frame");
+                            blend(dv, s.offs_as::<W>().expect("one frame"), m, into_then);
+                        }
+                        crate::flat::col::by_width!(s.offs.width(), W => go::<W>(d, s, &m, into_then));
+                    }
                 }
             }
             self.cols[cd] = slot;
@@ -493,15 +567,14 @@ impl<'a> Heap<'a> {
     /// no column has no elements.
     fn leaf_ref(&self, n: usize) -> Option<ColRef<'_>> {
         match self.hdrs[n].kind {
-            NodeKind::Leaf { col, kind } if col == NONE => Some(if kind == Kind::F64 { ColRef::F64(&[]) } else { ColRef::I64(&[]) }),
+            NodeKind::Leaf { col, kind } if col == NONE => Some(if kind == Kind::F64 { ColRef::F64(&[]) } else { EMPTY_INTS }),
             NodeKind::Leaf { col, .. } => Some(self.col(col)),
             _ => None,
         }
     }
 
     /// The order of element pairs of leaves `a` and `b`, read at their own storage: each side's
-    /// storage matched once (a constant column read as its value, a `u8` column widened per
-    /// element), one element compare per pair, no widening copy. A row past a leaf's column (a
+    /// storage matched once (offsets widened per element), one element compare per pair, no widening copy. A row past a leaf's column (a
     /// miss) reads as the default, zero.
     fn leaf_signs<const EQ: bool>(&self, a: usize, b: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
         fn go<const EQ: bool, K: Ord>(x: impl Fn(usize) -> K, y: impl Fn(usize) -> K, ia: &[usize], ib: &[usize]) -> Vec<i8> {
@@ -518,12 +591,15 @@ impl<'a> Heap<'a> {
     /// The order of pairs of ranges `sa` and `sb` of leaves `a` and `b` (list rows, as element
     /// ranges), compared as slices up to their first difference and appended to
     /// `out`. The storages are matched once, and each pair is
-    /// one slice comparison (floats by their keys; integers at different storages, or constants,
-    /// element by element through their readers). A missed row is an empty range.
+    /// one slice comparison (floats by their keys; integers in one frame by their offsets, which
+    /// order as the integers do; integers in different frames element by element
+    /// through their readers). A missed row is an empty range.
     fn row_signs<const EQ: bool>(&self, a: usize, b: usize, sa: &[(usize, usize)], sb: &[(usize, usize)], out: &mut Vec<i8>) {
         match (self.leaf_ref(a).expect("a leaf"), self.leaf_ref(b).expect("a leaf")) {
-            (ColRef::U8(x), ColRef::U8(y)) => by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare::<EQ, _>(&x[a0..a1], &y[b0..b1])),
-            (ColRef::I64(x), ColRef::I64(y)) => by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare::<EQ, _>(&x[a0..a1], &y[b0..b1])),
+            (ColRef::Int(x), ColRef::Int(y)) if x.orders_with(y) => with_offs!(x.offs, |xs| {
+                let ys = y.offs_as().expect("one frame");
+                by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare::<EQ, _>(&xs[a0..a1], &ys[b0..b1]))
+            }),
             (ColRef::F64(x), ColRef::F64(y)) => by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>(x[a0..a1].iter().copied().map(key), y[b0..b1].iter().copied().map(key))),
             (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>((a0..a1).map(&x), (b0..b1).map(&y))))),
         }
@@ -717,4 +793,15 @@ impl Divisor {
         // Toward zero: a negative quotient rounds up.
         q + ((q as u64) >> 63) as i64
     }
+}
+
+/// Each offset of `xs` against `d`, the constant's offset from the frame's base: the offsets of
+/// a monotone frame order as their integers, so a constant below the base is less than every
+/// integer and one past the width's largest offset is greater than every one.
+fn cmp_offsets<T: Off>(xs: &[T], d: i128, t: impl Fn(std::cmp::Ordering) -> bool) -> Vec<u8> {
+    use std::cmp::Ordering::{Greater, Less};
+    if d < 0 { return vec![t(Greater) as u8; xs.len()]; }
+    if d > T::WIDTH.max() as i128 { return vec![t(Less) as u8; xs.len()]; }
+    let k = T::new(d as u64);
+    xs.iter().map(|&x| t(x.cmp(&k)) as u8).collect()
 }

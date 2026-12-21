@@ -65,10 +65,8 @@ impl<'a> Heap<'a> {
                 (true, Kind::F64) => Plain::Floats(Vec::new()),
                 (true, _) => Plain::Ints(Vec::new()),
                 (false, _) => match self.col(col) {
-                    ColRef::I64(s) => Plain::Ints(s.to_vec()),
-                    ColRef::U8(s) => Plain::Ints(s.iter().map(|&b| b as i64).collect()),
                     ColRef::F64(s) => Plain::Floats(s.iter().map(|x| x.to_bits()).collect()),
-                    ColRef::Const(f) => Plain::Ints(f.to_vec()),
+                    c => Plain::Ints(c.map_ints(|x| x)),
                 },
             },
             NodeKind::Prod { start, n } => Plain::Tuple(self.kids[start..start + n].iter().map(|&k| self.plain_of(k)).collect()),
@@ -85,7 +83,7 @@ impl<'a> Heap<'a> {
                 }).collect();
                 Plain::Sum(at.iter().map(|&(t, _)| t).collect(), lanes)
             }
-            NodeKind::Select { base, positions } => self.plain_of(base).pick(&self.positions_of(positions)),
+            NodeKind::Select { base, positions } => self.plain_of(base).pick(&self.positions_of(positions, self.hdrs[base].rows)),
         }
     }
 
@@ -103,14 +101,12 @@ impl<'a> Heap<'a> {
         match self.hdrs[n].kind {
             NodeKind::Opaque(_) => unreachable!("no concrete opaque values"),
             NodeKind::Select { base, positions } => {
-                let at = self.positions_of(positions).get(i).copied().unwrap_or(MISS);
+                let at = self.positions_of(positions, self.hdrs[base].rows).get(i).copied().unwrap_or(MISS);
                 self.show_node(base, at, s)
             }
             NodeKind::Leaf { col, .. } => match self.col(col) {
-                ColRef::I64(c) => write!(s, "{}", c[i]).unwrap(),
-                ColRef::U8(c) => write!(s, "b{}", c[i]).unwrap(),
                 ColRef::F64(c) => write!(s, "{:?}", c[i]).unwrap(),
-                ColRef::Const(f) => write!(s, "{}", f.value).unwrap(),
+                c => write!(s, "{}", c.int(i)).unwrap(),
             },
             NodeKind::Prod { start, n: k, .. } => {
                 s.push('(');

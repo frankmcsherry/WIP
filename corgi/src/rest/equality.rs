@@ -5,8 +5,9 @@ use std::hash::{Hash, Hasher};
 enum Words<'a> {
     Borrowed(&'a [u64]),
     Bytes(&'a [u8]),
-    /// Integers `a + b * i` for `i < len`: a constant leaf, the ends of rows of one length, a
-    /// constant tag. Not a storage, only how these compare with columns holding the same words.
+    /// Integers at another width or base, read as words a block at a time.
+    Ints(crate::flat::col::IntRef<'a>),
+    /// Controls that step from their position: list ends of rows of one length, a constant tag.
     Steps { a: i64, b: i64, len: usize },
 }
 
@@ -18,6 +19,11 @@ impl Words<'_> {
             Self::Bytes(s) => {
                 for (d, &b) in buf.iter_mut().zip(&s[at..end]) {
                     *d = b as u64;
+                }
+            }
+            Self::Ints(r) => {
+                for (i, d) in buf.iter_mut().enumerate() {
+                    *d = r.at(at + i) as u64;
                 }
             }
             &Self::Steps { a, b, .. } => {
@@ -34,30 +40,32 @@ impl ValidatedValue<'_> {
     fn logical(&self, node: Node) -> ((u8, usize, usize), Words<'_>) {
         let n = node.rows;
         let dense = |at, k| match self.lane(at, k, n) {
-            Lane::I64(xs) => Words::Borrowed(bytemuck::cast_slice(xs)),
+            Lane::Int(r) => match (r.as_i64s(), r.as_bytes()) {
+                (Some(xs), _) => Words::Borrowed(bytemuck::cast_slice(xs)),
+                (_, Some(xs)) => Words::Bytes(xs),
+                _ => Words::Ints(r),
+            },
             Lane::F64(xs) => Words::Borrowed(bytemuck::cast_slice(xs)),
-            Lane::U8(xs) => Words::Bytes(xs),
         };
         match node.kind {
             Data::Leaf(k, storage) => (
-                ((k == Kind::F64) as u8, n, 0),
+                ((k == Lay::Float) as u8, n, 0),
                 match storage {
                     Storage::Dense(at) => dense(at, k),
-                    Storage::Constant(f) => Words::Steps { a: f.value, b: 0, len: n },
                 },
             ),
             Data::Prod { count, .. } => ((2, n, count), Words::Borrowed(&[])),
             Data::List { ends, .. } => (
                 (3, n, 1),
                 match ends {
-                    Ends::Column(at) => dense(at, Kind::I64),
+                    Ends::Column(at) => dense(at, Lay::WORDS),
                     Ends::Stride(k) => Words::Steps { a: k as i64, b: k as i64, len: n },
                 },
             ),
             Data::Sum { count, tags, .. } => (
                 (4, n, count),
                 match tags {
-                    Tags::Columns(t, _) => dense(t, Kind::U8),
+                    Tags::Columns(t, _) => dense(t, Lay::BYTES),
                     Tags::Constant(t) => Words::Steps { a: t as i64, b: 0, len: n },
                 },
             ),

@@ -3,7 +3,7 @@
 //! themselves, with no positions written: `append` of lists of leaves, and `gather_in` by rows of
 //! positions into a list of leaves.
 
-use crate::flat::col::{ColData, ColRef};
+use crate::flat::col::{ColData, ColRef, IntRef, Ints, Off, Offs};
 use crate::flat::heap::{Ends, Heap, Lens, NodeKind, TagsIn, MISS, NONE, V};
 use crate::flat::col::with_int_slice;
 
@@ -130,8 +130,8 @@ impl<'a> Heap<'a> {
         self.list_with(out, V(g))
     }
 
-    /// [`Heap::append`] when every part's elements are a leaf at one storage (i64, u8 or f64):
-    /// the elements and the row ends, each row's parts copied in turn as slices.
+    /// [`Heap::append`] when every part's elements are a leaf at one storage (integers in one
+    /// frame, or floats): the elements and the row ends, each row's parts copied in turn as slices.
     fn append_leaves(&mut self, lists: &[usize], elems: &[usize], rows: usize) -> Option<(ColData, Vec<usize>)> {
         fn go<T: Copy>(parts: &[(&[T], Ends)], rows: usize) -> (Vec<T>, Vec<usize>) {
             let (mut out, mut ends) = (Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum()), Vec::with_capacity(rows));
@@ -155,11 +155,23 @@ impl<'a> Heap<'a> {
         for &e in elems { if !matches!(self.hdrs[e].kind, NodeKind::Leaf { col, .. } if col != NONE) { return None; } }
         let cols: Vec<ColRef> = elems.iter().map(|&e| { let NodeKind::Leaf { col, .. } = self.hdrs[e].kind else { unreachable!() }; self.col(col) }).collect();
         let ends: Vec<Ends> = lists.iter().map(|&l| self.ends(l)).collect();
-        macro_rules! all { ($V:ident) => { cols.iter().map(|c| if let ColRef::$V(s) = c { Some(*s) } else { None }).collect::<Option<Vec<_>>>() } }
-        if let Some(v) = all!(I64) { let (o, e) = go(&v.into_iter().zip(ends).collect::<Vec<_>>(), rows); return Some((ColData::i64(o), e)); }
-        if let Some(v) = all!(U8) { let (o, e) = go(&v.into_iter().zip(ends).collect::<Vec<_>>(), rows); return Some((ColData::u8(o), e)); }
-        if let Some(v) = all!(F64) { let (o, e) = go(&v.into_iter().zip(ends).collect::<Vec<_>>(), rows); return Some((ColData::f64(o), e)); }
-        None
+        // Integers in one frame: their offsets.
+        if let ColRef::Int(r0) = cols[0] {
+            if cols.iter().all(|c| matches!(c, ColRef::Int(r) if r.same_frame(r0))) {
+                let (lo, hi) = cols.iter().map(|c| c.int_bounds()).fold((i64::MAX, i64::MIN), |(l, h), (a, b)| (l.min(a), h.max(b)));
+                fn offs<W: Off>(cols: &[ColRef], ends: Vec<Ends>, rows: usize) -> (Offs, Vec<usize>) {
+                    let v: Vec<&[W]> = cols.iter().map(|c| c.ints_ref().offs_as::<W>().unwrap()).collect();
+                    let (o, e) = go(&v.into_iter().zip(ends).collect::<Vec<_>>(), rows);
+                    (W::wrap(o), e)
+                }
+                let (o, e) = crate::flat::col::by_width!(r0.offs.width(), W => offs::<W>(&cols, ends, rows));
+                return Some((ColData::ints(Ints { base: r0.base, lo, hi, offs: o }), e));
+            }
+            return None;
+        }
+        let v: Option<Vec<&[f64]>> = cols.iter().map(|c| if let ColRef::F64(s) = c { Some(*s) } else { None }).collect();
+        let (o, e) = go(&v?.into_iter().zip(ends).collect::<Vec<_>>(), rows);
+        Some((ColData::f64(o), e))
     }
 
     /// `(X, List<Y>)` → `List<(X, Y)>`: each element paired with its row's `X`, which is routed
@@ -284,11 +296,11 @@ impl<'a> Heap<'a> {
                         return self.list_like(p, g).0;
                     }
                     let abs: Vec<usize> = if col == NONE { Vec::new() } else {
-                        with_int_slice!(self.col(col), |pos| {
+                        with_int_slice!(self.col(col), |pos, v| {
                             let mut abs = Vec::with_capacity(pos.len());
                             for (&(pa, pz), &r) in pspans.iter().zip(owner) {
                                 let (a, z) = spans[r];
-                                abs.extend(pos[pa..pz].iter().map(|&q| { let q = i64::from(q); if q >= 0 && (q as usize) < z - a { a + q as usize } else { MISS } }));
+                                abs.extend(pos[pa..pz].iter().map(|&q| { let q = v(q); if q >= 0 && (q as usize) < z - a { a + q as usize } else { MISS } }));
                             }
                             abs
                         })
@@ -323,10 +335,16 @@ impl<'a> Heap<'a> {
         if pos == NONE || ec == NONE { return None; }
         let pos = self.col(pos);
         Some(match self.col(ec) {
-            ColRef::I64(v) => ColData::i64(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
-            ColRef::U8(v) => ColData::u8(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
-            ColRef::F64(v) => ColData::f64(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
-            ColRef::Const(_) => return None,
+            // A miss reads zero: a frame that does not hold zero is read another way.
+            ColRef::Int(r) if r.base == 0 => {
+                fn go<W: Off>(r: IntRef, pos: ColRef, pspans: &[(usize, usize)], owner: &[usize], spans: &[(usize, usize)]) -> Offs {
+                    W::wrap(with_int_slice!(pos, |pos, v| pick_rows(r.offs_as::<W>().unwrap(), pos, v, pspans, owner, spans)))
+                }
+                let offs = crate::flat::col::by_width!(r.offs.width(), W => go::<W>(r, pos, pspans, owner, spans));
+                ColData::ints(Ints { base: 0, lo: r.lo.min(0), hi: r.hi.max(0), offs })
+            }
+            ColRef::F64(v) => ColData::f64(with_int_slice!(pos, |pos, p| pick_rows(v, pos, p, pspans, owner, spans))),
+            _ => return None,
         })
     }
 
@@ -379,12 +397,11 @@ fn owners(ends: Ends) -> Vec<usize> {
 /// Values of `vals` at row-relative positions: row `i` of the positions (`pspans[i]` of `pos`)
 /// reads its owner's span (`spans[owner[i]]`) of `vals`; a position outside the span reads the
 /// default. One loop over the rows and their positions.
-fn pick_rows<T: Copy + Default, P: Copy>(vals: &[T], pos: &[P], pspans: &[(usize, usize)], owner: &[usize], spans: &[(usize, usize)]) -> Vec<T>
-where i64: From<P> {
+fn pick_rows<T: Copy + Default, P: Copy>(vals: &[T], pos: &[P], p: impl Fn(P) -> i64, pspans: &[(usize, usize)], owner: &[usize], spans: &[(usize, usize)]) -> Vec<T> {
     let mut out = Vec::with_capacity(pos.len());
     for (&(pa, pz), &r) in pspans.iter().zip(owner) {
         let (a, z) = spans[r];
-        out.extend(pos[pa..pz].iter().map(|&q| { let q = i64::from(q); if q >= 0 && (q as usize) < z - a { vals[a + q as usize] } else { T::default() } }));
+        out.extend(pos[pa..pz].iter().map(|&q| { let q = p(q); if q >= 0 && (q as usize) < z - a { vals[a + q as usize] } else { T::default() } }));
     }
     out
 }

@@ -31,7 +31,7 @@ impl<'h> Field<'h> {
     pub fn shape(self) -> Shape {
         let children = |count| (0..count).map(|i| self.child(i).unwrap().shape()).collect();
         match self.node().kind {
-            Data::Leaf(Kind::F64, _) => Shape::Float,
+            Data::Leaf(Lay::Float, _) => Shape::Float,
             Data::Leaf(..) => Shape::Int,
             Data::Prod { count: 0, .. } => Shape::Unit,
             Data::Prod { count, .. } => Shape::Prod(children(count)),
@@ -48,8 +48,8 @@ impl<'h> Field<'h> {
     }
 
     fn words(self, at: Range) -> &'h [i64] {
-        let Lane::I64(xs) = self.value.lane(at, Kind::I64, self.len()) else { unreachable!() };
-        xs
+        let Lane::Int(r) = self.value.lane(at, Lay::WORDS, self.len()) else { unreachable!() };
+        r.as_i64s().expect("words")
     }
 
     /// Borrow an integer leaf for [`crate::with_ints!`].
@@ -57,13 +57,12 @@ impl<'h> Field<'h> {
     pub fn int_reader(self) -> crate::IntReader<'h> {
         let field = self.unwrap_singletons();
         crate::IntReader::from(match field.node().kind {
-            Data::Leaf(k, Storage::Dense(at)) if k.is_int() => field.value.lane(at, k, field.len()).view(),
-            Data::Leaf(_, Storage::Constant(f)) => crate::flat::col::ColRef::Const(f),
+            Data::Leaf(k @ Lay::Int(..), Storage::Dense(at)) => field.value.lane(at, k, field.len()).view(),
             _ => panic!("expected integers"),
         })
     }
 
-    /// This integer leaf's values, borrowed for dense i64 and written out otherwise.
+    /// This integer leaf's values, borrowed for words and written out otherwise.
     /// For sparse reads use [`Self::int_reader`].
     /// Looks through singleton products. Panics if the leaf is not an integer.
     pub fn ints(&self) -> Cow<'h, [i64]> {
@@ -71,8 +70,8 @@ impl<'h> Field<'h> {
     }
 
     pub fn floats(self) -> &'h [f64] {
-        let Data::Leaf(Kind::F64, Storage::Dense(at)) = self.node().kind else { panic!("expected floats") };
-        let Lane::F64(xs) = self.value.lane(at, Kind::F64, self.len()) else { unreachable!() };
+        let Data::Leaf(Lay::Float, Storage::Dense(at)) = self.node().kind else { panic!("expected floats") };
+        let Lane::F64(xs) = self.value.lane(at, Lay::Float, self.len()) else { unreachable!() };
         xs
     }
 
@@ -91,8 +90,8 @@ impl<'h> Field<'h> {
         match tags {
             Tags::Constant(t) => Cow::Owned(vec![t as u8; n]),
             Tags::Columns(at, _) => {
-                let Lane::U8(xs) = self.value.lane(at, Kind::U8, n) else { unreachable!() };
-                Cow::Borrowed(xs)
+                let Lane::Int(r) = self.value.lane(at, Lay::BYTES, n) else { unreachable!() };
+                Cow::Borrowed(r.as_bytes().expect("tags are bytes"))
             }
         }
     }
@@ -102,9 +101,8 @@ impl<'h> Field<'h> {
             return None;
         }
         match self.node().kind {
-            Data::Leaf(Kind::F64, _) => Some(Scalar::float(self.floats()[0])),
+            Data::Leaf(Lay::Float, _) => Some(Scalar::float(self.floats()[0])),
             Data::Leaf(k, Storage::Dense(at)) => Some(Scalar::Int(self.value.lane(at, k, 1).view().int(0))),
-            Data::Leaf(_, Storage::Constant(f)) => Some(Scalar::Int(f.value)),
             _ => None,
         }
     }
@@ -113,7 +111,7 @@ impl<'h> Field<'h> {
     pub(crate) fn preview(self) -> String {
         if self.len() != 1 { return format!("{} rows", self.len()); }
         match self.node().kind {
-            Data::Leaf(Kind::F64, _) => format!("{:?}", self.floats()[0]),
+            Data::Leaf(Lay::Float, _) => format!("{:?}", self.floats()[0]),
             Data::Leaf(..) => self.ints()[0].to_string(),
             Data::Prod { count: 0, .. } => "()".into(),
             Data::Prod { count, .. } => format!("tuple({count} fields)"),
