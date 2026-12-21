@@ -52,20 +52,22 @@ impl<'h> Field<'h> {
         xs
     }
 
+    /// Borrow an integer leaf for [`crate::with_ints!`].
+    /// Looks through singleton products, like [`Self::ints`].
+    pub fn int_reader(self) -> crate::IntReader<'h> {
+        let field = self.unwrap_singletons();
+        crate::IntReader::from(match field.node().kind {
+            Data::Leaf(k, Storage::Dense(at)) if k.is_int() => field.value.lane(at, k, field.len()).view(),
+            Data::Leaf(_, Storage::Formula(f)) => crate::flat::col::ColRef::Affine(f),
+            _ => panic!("expected integers"),
+        })
+    }
+
     /// This integer leaf's values, borrowed for dense i64 and written out otherwise.
+    /// For sparse reads use [`Self::int_reader`].
     /// Looks through singleton products. Panics if the leaf is not an integer.
     pub fn ints(&self) -> Cow<'h, [i64]> {
-        let field = self.unwrap_singletons();
-        let n = field.len();
-        match field.node().kind {
-            Data::Leaf(Kind::I64, Storage::Dense(at)) => Cow::Borrowed(field.words(at)),
-            Data::Leaf(Kind::U8, Storage::Dense(at)) => {
-                let Lane::U8(xs) = field.value.lane(at, Kind::U8, n) else { unreachable!() };
-                Cow::Owned(xs.iter().map(|&x| x as i64).collect())
-            }
-            Data::Leaf(_, Storage::Formula(f)) => Cow::Owned(f.to_vec()),
-            _ => panic!("expected integers"),
-        }
+        self.int_reader().into_cow()
     }
 
     pub fn floats(self) -> &'h [f64] {

@@ -244,18 +244,15 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// A leaf's elements as `i64`: borrowed when stored as `i64`, widened when stored narrower.
+    /// Borrow an integer leaf for [`crate::with_ints!`].
+    pub fn int_reader(&self, v: &V) -> crate::IntReader<'_> {
+        crate::IntReader::from(self.int_col(v))
+    }
+
+    /// A leaf's elements as `i64`, borrowed when stored as `i64` and widened into a copy
+    /// when stored narrower. For sparse reads use [`Self::int_reader`].
     pub fn ints(&self, v: &V) -> Cow<'_, [i64]> {
-        match self.hdrs[v.id()].kind {
-            NodeKind::Leaf { col, .. } if col == NONE => Cow::Borrowed(&[]),
-            NodeKind::Leaf { col, .. } => match self.col(col) {
-                ColRef::I64(s) => Cow::Borrowed(s),
-                ColRef::U8(s) => Cow::Owned(s.iter().map(|&x| x as i64).collect()),
-                ColRef::Affine(f) => Cow::Owned(f.to_vec()),
-                ColRef::F64(_) => panic!("integers expected, found floats"),
-            },
-            k => panic!("integers expected, found {k:?}"),
-        }
+        self.int_reader(v).into_cow()
     }
 
     /// The constant an integer leaf holds, if it is an affine constant.
