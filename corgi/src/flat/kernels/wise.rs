@@ -595,7 +595,7 @@ impl<'a> Heap<'a> {
     /// `out`. The storages are matched once, and each pair is
     /// one slice comparison (floats by their keys; integers in one frame by their offsets, which
     /// order as the integers do; integers in different frames element by element
-    /// through their readers). A missed row is empty.
+    /// through their readers). A missed row is an empty range.
     fn row_signs<const EQ: bool>(&self, a: usize, b: usize, sa: &[(usize, usize)], sb: &[(usize, usize)], out: &mut Vec<i8>) {
         match (self.leaf_ref(a).expect("a leaf"), self.leaf_ref(b).expect("a leaf")) {
             (ColRef::Int(x), ColRef::Int(y)) if x.orders_with(y) => with_offs!(x.offs, |xs| {
@@ -669,13 +669,18 @@ impl<'a> Heap<'a> {
         let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
         // Lists of leaves: each pair of rows compared as two slices. The row ends are read in a
         // pass of their own, so that the comparison is compiled for the elements' storages only,
-        // not for each pairing of those with the ends' storages; a block of pairs at a time, so
-        // that the ranges take no memory in proportion to the pairs.
+        // not for each pairing of those with the ends' storages. (Matching the ends' storage at
+        // each read instead slowed equality of short text more.) A block of pairs at a time, into
+        // the same two buffers, so that the ranges stay in cache whatever the number of pairs.
         if self.leaf_ref(ea).is_some() && self.leaf_ref(eb).is_some() {
             const PAIRS: usize = 1024;
             let mut out = Vec::with_capacity(n);
+            let (mut sa, mut sb) = (Vec::with_capacity(n.min(PAIRS)), Vec::with_capacity(n.min(PAIRS)));
             for (ia, ib) in ia.chunks(PAIRS).zip(ib.chunks(PAIRS)) {
-                self.row_signs::<EQ>(ea, eb, &self.spans_of(a, ia), &self.spans_of(b, ib), &mut out);
+                (sa.clear(), sb.clear());
+                self.spans_into(a, ia, &mut sa);
+                self.spans_into(b, ib, &mut sb);
+                self.row_signs::<EQ>(ea, eb, &sa, &sb, &mut out);
             }
             return out;
         }

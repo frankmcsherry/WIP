@@ -1351,6 +1351,34 @@ mod sort_random {
         assert_eq!(h.survey(&b, &a), vec![crate::Run::A(0, 3)]);
     }
 
+    /// Lists of leaves compare a block of pairs at a time: numbers of pairs about the block's
+    /// size, by ragged and even rows, with missed rows, against the comparison of plain rows.
+    #[test]
+    fn list_compare_across_blocks_of_pairs() {
+        let mut r = Rng(0x51ab_1e5e_77aa_0913);
+        let rows = 97;
+        let lens: Vec<usize> = (0..rows).map(|_| r.below(4) as usize).collect();
+        let ends: Vec<usize> = lens.iter().scan(0, |z, n| { *z += n; Some(*z) }).collect();
+        let xs: Vec<i64> = (0..*ends.last().unwrap()).map(|_| r.below(3) as i64).collect();
+        let ys: Vec<i64> = (0..2 * rows).map(|_| r.below(3) as i64).collect();
+        let mut h = Heap::new();
+        let ex = h.leaf(ColData::u8(xs.iter().map(|&x| x as u8).collect()));
+        let ragged = h.list_with(ends.clone(), ex);
+        let ey = h.leaf(ColData::i64(ys.clone()));
+        let even = h.list(crate::flat::heap::BoundsIn::Stride { k: 2, rows }, ey);
+        // Rows from `rows` on are missed, and read as the empty list.
+        let left = |i: usize| if i < rows { &xs[ends[i] - lens[i]..ends[i]] } else { &[] };
+        let right = |j: usize| if j < rows { &ys[2 * j..2 * j + 2] } else { &[] };
+        for n in [0, 1, 1023, 1024, 1025, 3000] {
+            let ia: Vec<usize> = (0..n).map(|_| r.below(rows as u64 + 5) as usize).collect();
+            let ib: Vec<usize> = (0..n).map(|_| r.below(rows as u64 + 5) as usize).collect();
+            let order: Vec<i8> = ia.iter().zip(&ib).map(|(&i, &j)| left(i).cmp(right(j)) as i8).collect();
+            assert_eq!(h.signs(ragged.id(), even.id(), &ia, &ib), order, "{n} pairs");
+            let differ: Vec<i8> = order.iter().map(|&o| (o != 0) as i8).collect();
+            assert_eq!(h.equal_idx(&ragged, &even, &ia, &ib), differ, "{n} pairs");
+        }
+    }
+
     /// The sort against `signs`, the flat engine's structural comparison: each segment in order,
     /// runs starting exactly where neighbours differ, equal rows in their input order, and the
     /// ranks ordered as the rows.
