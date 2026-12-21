@@ -591,20 +591,20 @@ impl<'a> Heap<'a> {
     }
 
     /// The order of pairs of ranges `sa` and `sb` of leaves `a` and `b` (list rows, as element
-    /// ranges), compared as slices up to their first difference: `None` when the
-    /// elements are not leaves. The storages are matched once, and each pair is
+    /// ranges), compared as slices up to their first difference and appended to
+    /// `out`. The storages are matched once, and each pair is
     /// one slice comparison (floats by their keys; integers in one frame by their offsets, which
     /// order as the integers do; integers in different frames element by element
     /// through their readers). A missed row is empty.
-    fn row_signs<const EQ: bool>(&self, a: usize, b: usize, sa: &[(usize, usize)], sb: &[(usize, usize)]) -> Option<Vec<i8>> {
-        Some(match (self.leaf_ref(a)?, self.leaf_ref(b)?) {
+    fn row_signs<const EQ: bool>(&self, a: usize, b: usize, sa: &[(usize, usize)], sb: &[(usize, usize)], out: &mut Vec<i8>) {
+        match (self.leaf_ref(a).expect("a leaf"), self.leaf_ref(b).expect("a leaf")) {
             (ColRef::Int(x), ColRef::Int(y)) if x.orders_with(y) => with_offs!(x.offs, |xs| {
                 let ys = y.offs_as().expect("one frame");
-                by_spans(sa, sb, |(a0, a1), (b0, b1)| compare::<EQ, _>(&xs[a0..a1], &ys[b0..b1]))
+                by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare::<EQ, _>(&xs[a0..a1], &ys[b0..b1]))
             }),
-            (ColRef::F64(x), ColRef::F64(y)) => by_spans(sa, sb, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>(x[a0..a1].iter().copied().map(key), y[b0..b1].iter().copied().map(key))),
-            (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_spans(sa, sb, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>((a0..a1).map(&x), (b0..b1).map(&y))))),
-        })
+            (ColRef::F64(x), ColRef::F64(y)) => by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>(x[a0..a1].iter().copied().map(key), y[b0..b1].iter().copied().map(key))),
+            (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>((a0..a1).map(&x), (b0..b1).map(&y))))),
+        }
     }
 
     /// The structural order of row pairs: for each `k`, the sign of comparing row `ia[k]` of node
@@ -667,11 +667,19 @@ impl<'a> Heap<'a> {
     fn list_signs<const EQ: bool>(&self, a: usize, b: usize, ea: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
         let n = ia.len();
         let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
-        // The row ends are read in a pass of their own, so that the loops below are compiled for
-        // the elements' storages only, not for each pairing of those with the ends' storages.
+        // Lists of leaves: each pair of rows compared as two slices. The row ends are read in a
+        // pass of their own, so that the comparison is compiled for the elements' storages only,
+        // not for each pairing of those with the ends' storages; a block of pairs at a time, so
+        // that the ranges take no memory in proportion to the pairs.
+        if self.leaf_ref(ea).is_some() && self.leaf_ref(eb).is_some() {
+            const PAIRS: usize = 1024;
+            let mut out = Vec::with_capacity(n);
+            for (ia, ib) in ia.chunks(PAIRS).zip(ib.chunks(PAIRS)) {
+                self.row_signs::<EQ>(ea, eb, &self.spans_of(a, ia), &self.spans_of(b, ib), &mut out);
+            }
+            return out;
+        }
         let (sa, sb) = (self.spans_of(a, ia), self.spans_of(b, ib));
-        // Lists of leaves: each pair of rows compared as two slices.
-        if let Some(out) = self.row_signs::<EQ>(ea, eb, &sa, &sb) { return out; }
         // Elements of one value decide nothing: rows order by their lengths.
         if self.one_value(ea) { return sa.iter().zip(&sb).map(|(x, y)| compare::<EQ, _>(&(x.1 - x.0), &(y.1 - y.0))).collect(); }
         // Lists of anything else: position by position over the pairs still tied, so a
@@ -722,9 +730,9 @@ impl<'a> Heap<'a> {
     }
 }
 
-/// Pairs of element ranges compared by `f`.
-fn by_spans(sa: &[(usize, usize)], sb: &[(usize, usize)], f: impl Fn((usize, usize), (usize, usize)) -> i8) -> Vec<i8> {
-    sa.iter().zip(sb).map(|(&x, &y)| f(x, y)).collect()
+/// Pairs of element ranges compared by `f`, appended to `out`.
+fn by_spans(sa: &[(usize, usize)], sb: &[(usize, usize)], out: &mut Vec<i8>, f: impl Fn((usize, usize), (usize, usize)) -> i8) {
+    out.extend(sa.iter().zip(sb).map(|(&x, &y)| f(x, y)));
 }
 
 /// Equality and ordering share the descent through fields, lanes and routes.
