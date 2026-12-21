@@ -685,12 +685,19 @@ impl<'a> Heap<'a> {
 
     /// Element ranges for a batch of list rows. A missed row represents the empty list.
     pub(crate) fn spans_of(&self, n: usize, rows: &[usize]) -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(rows.len());
+        self.spans_into(n, rows, &mut out);
+        out
+    }
+
+    /// [`Heap::spans_of`], appended to `out`.
+    pub(crate) fn spans_into(&self, n: usize, rows: &[usize], out: &mut Vec<(usize, usize)>) {
         match self.ends(n) {
-            Ends::Col(e) => rows.iter().map(|&r| match e.get(r) {
+            Ends::Col(e) => out.extend(rows.iter().map(|&r| match e.get(r) {
                 Some(&end) => (if r == 0 { 0 } else { e[r - 1] as usize }, end as usize),
                 None => (0, 0),
-            }).collect(),
-            e @ Ends::Stride { .. } => rows.iter().map(|&r| e.span(r)).collect(),
+            })),
+            e @ Ends::Stride { .. } => out.extend(rows.iter().map(|&r| e.span(r))),
         }
     }
 

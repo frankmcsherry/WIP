@@ -54,7 +54,7 @@ How the kernels are held to their shape:
 - A column's storage is matched once, outside the loop over its rows: `with_ints` and `with_int_slice` (in `col.rs`) bind a reader or a slice per storage, and `lanes_of` and `spans_of` read a sum's lanes and a list's rows for many rows at once.
 - Narrow columns stay narrow through ops whose result fits (bytes through min, max, bitwise ops and select), and integers are read at their storage rather than widened.
 - The sort goes a column at a time, by the contract datatoad's and corgi's sorts share; its work follows the runs still tied, and it hands back the sorted columns it produces. Find narrows each needle's range a column at a time.
-- Positions that follow from structure (row spans, row-relative offsets, delimiters) are computed in the loop that uses them, not written out as columns first: gather by rows of positions, append and split each go in one pass. Measured: writing such index columns cost up to 2x against walking the rows.
+- Positions that follow from structure (row spans, row-relative offsets, delimiters) are computed in the loop that uses them, not written out as columns first: gather by rows of positions, append and split each go in one pass. Measured: writing such index columns cost up to 2x against walking the rows. The comparison of lists of leaves is an exception: it writes both sides' row spans, 1,024 pairs at a time, so as to be compiled for the elements' storages alone.
 
 Known open items:
 
