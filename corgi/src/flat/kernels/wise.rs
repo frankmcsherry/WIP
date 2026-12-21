@@ -8,7 +8,7 @@
 use crate::{Pred, Scalar, ShiftOp};
 use crate::flat::col::{block_buf, canon, f64_of_key, key, ColData, ColRef, IntWriter, Ints, Kind, Off, Offs, BLOCK};
 use crate::flat::col::{with_int_slice, with_ints, with_offs};
-use crate::flat::heap::{slot_data_mut, Ends, Heap, NodeKind, Slot, EMPTY_INTS, NONE, V};
+use crate::flat::heap::{slot_data_mut, Heap, NodeKind, Slot, EMPTY_INTS, NONE, V};
 use crate::flat::heap::path::Path;
 use std::hint::select_unpredictable;
 
@@ -590,20 +590,20 @@ impl<'a> Heap<'a> {
         with_ints_or_zero!(ca, |x| with_ints_or_zero!(cb, |y| go::<EQ, _>(x, y, ia, ib)))
     }
 
-    /// The order of row pairs of lists whose elements are leaves `a` and `b`, rows given by row
-    /// ends `ra` and `rb`, compared as slices up to their first difference: `None` when the
-    /// elements are not leaves. The storages and the row ends are matched once, and each pair is
+    /// The order of pairs of ranges `sa` and `sb` of leaves `a` and `b` (list rows, as element
+    /// ranges), compared as slices up to their first difference: `None` when the
+    /// elements are not leaves. The storages are matched once, and each pair is
     /// one slice comparison (floats by their keys; integers in one frame by their offsets, which
     /// order as the integers do; integers in different frames element by element
     /// through their readers). A missed row is empty.
-    fn row_signs<const EQ: bool>(&self, a: usize, b: usize, ra: Ends, rb: Ends, ia: &[usize], ib: &[usize]) -> Option<Vec<i8>> {
+    fn row_signs<const EQ: bool>(&self, a: usize, b: usize, sa: &[(usize, usize)], sb: &[(usize, usize)]) -> Option<Vec<i8>> {
         Some(match (self.leaf_ref(a)?, self.leaf_ref(b)?) {
             (ColRef::Int(x), ColRef::Int(y)) if x.orders_with(y) => with_offs!(x.offs, |xs| {
                 let ys = y.offs_as().expect("one frame");
-                by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| compare::<EQ, _>(&xs[a0..a1], &ys[b0..b1]))
+                by_spans(sa, sb, |(a0, a1), (b0, b1)| compare::<EQ, _>(&xs[a0..a1], &ys[b0..b1]))
             }),
-            (ColRef::F64(x), ColRef::F64(y)) => by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>(x[a0..a1].iter().copied().map(key), y[b0..b1].iter().copied().map(key))),
-            (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_ends(ra, rb, ia, ib, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>((a0..a1).map(&x), (b0..b1).map(&y))))),
+            (ColRef::F64(x), ColRef::F64(y)) => by_spans(sa, sb, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>(x[a0..a1].iter().copied().map(key), y[b0..b1].iter().copied().map(key))),
+            (ca, cb) => with_ints!(ca, |x| with_ints!(cb, |y| by_spans(sa, sb, |(a0, a1), (b0, b1)| compare_iter::<EQ, _>((a0..a1).map(&x), (b0..b1).map(&y))))),
         })
     }
 
@@ -667,11 +667,11 @@ impl<'a> Heap<'a> {
     fn list_signs<const EQ: bool>(&self, a: usize, b: usize, ea: usize, ia: &[usize], ib: &[usize]) -> Vec<i8> {
         let n = ia.len();
         let NodeKind::List { elems: eb, .. } = self.hdrs[b].kind else { panic!("compare: shape mismatch") };
+        // The row ends are read in a pass of their own, so that the loops below are compiled for
+        // the elements' storages only, not for each pairing of those with the ends' storages.
+        let (sa, sb) = (self.spans_of(a, ia), self.spans_of(b, ib));
         // Lists of leaves: each pair of rows compared as two slices.
-        let (ra, rb) = (self.ends(a), self.ends(b));
-        if let Some(out) = self.row_signs::<EQ>(ea, eb, ra, rb, ia, ib) { return out; }
-        let sa: Vec<(usize, usize)> = ia.iter().map(|&r| ra.span(r)).collect();
-        let sb: Vec<(usize, usize)> = ib.iter().map(|&r| rb.span(r)).collect();
+        if let Some(out) = self.row_signs::<EQ>(ea, eb, &sa, &sb) { return out; }
         // Elements of one value decide nothing: rows order by their lengths.
         if self.one_value(ea) { return sa.iter().zip(&sb).map(|(x, y)| compare::<EQ, _>(&(x.1 - x.0), &(y.1 - y.0))).collect(); }
         // Lists of anything else: position by position over the pairs still tied, so a
@@ -722,23 +722,9 @@ impl<'a> Heap<'a> {
     }
 }
 
-/// Pairs of rows compared by `f` on their element ranges, rows given by row ends `ra` and `rb`
-/// (a row past the ends, a miss, is empty): one loop for each pairing of row-end storages.
-fn by_ends(ra: Ends, rb: Ends, ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> i8) -> Vec<i8> {
-    fn go(sa: impl Fn(usize) -> (usize, usize), sb: impl Fn(usize) -> (usize, usize), ia: &[usize], ib: &[usize], f: impl Fn((usize, usize), (usize, usize)) -> i8) -> Vec<i8> {
-        ia.iter().zip(ib).map(|(&i, &j)| f(sa(i), sb(j))).collect()
-    }
-    fn col<W: Off>(e: &[W], base: i64) -> impl Fn(usize) -> (usize, usize) + '_ {
-        let end = move |r: usize| base.wrapping_add(e[r].get() as i64) as usize;
-        move |r| if r < e.len() { (if r == 0 { 0 } else { end(r - 1) }, end(r)) } else { (0, 0) }
-    }
-    fn stride(k: usize, rows: usize) -> impl Fn(usize) -> (usize, usize) { move |r| if r < rows { (k * r, k * (r + 1)) } else { (0, 0) } }
-    match (ra, rb) {
-        (Ends::Col(p), Ends::Col(q)) => with_offs!(p.offs, |ps| with_offs!(q.offs, |qs| go(col(ps, p.base), col(qs, q.base), ia, ib, f))),
-        (Ends::Col(p), Ends::Stride { k, rows }) => with_offs!(p.offs, |ps| go(col(ps, p.base), stride(k, rows), ia, ib, f)),
-        (Ends::Stride { k, rows }, Ends::Col(q)) => with_offs!(q.offs, |qs| go(stride(k, rows), col(qs, q.base), ia, ib, f)),
-        (Ends::Stride { k, rows }, Ends::Stride { k: j, rows: n }) => go(stride(k, rows), stride(j, n), ia, ib, f),
-    }
+/// Pairs of element ranges compared by `f`.
+fn by_spans(sa: &[(usize, usize)], sb: &[(usize, usize)], f: impl Fn((usize, usize), (usize, usize)) -> i8) -> Vec<i8> {
+    sa.iter().zip(sb).map(|(&x, &y)| f(x, y)).collect()
 }
 
 /// Equality and ordering share the descent through fields, lanes and routes.
