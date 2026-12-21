@@ -9,7 +9,9 @@ pub(super) const MAGIC: u64 = u64::from_le_bytes(*b"CORGIAR1");
 #[derive(Clone, Copy)]
 pub(super) enum Record {
     Dense(Kind),
-    Formula(Kind, i64, i64),
+    /// A leaf of one integer repeated. On the wire it is the record of an integer formula
+    /// `a + b * i`, whose step `b` must be zero.
+    Fill(Kind, i64),
     Prod(usize),
     Lengths(bool),
     Stride(usize),
@@ -36,7 +38,7 @@ impl Record {
                     Kind::F64 => 2,
                 },
             ]),
-            Self::Formula(k, a, b) => out.extend([0, if k == Kind::U8 { 3 } else { 4 }, a as u64, b as u64]),
+            Self::Fill(k, a) => out.extend([0, if k == Kind::U8 { 3 } else { 4 }, a as u64, 0]),
             Self::Prod(n) => out.extend([1, n as u64]),
             Self::Lengths(wide) => out.extend([2, wide as u64]),
             Self::Stride(k) => out.extend([2, 2, k as u64]),
@@ -48,11 +50,7 @@ impl Record {
     pub(super) fn check(self, rows: usize) -> Result<()> {
         let n = i64::try_from(rows).map_err(|_| OVERFLOW)?;
         match self {
-            Self::Formula(Kind::U8, a, b) if b != 0 || !(0..=255).contains(&a) => Err(INVALID),
-            Self::Formula(_, a, b) if n > 0 => {
-                b.checked_mul(n - 1).and_then(|p| a.checked_add(p)).ok_or(OVERFLOW)?;
-                Ok(())
-            }
+            Self::Fill(Kind::U8, a) if !(0..=255).contains(&a) => Err(INVALID),
             Self::Stride(k) => {
                 i64::try_from(k).map_err(|_| OVERFLOW)?.checked_mul(n).ok_or(OVERFLOW)?;
                 Ok(())
@@ -85,7 +83,10 @@ impl<'a> Cursor<'a> {
             (0, 1) => Dense(Kind::I64),
             (0, 2) => Dense(Kind::F64),
             (0, k @ (3 | 4)) => {
-                Formula(if k == 3 { Kind::U8 } else { Kind::I64 }, self.word()? as i64, self.word()? as i64)
+                let (a, b) = (self.word()? as i64, self.word()? as i64);
+                // A step is no longer a storage: only a constant loads.
+                if b != 0 { return Err(INVALID); }
+                Fill(if k == 3 { Kind::U8 } else { Kind::I64 }, a)
             }
             (1, n) => Prod(n),
             (2, w @ 0..=1) => Lengths(w == 1),
@@ -264,7 +265,7 @@ impl<'a> ValidatedValue<'a> {
                     // Assign the range once all controls have been consumed.
                     Data::Leaf(k, Storage::Dense(Range::Work(0)))
                 }
-                Record::Formula(k, a, b) => Data::Leaf(k, Storage::Formula(Affine { a, b, len: rows })),
+                Record::Fill(k, a) => Data::Leaf(k, Storage::Constant(Const::new(a, rows))),
                 Record::Prod(count) => {
                     for c in children {
                         c.rows = rows;

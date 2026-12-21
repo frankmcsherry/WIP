@@ -1,7 +1,7 @@
 //! Batch operations on working values. Every handle belongs to one heap.
 //! Passing a handle by value transfers it, including on error.
 use crate::flat::{
-    col::{Affine, ColData, Lane},
+    col::{ColData, Lane},
     heap::{BoundsIn, Ends, NodeKind, TagsIn},
 };
 use crate::{Demand, Graph, Handle as V, Heap, NumOp, Shape};
@@ -47,7 +47,7 @@ impl<'h> Heap<'h> {
     /// Stable structural order and run starts. Empty ends mean one segment.
     pub fn sort_segments(&mut self, v: &V, ends: &[i64]) -> (Vec<usize>, Vec<bool>) {
         let segments = if ends.is_empty() {
-            Ends::Affine(Affine::stride(self.rows(v), 1))
+            Ends::Stride { k: self.rows(v), rows: 1 }
         } else {
             assert!(ends[0] >= 0 && ends.windows(2).all(|w| w[0] <= w[1]));
             assert_eq!(ends.last().copied(), Some(self.rows(v) as i64));

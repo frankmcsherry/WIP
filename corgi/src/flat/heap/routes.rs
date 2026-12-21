@@ -3,15 +3,14 @@
 //! through routes resolve them in place with [`Heap::flat`], one level deep: leaves are copied,
 //! and everything else becomes a route.
 
-use crate::flat::col::{Affine, ColData, ColRef, Kind};
+use crate::flat::col::{ColData, ColRef, Kind};
 use crate::flat::col::{by_kind, with_ints};
-use crate::flat::heap::{BoundsIn, Ends, Header, Heap, Lens, NodeKind, Slot, MISS, NONE, V};
+use crate::flat::heap::{BoundsIn, Ends, Header, Heap, Lens, NodeKind, Slot, SumOffs, MISS, NONE, V};
 
-/// An affine sequence lies in an interval exactly when both endpoints do,
-/// including when the slope is negative. Dense positions need a scan.
+/// A constant lies in an interval when its value does. Dense positions need a scan.
 fn positions_in(at: ColRef<'_>, range: std::ops::Range<i64>) -> bool {
     match at {
-        ColRef::Affine(f) => f.len == 0 || (range.contains(&f.a) && range.contains(&f.at(f.len - 1))),
+        ColRef::Const(f) => f.len == 0 || range.contains(&f.value),
         _ => with_ints!(at, |q| (0..at.len()).all(|i| range.contains(&q(i)))),
     }
 }
@@ -115,10 +114,10 @@ impl<'a> Heap<'a> {
                 }
                 // Every row in one lane is a constant tag, at the row numbers, as a gather makes it.
                 let (t, o) = match one_lane {
-                    Some(l) => (self.push_affine(Affine::constant(l as i64, rows)), self.push_affine(Affine::iota(rows))),
+                    Some(l) => (self.push_const(l as i64, rows), SumOffs::Iota),
                     None => (
                         self.push_col(Slot::Local(ColData::u8(lane_of.iter().map(|&l| l as u8).collect()))),
-                        self.push_col(Slot::Local(ColData::i64(by.places))),
+                        SumOffs::Col(self.push_col(Slot::Local(ColData::i64(by.places)))),
                     ),
                 };
                 let (start, n) = self.push_kids(out);
@@ -173,7 +172,7 @@ impl<'a> Heap<'a> {
         V(self.route(base.0, positions.0))
     }
 
-    /// Keep the source kind even when a byte fill uses an affine column.
+    /// Keep the source kind even when a byte fill uses a constant column.
     pub(crate) fn routed_leaf(&mut self, kind: Kind, data: ColData) -> V {
         let rows = data.len();
         let col = self.push_col(Slot::Local(data));
@@ -197,10 +196,10 @@ impl<'a> Heap<'a> {
             return self.routed_leaf(kind, self.col(col).repeat_first(rows)).0;
         }
         let data = match (col != NONE).then(|| self.col(col)) {
-            // An affine column has no slice to read: its rows are computed, and written at its
-            // storage (`i64`, or bytes for a byte constant read with misses).
-            Some(ColRef::Affine(f)) => {
-                let xs: Vec<i64> = with_ints!(at, |q| (0..rows).map(|i| { let o = q(i) as usize; if o < len { f.at(o) } else { 0 } }).collect());
+            // A constant column has no slice to read: its rows are its value, or zero for a miss,
+            // written at its storage (`i64`, or bytes for a byte constant read with misses).
+            Some(ColRef::Const(f)) => {
+                let xs: Vec<i64> = with_ints!(at, |q| (0..rows).map(|i| { let o = q(i) as usize; if o < len { f.value } else { 0 } }).collect());
                 match kind { Kind::U8 => ColData::u8(xs.into_iter().map(|x| x as u8).collect()), _ => ColData::i64(xs) }
             }
             c => by_kind!(kind, T => {
@@ -230,7 +229,7 @@ impl<'a> Heap<'a> {
         self.col(col).map_ints(|p| p as usize)
     }
 
-    /// Route `positions`, as stored (affine for a constant row): a miss is -1, which reads back
+    /// Route `positions`, as stored (a constant for a constant row): a miss is -1, which reads back
     /// as `MISS` through `as usize`.
     pub(crate) fn positions(&self, positions: usize) -> ColRef<'_> {
         match self.hdrs[positions].kind {
@@ -251,7 +250,7 @@ impl<'a> Heap<'a> {
             let rows = b.rows();
             let spans = with_ints!(at, |p| match b {
                 Ends::Col(e) => (0..at.len()).map(|i| { let q = p(i) as usize; if q < rows { (if q == 0 { 0 } else { e[q - 1] as usize }, e[q] as usize) } else { (0, 0) } }).collect(),
-                Ends::Affine(_) => (0..at.len()).map(|i| { let q = p(i) as usize; if q < rows { (b.start(q), b.end(q)) } else { (0, 0) } }).collect(),
+                Ends::Stride { .. } => (0..at.len()).map(|i| { let q = p(i) as usize; if q < rows { (b.start(q), b.end(q)) } else { (0, 0) } }).collect(),
             });
             return (elems, spans);
         }

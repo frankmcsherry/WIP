@@ -6,8 +6,8 @@
 //! routes and gather depend on each other, and both live in the arena's module.
 
 use crate::flat::col::{by_kind, with_ints};
-use crate::flat::col::{Affine, ColData, ColRef, Kind};
-use crate::flat::heap::{Ends, Heap, NodeKind, Slot, MISS, NONE, V};
+use crate::flat::col::{ColData, ColRef, Kind};
+use crate::flat::heap::{Ends, Heap, ListEnds, NodeKind, Slot, SumOffs, MISS, NONE, V};
 use crate::flat::kernels::by_lane;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -83,10 +83,10 @@ impl<'a> Heap<'a> {
                 if let [src] = ids {
                     if let Some(k) = self.const_int(&V(*src)) {
                         let len = self.hdrs[*src].rows;
-                        if !by_rows || starts.iter().all(|&o| o < len) { return self.affine_leaf(Affine::constant(k, rows), kind).0; }
+                        if !by_rows || starts.iter().all(|&o| o < len) { return self.const_leaf(k, rows, kind).0; }
                     }
                 }
-                // Integers stored at different widths, or affine, are read at their own storage
+                // Integers stored at different widths, or constants, are read at their own storage
                 // and written as `i64`, or as bytes when every source stands for bytes (a byte
                 // constant among them).
                 let Some(kind) = self.slice_kind(ids) else {
@@ -166,7 +166,7 @@ impl<'a> Heap<'a> {
                             let shift = acc - ra as i64;
                             match e {
                                 Ends::Col(c) => ends.extend(c[a..z].iter().map(|&x| x + shift)),
-                                Ends::Affine(_) => ends.extend((a..z).map(|r| e.end(r) as i64 + shift)),
+                                Ends::Stride { .. } => ends.extend((a..z).map(|r| e.end(r) as i64 + shift)),
                             }
                         }
                         acc += (rz - ra) as i64;
@@ -176,8 +176,8 @@ impl<'a> Heap<'a> {
                 });
                 let elems = self.gather_runs(&eids, tags, &ea, Lens::Each(&el));
                 let ends = match (uniform, stride) {
-                    (true, k) => self.push_affine(Affine::stride(k.unwrap_or(0), rows)),
-                    _ => self.push_col(Slot::Local(ColData::i64(ends))),
+                    (true, k) => ListEnds::Stride(k.unwrap_or(0)),
+                    _ => ListEnds::Col(self.push_col(Slot::Local(ColData::i64(ends)))),
                 };
                 self.push(rows, NodeKind::List { ends, elems })
             }
@@ -212,11 +212,11 @@ impl<'a> Heap<'a> {
                 // Every row in one lane is a constant tag, at the row numbers.
                 let one_lane = (0..n).find(|&l| by.lane(l).len() == rows);
                 let (t, o) = match one_lane {
-                    Some(l) => (self.push_affine(Affine::constant(l as i64, rows)), self.push_affine(Affine::iota(rows))),
+                    Some(l) => (self.push_const(l as i64, rows), SumOffs::Iota),
                     None => {
                         let mut t8 = Vec::new();
                         t8.extend(lane_of.iter().map(|&l| l as u8));
-                        (self.push_col(Slot::Local(ColData::u8(t8))), self.push_col(Slot::Local(ColData::i64(by.places))))
+                        (self.push_col(Slot::Local(ColData::u8(t8))), SumOffs::Col(self.push_col(Slot::Local(ColData::i64(by.places)))))
                     }
                 };
                 let (start, n) = self.push_kids(out);
@@ -285,8 +285,8 @@ impl<'a> Heap<'a> {
                 }
             }
             NodeKind::List { ends, elems } => {
-                let ends = self.truncate_col(ends, n);
-                let total = if n == 0 { 0 } else { self.col(ends).int(n - 1) as usize };
+                let ends = match ends { ListEnds::Stride(k) => ListEnds::Stride(k), ListEnds::Col(c) => ListEnds::Col(self.truncate_col(c, n)) };
+                let total = match ends { _ if n == 0 => 0, ListEnds::Stride(k) => k * n, ListEnds::Col(c) => self.col(c).int(n - 1) as usize };
                 let e = self.prefix(V(elems), total);
                 self.hdrs[id].kind = NodeKind::List { ends, elems: e.0 };
             }
@@ -332,14 +332,14 @@ impl<'a> Heap<'a> {
     }
 
     /// The storage that leaves `ids` share as slices, as [`Heap::common_kind`]; `None` also when a
-    /// leaf is affine, which has no slice to read.
+    /// leaf is a constant, which has no slice to read.
     pub(super) fn slice_kind(&self, ids: &[usize]) -> Option<Kind> {
-        let affine = ids.iter().any(|&s| matches!(self.hdrs[s].kind, NodeKind::Leaf { col, .. } if col != NONE && self.col(col).affine().is_some()));
-        if affine { None } else { self.common_kind(ids) }
+        let constant = ids.iter().any(|&s| matches!(self.hdrs[s].kind, NodeKind::Leaf { col, .. } if col != NONE && self.col(col).constant().is_some()));
+        if constant { None } else { self.common_kind(ids) }
     }
 
     /// Integer leaves `ids` read at rows `offs` (row `i` from source `tags[i]`) as `i64`, each at
-    /// its own storage (an affine column as `a + b * i`). A position past a source's rows is a
+    /// its own storage (a constant column as its value). A position past a source's rows is a
     /// miss, and reads as zero. One source is read with its storage matched once; several by a
     /// match per row on the source's storage, which needs no pass to split the rows by source.
     fn ints_at(&self, ids: &[usize], tags: &[usize], offs: &[usize]) -> Vec<i64> {
@@ -354,7 +354,7 @@ impl<'a> Heap<'a> {
 
     /// Integer leaves `ids` read at runs of `lens.at(i)` rows from `starts[i]` of source `tags[i]`,
     /// appended in order as `i64` (`rows` in all), each run at its source's storage: a slice of
-    /// `i64` copied as one, bytes widened, an affine column as `a + b * i`.
+    /// `i64` copied as one, bytes widened, a constant column as its value.
     fn int_runs(&self, ids: &[usize], tags: &[usize], starts: &[usize], lens: Lens, rows: usize) -> Vec<i64> {
         let cols: Vec<ColRef> = ids.iter().map(|&s| self.int_col(&V(s))).collect();
         let mut out = Vec::with_capacity(rows);
@@ -363,7 +363,7 @@ impl<'a> Heap<'a> {
             match cols[tags[i]] {
                 ColRef::I64(s) => out.extend_from_slice(&s[a..z]),
                 ColRef::U8(s) => out.extend(s[a..z].iter().map(|&x| x as i64)),
-                ColRef::Affine(f) => out.extend((a..z).map(|r| f.at(r))),
+                ColRef::Const(f) => out.extend(std::iter::repeat_n(f.value, z - a)),
                 ColRef::F64(_) => panic!("integers expected, found floats"),
             }
         }
@@ -408,7 +408,7 @@ fn per_source<T: Copy, R>(n: usize, fill: T, item: impl Fn(usize) -> T, f: impl 
 }
 
 /// The lengths of a gather's runs: one length for every run, or a length each. One length is
-/// the affine case, and holds no buffer; `All(1)` is a gather by rows.
+/// held as that one length, with no buffer; `All(1)` is a gather by rows.
 #[derive(Clone, Copy, Debug)]
 pub enum Lens<'s> {
     All(usize),

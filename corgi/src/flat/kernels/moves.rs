@@ -326,7 +326,7 @@ impl<'a> Heap<'a> {
             ColRef::I64(v) => ColData::i64(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
             ColRef::U8(v) => ColData::u8(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
             ColRef::F64(v) => ColData::f64(with_int_slice!(pos, |pos| pick_rows(v, pos, pspans, owner, spans))),
-            ColRef::Affine(_) => return None,
+            ColRef::Const(_) => return None,
         })
     }
 

@@ -152,7 +152,7 @@ The rows a level names are rarely the node's own rows; between them sits a chain
 - a sum's lane maps a row to `offsets[row]`;
 - a list's position `p` maps a row to `start(row) + p`.
 
-A level reads through the chain, at the rows it reads and at the storage each column has (bytes, words, affine), and builds nothing sized by the node.
+A level reads through the chain, at the rows it reads and at the storage each column has (bytes, words, constants), and builds nothing sized by the node.
 Resolving a route, widening a leaf to `i64`, or listing a node's rows to read a few of them is a violation unless the work set is the whole node.
 The chain is `heap::Path`.
 
@@ -265,7 +265,7 @@ The whole-program corpus is at a geometric mean of 1.03 flat / corgi.
   Watch: every pass now goes through the route's positions to the base. On nested lists tied over many positions this measured up to about 1.5x slower than copying first, and other shapes where repeated indirection costs more may exist; none is known yet.
   Until December 5 the slowdown was a bound broken, not a constant: below the top, `sort_at` read every position of the route (and scanned them for misses) on each call, once per list position, so `List<(Int, Int)>` with routed elements cost n·L² (256 rows of 1,024: 110 ms against 3.4 plain). It now reads the positions only at the rows it is handed (4.7 ms against 2.8 plain, one run each), and `fields` looks for misses only when the sort emits rows, at the top.
 - At the top level, `sort_list`, `sort_sum` and `packed` read the whole node once per field even when few rows are still tied; within `O(n + D)`, but against the locality rule's spirit, about 3-6% on 1M rows.
-- Gather of integer sources where one is affine reads every row through a per-row match (`ints_at`); `run_length_encode_scan` is about 11% slower than before 705da09 for this reason. Gathering the slice sources at their storage and then filling the affine source's picks would recover it.
+- Gather of integer sources where one is a constant reads every row through a per-row match (`ints_at`); `run_length_encode_scan` is about 11% slower than before 705da09 for this reason. Gathering the slice sources at their storage and then filling the constant source's picks would recover it.
 - Scatter (December 3, from Astra's primitives survey, `mini-00:~/Projects/WIP-primitives/PRIMITIVES.md`, not in this repository): for any type it is two existing steps, an aggregation by key (#103's group-by) and a gather that places each key's result; an indexed write into a column held by one owner is the same result for primitive leaves, writing each update in place instead of copying the column.
   The general form is `OrderOp::Scatter` (`kernels/order/scatter.rs`, corgi #103's `scatter_<op>`): each row's keys numbered by hash, every key checked against its group's first key, numbered by sort instead if two distinct keys share a hash, then each value field reduced into one slot per group in element order; expected `O(n)` work beyond the hash, and pairs in the order each key first occurs.
   The in-place write for primitive leaves is then judged as a performance optimization against it, by its callers: folds that keep a list as state and update a few positions per step (`jaro_winkler_direct`, the list-state folds in rustbench) and dense histograms.

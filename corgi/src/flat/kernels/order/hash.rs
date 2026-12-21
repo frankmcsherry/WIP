@@ -57,7 +57,7 @@ impl<'a> Heap<'a> {
                         }
                         _ => {}
                     }
-                    // Floats (by their keys), affine and empty columns, as words.
+                    // Floats (by their keys), constant and empty columns, as words.
                     let words = self.hash_words(elems);
                     let mut buf = Vec::new();
                     ends.iter().map(|z| {
@@ -86,7 +86,7 @@ impl<'a> Heap<'a> {
             NodeKind::Leaf { col, .. } => match self.col(col) {
                 ColRef::I64(s) => s.iter().map(|&x| x as u64).collect(),
                 ColRef::U8(s) => s.iter().map(|&x| x as u64).collect(),
-                ColRef::Affine(f) => (0..f.len).map(|i| f.at(i) as u64).collect(),
+                ColRef::Const(f) => vec![f.value as u64; f.len],
                 ColRef::F64(s) => s.iter().map(|&x| key(x)).collect(),
             },
             k => panic!("a leaf expected, found {k:?}"),

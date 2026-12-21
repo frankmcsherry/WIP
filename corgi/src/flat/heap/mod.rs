@@ -5,8 +5,9 @@
 //! - `kids`: the children of products and sums, as contiguous ranges of indices into `hdrs`.
 //! - `cols`: the columns (leaf data, list row ends, sum tags and offsets), one `Slot` each,
 //!   with a count of the headers that hold it (`crefs`): row ends and tags may be shared.
-//!   A column whose values follow from their position (a constant, the row numbers, the ends of
-//!   rows of one length) is [`Affine`] and holds no buffer.
+//!   A constant column is [`Const`] and holds no buffer. Row ends of rows of one length, and a
+//!   sum's offsets when they are the row numbers, are no column at all: the node says so
+//!   ([`ListEnds`], [`SumOffs`]).
 //!
 //! A value is a handle `V`, the index of its root header.
 //! Columns can arrive as `Arc`s or borrow an input buffer ([`Lane`]) for the arena's lifetime `'a`.
@@ -25,9 +26,22 @@ pub use gather::Lens;
 mod routes;
 pub(crate) mod path;
 
-use crate::flat::col::{Affine, Col, ColData, ColRef, Elem, Kind, Lane};
+use crate::flat::col::{Col, ColData, ColRef, Const, Elem, Kind, Lane};
 
 use crate::flat::col::with_ints;
+
+/// Bind `$f` to a reader of sum offsets `$offs` (a [`SumOffs`]) of heap `$h`, `$f(r)` the offset
+/// of row `r` as `usize`, and evaluate `$body`: the storage is matched once, and the row numbers
+/// are read as themselves.
+macro_rules! with_offs {
+    ($h:expr, $offs:expr, |$f:ident| $body:expr) => {
+        match $offs {
+            $crate::flat::heap::SumOffs::Iota => { let $f = |r: usize| r; $body }
+            $crate::flat::heap::SumOffs::Col(c) => $crate::with_ints!($h.col(c), |o| { let $f = |r: usize| o(r) as usize; $body }),
+        }
+    };
+}
+pub(crate) use with_offs;
 use std::borrow::Cow;
 use std::sync::Arc;
 use crate::Shape;
@@ -58,15 +72,15 @@ pub enum NodeKind {
     Leaf { col: usize, kind: Kind },
     /// Children `kids[start .. start + n]`, indices into `hdrs`. `n = 0` is the unit column.
     Prod { start: usize, n: usize },
-    /// Row `i` is elements `ends[i-1] .. ends[i]` of `elems`. `ends` is an index into `cols`, an
-    /// integer column (affine for rows of one length); `elems` an index into `hdrs`.
-    List { ends: usize, elems: usize },
-    /// Row `i` is in lane `tags[i]` at offset `offs[i]`. `tags` and `offs` are indices into
-    /// `cols`, integer columns (affine where every row is in one lane: a constant tag, and the
-    /// row numbers). Lanes are `kids[start .. start + n]`, indices into `hdrs`. `in_order`, known
+    /// Row `i` is elements `ends[i-1] .. ends[i]` of `elems`. `ends` is an integer column in `cols`,
+    /// or a stride for rows of one length; `elems` an index into `hdrs`.
+    List { ends: ListEnds, elems: usize },
+    /// Row `i` is in lane `tags[i]` at offset `offs[i]`. `tags` is an index into `cols`, an
+    /// integer column (a constant where every row is in one lane), and `offs` an integer column
+    /// or the row numbers themselves (where every row is in one lane). Lanes are `kids[start .. start + n]`, indices into `hdrs`. `in_order`, known
     /// when the sum is built: each lane holds exactly the sum's rows of its tag, in row order (a
     /// row's offset is the number of rows before it with its tag), as gather makes sums.
-    Sum { tags: usize, offs: usize, start: usize, n: usize, in_order: bool },
+    Sum { tags: usize, offs: SumOffs, start: usize, n: usize, in_order: bool },
     /// A route: row `i` is row `positions[i]` of `base`. Both are indices into `hdrs`: `base` is
     /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
     /// leaf, which routes into different fields of one product share. The route holds a
@@ -75,6 +89,34 @@ pub enum NodeKind {
     /// resolve it into a plain node first (`Heap::flat`); a few, such as `Heap::field` and
     /// `len`, look through it with `Heap::peek`.
     Select { base: usize, positions: usize },
+}
+
+/// A list's row ends, as its node holds them: control data, never read as a column of values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListEnds {
+    /// Every row has this many elements.
+    Stride(usize),
+    /// An integer column, an index into `cols`.
+    Col(usize),
+}
+
+/// A sum's lane offsets, as its node holds them: control data, never read as a column of values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SumOffs {
+    /// Row `i` is at offset `i`: every row is in one lane, in row order.
+    Iota,
+    /// An integer column, an index into `cols`.
+    Col(usize),
+}
+
+impl ListEnds {
+    /// The column held, or [`NONE`]: what `share_col` and `release_col` count.
+    pub(crate) fn col(self) -> usize { match self { ListEnds::Col(c) => c, ListEnds::Stride(_) => NONE } }
+}
+
+impl SumOffs {
+    /// The column held, or [`NONE`]: what `share_col` and `release_col` count.
+    pub(crate) fn col(self) -> usize { match self { SumOffs::Col(c) => c, SumOffs::Iota => NONE } }
 }
 
 /// A column slot.
@@ -132,20 +174,20 @@ pub enum BoundsIn<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum Ends<'s> {
     Col(&'s [i64]),
-    /// Row `r` ends at `a + b * r`: rows of one length `k` are `a = b = k`.
-    Affine(Affine),
+    /// `rows` rows of `k` elements each: row `r` ends at `k * (r + 1)`.
+    Stride { k: usize, rows: usize },
 }
 
 impl<'s> Ends<'s> {
-    pub fn rows(&self) -> usize { match self { Ends::Affine(f) => f.len, Ends::Col(e) => e.len() } }
+    pub fn rows(&self) -> usize { match self { Ends::Stride { rows, .. } => *rows, Ends::Col(e) => e.len() } }
     #[inline]
-    pub fn end(&self, r: usize) -> usize { match self { Ends::Affine(f) => f.at(r) as usize, Ends::Col(e) => e[r] as usize } }
+    pub fn end(&self, r: usize) -> usize { match self { Ends::Stride { k, .. } => k * (r + 1), Ends::Col(e) => e[r] as usize } }
     pub fn start(&self, r: usize) -> usize { if r == 0 { 0 } else { self.end(r - 1) } }
     /// Row `r`'s elements as `(start, end)`; a row past the rows (a miss) is empty.
     #[inline]
     pub fn span(&self, r: usize) -> (usize, usize) { if r < self.rows() { (self.start(r), self.end(r)) } else { (0, 0) } }
-    /// The length of every row, if the ends say the rows have one length (affine, `a = b`).
-    pub fn width(&self) -> Option<usize> { match self { Ends::Affine(f) if f.a == f.b => Some(f.a as usize), _ => None } }
+    /// The length of every row, if the ends say the rows have one length (a stride).
+    pub fn width(&self) -> Option<usize> { match self { Ends::Stride { k, .. } => Some(*k), _ => None } }
     /// The number of elements.
     pub fn total(&self) -> usize { if self.rows() == 0 { 0 } else { self.end(self.rows() - 1) } }
     /// Each row's end, in order.
@@ -158,7 +200,7 @@ impl<'s> Ends<'s> {
         match (self, other) {
             // One column, shared: no element is read.
             (Ends::Col(a), Ends::Col(b)) if a.as_ptr() == b.as_ptr() && a.len() == b.len() => true,
-            (Ends::Affine(f), Ends::Affine(g)) => f.len == g.len && ((f.a, f.b) == (g.a, g.b) || f.len == 0),
+            (Ends::Stride { k, rows }, Ends::Stride { k: j, rows: n }) => rows == n && (k == j || *rows == 0),
             _ => self.rows() == other.rows() && self.iter().eq(other.iter()),
         }
     }
@@ -166,14 +208,14 @@ impl<'s> Ends<'s> {
     pub(crate) fn bounds(&self) -> Bounds<'s> {
         match *self {
             Ends::Col(c) => Bounds { col: c, mask: usize::MAX, a: 0, b: 0, rows: c.len() },
-            Ends::Affine(f) => Bounds { col: &[0], mask: 0, a: f.a, b: f.b, rows: f.len },
+            Ends::Stride { k, rows } => Bounds { col: &[0], mask: 0, a: k as i64, b: k as i64, rows },
         }
     }
 }
 
 /// A list's row ends, read without a branch on their storage: row `r` ends at
-/// `a + b * r + col[r & mask]`, a column with `a = b = 0` and every bit of `mask`, or affine
-/// ends with a one-zero column and no bits.
+/// `a + b * r + col[r & mask]`, a column with `a = b = 0` and every bit of `mask`, or a stride
+/// `k` with `a = b = k`, a one-zero column and no bits.
 #[derive(Clone, Copy)]
 pub(crate) struct Bounds<'s> { col: &'s [i64], mask: usize, a: i64, b: i64, rows: usize }
 
@@ -255,10 +297,10 @@ impl<'a> Heap<'a> {
         self.int_reader(v).into_cow()
     }
 
-    /// The constant an integer leaf holds, if it is an affine constant.
+    /// The constant an integer leaf holds, if it is held as a constant.
     pub(crate) fn const_int(&self, v: &V) -> Option<i64> {
         match self.hdrs[v.0].kind {
-            NodeKind::Leaf { col, .. } if col != NONE => self.col(col).affine().filter(|f| f.b == 0).map(|f| f.a),
+            NodeKind::Leaf { col, .. } if col != NONE => self.col(col).constant().map(|f| f.value),
             _ => None,
         }
     }
@@ -279,7 +321,7 @@ impl<'a> Heap<'a> {
                 // Masks are bytes (comparisons make them so): read in place.
                 ColRef::U8(s) => Cow::Borrowed(s),
                 ColRef::I64(s) => Cow::Owned(s.iter().map(|&x| (x != 0) as u8).collect()),
-                ColRef::Affine(f) => Cow::Owned((0..f.len).map(|i| (f.at(i) != 0) as u8).collect()),
+                ColRef::Const(f) => Cow::Owned(vec![(f.value != 0) as u8; f.len]),
                 ColRef::F64(_) => panic!("a mask of floats"),
             },
             k => panic!("a mask expected, found {k:?}"),
@@ -295,7 +337,7 @@ impl<'a> Heap<'a> {
         matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::I64, .. })
     }
 
-    /// A leaf that stands for bytes: a byte column, or a byte constant held affine.
+    /// A leaf that stands for bytes: a byte column, or a byte constant held as a constant.
     pub(crate) fn is_u8(&self, v: &V) -> bool {
         matches!(self.hdrs[v.id()].kind, NodeKind::Leaf { kind: Kind::U8, .. })
     }
@@ -305,11 +347,11 @@ impl<'a> Heap<'a> {
     pub(crate) fn leaf_i64s_mut(&mut self, v: &V) -> Option<&mut [i64]> { self.leaf_mut::<i64>(v) }
 
     /// A leaf's elements, writable in place: when only this handle holds the leaf and only the leaf
-    /// holds its column, and the column is stored as `T` (not affine).
+    /// holds its column, and the column is stored as `T` (not a constant).
     pub(crate) fn leaf_mut<T: Elem>(&mut self, v: &V) -> Option<&mut [T]> {
         if self.hdrs[v.0].refs != 1 { return None; }
         let NodeKind::Leaf { col, kind } = self.hdrs[v.0].kind else { return None };
-        if kind != T::KIND || col == NONE || self.crefs[col] != 1 || self.col(col).affine().is_some() { return None; }
+        if kind != T::KIND || col == NONE || self.crefs[col] != 1 || self.col(col).constant().is_some() { return None; }
         slot_mut::<T>(&mut self.cols[col])
     }
 
@@ -383,30 +425,30 @@ impl<'a> Heap<'a> {
 
     pub(crate) fn list(&mut self, bounds: BoundsIn<'a>, elems: V) -> V {
         let (rows, ends) = match bounds {
-            BoundsIn::Stride { k, rows } => (rows, self.push_affine(Affine::stride(k, rows))),
+            BoundsIn::Stride { k, rows } => (rows, ListEnds::Stride(k)),
             BoundsIn::Ends(d) => {
                 let (rows, c) = (d.len(), self.push_col(d.into()));
-                // Row ends are read as `i64` slices (or affine): ends stored as bytes are widened
-                // here, once, rather than at every read.
-                if let ColRef::U8(_) = self.col(c) {
+                // Row ends are read as `i64` slices: ends stored otherwise (as bytes, or a constant)
+                // are widened here, once, rather than at every read.
+                if !matches!(self.col(c), ColRef::I64(_)) {
                     let wide = self.col(c).map_ints(|x| x);
                     self.release_col(c);
-                    (rows, self.push_col(Slot::Local(ColData::i64(wide))))
-                } else { (rows, c) }
+                    (rows, ListEnds::Col(self.push_col(Slot::Local(ColData::i64(wide)))))
+                } else { (rows, ListEnds::Col(c)) }
             }
         };
         V(self.push(rows, NodeKind::List { ends, elems: elems.0 }))
     }
 
-    pub(crate) fn push_affine(&mut self, f: Affine) -> usize { self.push_col(Slot::Local(ColData::affine(f))) }
+    pub(crate) fn push_const(&mut self, value: i64, len: usize) -> usize { self.push_col(Slot::Local(ColData::constant(Const::new(value, len)))) }
 
-    /// A leaf of `len` integers `a + b * i`, with no buffer. Its header names the storage it
-    /// stands for, `kind`: `U8` for a constant byte, which corgi stores as bytes, and is written
-    /// out (and read back as a corgi value) as bytes.
-    pub(crate) fn affine_leaf(&mut self, f: Affine, kind: Kind) -> V {
-        debug_assert!(kind == Kind::I64 || (f.b == 0 && (0..=255).contains(&f.a)), "a byte affine leaf is a byte constant");
-        let col = self.push_affine(f);
-        V(self.push(f.len, NodeKind::Leaf { col, kind }))
+    /// A leaf of `len` copies of `value`, with no buffer. Its header names the storage it stands
+    /// for, `kind`: `U8` for a constant byte, which corgi stores as bytes, and is written out (and
+    /// read back as a corgi value) as bytes.
+    pub(crate) fn const_leaf(&mut self, value: i64, len: usize, kind: Kind) -> V {
+        debug_assert!(kind == Kind::I64 || (0..=255).contains(&value), "a byte constant leaf holds a byte");
+        let col = self.push_const(value, len);
+        V(self.push(len, NodeKind::Leaf { col, kind }))
     }
 
     /// A list over `elems` (moved in) with row ends `ends`.
@@ -418,23 +460,23 @@ impl<'a> Heap<'a> {
     pub(crate) fn list_like(&mut self, like: usize, elems: V) -> V {
         self.flat_node(like);
         let NodeKind::List { ends, .. } = self.hdrs[like].kind else { panic!("a list expected") };
-        self.share_col(ends);
+        self.share_col(ends.col());
         V(self.push(self.hdrs[like].rows, NodeKind::List { ends, elems: elems.0 }))
     }
 
     pub(crate) fn sum(&mut self, tags: TagsIn, lanes: impl IntoIterator<Item = V>) -> V {
         let (rows, tags, offs) = match tags {
-            TagsIn::Const { tag, rows } => (rows, self.push_affine(Affine::constant(tag as i64, rows)), self.push_affine(Affine::iota(rows))),
+            TagsIn::Const { tag, rows } => (rows, self.push_const(tag as i64, rows), SumOffs::Iota),
             TagsIn::Column { tags, offs } => {
                 let rows = tags.len();
-                (rows, self.push_col(Slot::Local(ColData::u8(tags))), self.push_col(Slot::Local(ColData::i64(offs))))
+                (rows, self.push_col(Slot::Local(ColData::u8(tags))), SumOffs::Col(self.push_col(Slot::Local(ColData::i64(offs)))))
             }
         };
         self.finish_sum(rows, tags, offs, lanes, false)
     }
 
     /// Only the validated loader can supply the occurrence-order guarantee.
-    pub(crate) fn finish_sum(&mut self, rows: usize, tags: usize, offs: usize,
+    pub(crate) fn finish_sum(&mut self, rows: usize, tags: usize, offs: SumOffs,
         lanes: impl IntoIterator<Item = V>, validated: bool) -> V {
         let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
         let in_order = validated || self.in_row_order(tags, offs, rows, start, n);
@@ -445,7 +487,7 @@ impl<'a> Heap<'a> {
     pub(crate) fn sum_like(&mut self, like: usize, lanes: impl IntoIterator<Item = V>) -> V {
         let NodeKind::Sum { tags, offs, start: was, in_order, .. } = self.hdrs[like].kind else { panic!("a sum expected") };
         self.share_col(tags);
-        self.share_col(offs);
+        self.share_col(offs.col());
         let (start, n) = self.push_kids(lanes.into_iter().map(|l| l.0));
         // The rows stay in order where each new lane has the rows of the lane it replaces.
         let in_order = in_order && (0..n).all(|l| self.hdrs[self.kids[start + l]].rows == self.hdrs[self.kids[was + l]].rows);
@@ -455,11 +497,11 @@ impl<'a> Heap<'a> {
     /// Whether a sum's lanes `kids[start .. start + lanes]` hold exactly its `rows` rows of each
     /// tag, in row order: each row's offset is the number of rows before it with its tag, and
     /// lane `l` has as many rows as there are tags `l`. One pass, when the sum is built.
-    fn in_row_order(&self, tags: usize, offs: usize, rows: usize, start: usize, lanes: usize) -> bool {
+    fn in_row_order(&self, tags: usize, offs: SumOffs, rows: usize, start: usize, lanes: usize) -> bool {
         let mut next = vec![0usize; lanes];
-        let ok = with_ints!(self.col(tags), |tf| with_ints!(self.col(offs), |of| (0..rows).all(|r| {
+        let ok = with_ints!(self.col(tags), |tf| with_offs!(self, offs, |of| (0..rows).all(|r| {
             let l = tf(r) as usize;
-            let fits = l < lanes && of(r) as usize == next[l];
+            let fits = l < lanes && of(r) == next[l];
             if fits { next[l] += 1; }
             fits
         })));
@@ -473,7 +515,7 @@ impl<'a> Heap<'a> {
     /// The shape of `v`, read from its headers: a route has its base's shape.
     pub(crate) fn shape(&self, v: &V) -> Shape { self.sh(v).shape() }
 
-    /// A zero-row value of `shape`: headers and affine columns only, no allocation in a warm arena.
+    /// A zero-row value of `shape`: headers and constant columns only, no allocation in a warm arena.
     pub(crate) fn empty(&mut self, shape: &Shape) -> V {
         V(self.empty_of(shape))
     }
@@ -486,8 +528,7 @@ impl<'a> Heap<'a> {
             Shape::Unit => self.unit(0).0,
             Shape::List(s) => {
                 let elems = self.empty_of(s);
-                let ends = self.push_affine(Affine::stride(0, 0));
-                self.push(0, NodeKind::List { ends, elems })
+                self.push(0, NodeKind::List { ends: ListEnds::Stride(0), elems })
             }
             Shape::Prod(ss) | Shape::Sum(ss) => {
                 let mut tmp = Vec::new();
@@ -496,8 +537,8 @@ impl<'a> Heap<'a> {
                 match shape {
                     Shape::Prod(_) => self.push(0, NodeKind::Prod { start, n }),
                     _ => {
-                        let (tags, offs) = (self.push_affine(Affine::constant(0, 0)), self.push_affine(Affine::iota(0)));
-                        self.push(0, NodeKind::Sum { tags, offs, start, n, in_order: true })
+                        let tags = self.push_const(0, 0);
+                        self.push(0, NodeKind::Sum { tags, offs: SumOffs::Iota, start, n, in_order: true })
                     }
                 }
             }
@@ -529,12 +570,12 @@ impl<'a> Heap<'a> {
             NodeKind::Leaf { col, .. } => self.release_col(col),
             NodeKind::Prod { start, n } => for i in start..start + n { self.release_node(self.kids[i]) },
             NodeKind::List { ends, elems } => {
-                self.release_col(ends);
+                self.release_col(ends.col());
                 self.release_node(elems);
             }
             NodeKind::Sum { tags, offs, start, n, .. } => {
                 self.release_col(tags);
-                self.release_col(offs);
+                self.release_col(offs.col());
                 for i in start..start + n { self.release_node(self.kids[i]) }
             }
             NodeKind::Select { base, positions } => { self.release_node(base); self.release_node(positions); }
@@ -608,10 +649,8 @@ impl<'a> Heap<'a> {
     pub(crate) fn ends(&self, list: usize) -> Ends<'_> {
         let rows = self.hdrs[list].rows;
         match self.hdrs[list].kind {
-            NodeKind::List { ends, .. } => match self.col(ends) {
-                ColRef::Affine(f) => { debug_assert_eq!(f.len, rows); Ends::Affine(f) }
-                c => Ends::Col(c.i64s()),
-            },
+            NodeKind::List { ends: ListEnds::Stride(k), .. } => Ends::Stride { k, rows },
+            NodeKind::List { ends: ListEnds::Col(c), .. } => Ends::Col(self.col(c).i64s()),
             k => panic!("a plain list expected, found {k:?}"),
         }
     }
@@ -629,7 +668,7 @@ impl<'a> Heap<'a> {
     pub(crate) fn spans(&self, n: usize) -> Vec<(usize, usize)> {
         match self.ends(n) {
             Ends::Col(e) => { let mut a = 0; e.iter().map(|&z| { let s = (a, z as usize); a = z as usize; s }).collect() }
-            e @ Ends::Affine(_) => (0..e.rows()).map(|r| (e.start(r), e.end(r))).collect(),
+            e @ Ends::Stride { .. } => (0..e.rows()).map(|r| (e.start(r), e.end(r))).collect(),
         }
     }
 
@@ -640,7 +679,7 @@ impl<'a> Heap<'a> {
                 Some(&end) => (if r == 0 { 0 } else { e[r - 1] as usize }, end as usize),
                 None => (0, 0),
             }).collect(),
-            e @ Ends::Affine(_) => rows.iter().map(|&r| e.span(r)).collect(),
+            e @ Ends::Stride { .. } => rows.iter().map(|&r| e.span(r)).collect(),
         }
     }
 
@@ -650,16 +689,16 @@ impl<'a> Heap<'a> {
     pub(crate) fn lanes_of(&self, n: usize, rows: &[usize]) -> (Vec<usize>, Vec<usize>) {
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
         let m = self.hdrs[n].rows;
-        with_ints!(self.col(tags), |t| with_ints!(self.col(offs), |o| {
-            rows.iter().map(|&r| if r < m { (t(r) as usize, o(r) as usize) } else { (0, MISS) }).unzip()
+        with_ints!(self.col(tags), |t| with_offs!(self, offs, |o| {
+            rows.iter().map(|&r| if r < m { (t(r) as usize, o(r)) } else { (0, MISS) }).unzip()
         }))
     }
 
     /// The one lane every row of sum `n` is in, at its own row number, if its tags say so.
     pub(crate) fn const_tag(&self, n: usize) -> Option<usize> {
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
-        match (self.col(tags).affine(), self.col(offs).affine()) {
-            (Some(t), Some(o)) if t.b == 0 && (o.a, o.b) == (0, 1) => Some(t.a as usize),
+        match (self.col(tags).constant(), offs) {
+            (Some(t), SumOffs::Iota) => Some(t.value as usize),
             _ => None,
         }
     }
@@ -691,7 +730,8 @@ impl<'a> Heap<'a> {
     pub(crate) fn tag_columns(&self, n: usize) -> (Vec<usize>, Vec<usize>) {
         let rows = self.hdrs[n].rows;
         let NodeKind::Sum { tags, offs, .. } = self.hdrs[n].kind else { panic!("a sum expected") };
-        let (t, o) = (self.col(tags).map_ints(|t| t as usize), self.col(offs).map_ints(|o| o as usize));
+        let t = self.col(tags).map_ints(|t| t as usize);
+        let o = match offs { SumOffs::Iota => (0..rows).collect(), SumOffs::Col(c) => self.col(c).map_ints(|o| o as usize) };
         debug_assert!(t.len() == rows && o.len() == rows);
         (t, o)
     }

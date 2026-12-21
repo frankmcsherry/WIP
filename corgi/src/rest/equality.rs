@@ -5,7 +5,9 @@ use std::hash::{Hash, Hasher};
 enum Words<'a> {
     Borrowed(&'a [u64]),
     Bytes(&'a [u8]),
-    Formula(Affine),
+    /// Integers `a + b * i` for `i < len`: a constant leaf, the ends of rows of one length, a
+    /// constant tag. Not a storage, only how these compare with columns holding the same words.
+    Steps { a: i64, b: i64, len: usize },
 }
 
 impl Words<'_> {
@@ -18,9 +20,9 @@ impl Words<'_> {
                     *d = b as u64;
                 }
             }
-            Self::Formula(f) => {
+            &Self::Steps { a, b, .. } => {
                 for (i, d) in buf.iter_mut().enumerate() {
-                    *d = f.at(at + i) as u64;
+                    *d = (a + b * (at + i) as i64) as u64;
                 }
             }
         }
@@ -41,7 +43,7 @@ impl ValidatedValue<'_> {
                 ((k == Kind::F64) as u8, n, 0),
                 match storage {
                     Storage::Dense(at) => dense(at, k),
-                    Storage::Formula(f) => Words::Formula(f),
+                    Storage::Constant(f) => Words::Steps { a: f.value, b: 0, len: n },
                 },
             ),
             Data::Prod { count, .. } => ((2, n, count), Words::Borrowed(&[])),
@@ -49,14 +51,14 @@ impl ValidatedValue<'_> {
                 (3, n, 1),
                 match ends {
                     Ends::Column(at) => dense(at, Kind::I64),
-                    Ends::Stride(k) => Words::Formula(Affine::stride(k, n)),
+                    Ends::Stride(k) => Words::Steps { a: k as i64, b: k as i64, len: n },
                 },
             ),
             Data::Sum { count, tags, .. } => (
                 (4, n, count),
                 match tags {
                     Tags::Columns(t, _) => dense(t, Kind::U8),
-                    Tags::Constant(t) => Words::Formula(Affine::constant(t as i64, n)),
+                    Tags::Constant(t) => Words::Steps { a: t as i64, b: 0, len: n },
                 },
             ),
         }
@@ -77,7 +79,7 @@ impl PartialEq for ValidatedValue<'_> {
                 match (&l, &r) {
                     (Words::Borrowed(x), Words::Borrowed(y)) => x == y,
                     (Words::Bytes(x), Words::Bytes(y)) => x == y,
-                    (Words::Formula(x), Words::Formula(y)) => x.len == 0 || x.a == y.a && (x.len == 1 || x.b == y.b),
+                    (Words::Steps { a, b, len }, Words::Steps { a: c, b: d, .. }) => *len == 0 || a == c && (*len == 1 || b == d),
                     _ => (0..x.rows).step_by(BLOCK).all(|i| {
                         let n = (x.rows - i).min(BLOCK);
                         l.block(i, &mut [0; BLOCK][..n]) == r.block(i, &mut [0; BLOCK][..n])

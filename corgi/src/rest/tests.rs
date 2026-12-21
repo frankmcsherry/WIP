@@ -4,6 +4,7 @@ use crate::flat::{
     col::ColData,
     heap::{BoundsIn, Heap, TagsIn, V},
 };
+use crate::flat::tests::Affine;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const LIMITS: Limits = Limits { input_bytes: 1 << 20, nodes: 1024, rows: 1 << 20, loaded_bytes: 1 << 22, depth: 128 };
@@ -84,9 +85,9 @@ fn read_integers_in_place() {
     let pair = crate::with_ints!(&mixed, |read| Some(read(0, 0)), else None);
     assert_eq!(pair, None);
 
-    let formula = h.affine_leaf(Affine { a: 10, b: -3, len: 3 }, Kind::I64);
+    let constant = h.affine_leaf(Affine::constant(10, 3), Kind::I64);
     let empty = h.empty_leaf(Kind::I64);
-    for (v, expected) in [(words, &[i64::MIN, -1, 7][..]), (bytes, &[255, 0, 17]), (formula, &[10, 7, 4]), (empty, &[])] {
+    for (v, expected) in [(words, &[i64::MIN, -1, 7][..]), (bytes, &[255, 0, 17]), (constant, &[10, 10, 10]), (empty, &[])] {
         let frame = check(&mut h, &v);
         let cols = [h.int_reader(&v), frame.root().int_reader()];
         for col in cols {
@@ -106,14 +107,14 @@ fn read_integers_in_place() {
 
 #[test]
 #[should_panic(expected = "integer index out of bounds")]
-fn affine_reader_checks_bounds() {
+fn constant_reader_checks_bounds() {
     let mut h = Heap::new();
-    let v = h.affine_leaf(Affine::iota(3), Kind::I64);
+    let v = h.affine_leaf(Affine::constant(5, 3), Kind::I64);
     crate::with_ints!(h.int_reader(&v), |read| read(3));
 }
 
 #[test]
-fn affine_kernels_handle_misses() {
+fn positional_kernels_handle_misses() {
     let mut h = Heap::new();
     let rows = [2, 3, usize::MAX, 0];
     let values = h.affine_leaf(Affine { a: 7, b: -2, len: 3 }, Kind::I64);
@@ -127,7 +128,7 @@ fn affine_kernels_handle_misses() {
     assert_eq!(h.row_spans(routed.id()).1, [(2, 3), (1, 2), (0, 1), (0, 0)]);
     assert_eq!(h.signs(routed.id(), list.id(), &[0, 3, 4, 2], &rows), [0; 4]);
 
-    // Constant tags and consecutive offsets are both affine.
+    // A constant tag, with the row numbers as offsets.
     let empty = h.unit(0);
     let sum = h.sum(TagsIn::Const { tag: 1, rows: 3 }, [empty, list]);
     assert_eq!(h.group_bounds(&sum), [1, 2, 3]);
@@ -138,7 +139,7 @@ fn affine_kernels_handle_misses() {
 }
 
 #[test]
-fn formulas_and_widths() {
+fn constants_and_widths() {
     let mut h = Heap::new();
     for n in [0, 1, 255, 256, 257, 1025] {
         let a = h.affine_leaf(Affine::constant(7, n), Kind::U8);
@@ -291,16 +292,18 @@ fn reject_bad_frames_and_budgets() {
 }
 
 #[test]
-fn exact_formula_records_and_float_identity() {
+fn exact_constant_records_and_float_identity() {
     let mut h = Heap::new();
-    let x = h.affine_leaf(Affine::iota(6), Kind::I64);
+    let x = h.affine_leaf(Affine::constant(5, 6), Kind::I64);
     let x = h.list(BoundsIn::Stride { k: 2, rows: 3 }, x);
     let x = h.sum(TagsIn::Const { tag: 0, rows: 3 }, [x]);
-    assert_eq!(write(&mut h, &x, LIMITS).unwrap(), frame(&[3, 3, 1, 1, 0, 2, 2, 2, 0, 4, 0, 1]));
+    assert_eq!(write(&mut h, &x, LIMITS).unwrap(), frame(&[3, 3, 1, 1, 0, 2, 2, 2, 0, 4, 5, 0]));
     let f = |bits| ValidatedValue::from_words(frame(&[1, 0, 2, bits]), LIMITS).unwrap();
     assert_ne!(f(0), f(1 << 63));
     assert_ne!(f(0x7ff8000000000001), f(0x7ff8000000000002));
-    let a = ValidatedValue::from_words(frame(&[1, 0, 4, 17, 999]), LIMITS).unwrap();
+    // A formula record with a step is no longer a storage, even on one row.
+    assert_eq!(ValidatedValue::from_words(frame(&[1, 0, 4, 17, 999]), LIMITS).unwrap_err(), INVALID);
+    let a = ValidatedValue::from_words(frame(&[1, 0, 4, 17, 0]), LIMITS).unwrap();
     let b = ValidatedValue::from_words(frame(&[1, 0, 3, 17, 0]), LIMITS).unwrap();
     assert_eq!(a, b);
     assert_eq!(hash(&a), hash(&b));

@@ -68,7 +68,7 @@ impl<'a> Heap<'a> {
                     ColRef::I64(s) => Plain::Ints(s.to_vec()),
                     ColRef::U8(s) => Plain::Ints(s.iter().map(|&b| b as i64).collect()),
                     ColRef::F64(s) => Plain::Floats(s.iter().map(|x| x.to_bits()).collect()),
-                    ColRef::Affine(f) => Plain::Ints(f.to_vec()),
+                    ColRef::Const(f) => Plain::Ints(f.to_vec()),
                 },
             },
             NodeKind::Prod { start, n } => Plain::Tuple(self.kids[start..start + n].iter().map(|&k| self.plain_of(k)).collect()),
@@ -110,7 +110,7 @@ impl<'a> Heap<'a> {
                 ColRef::I64(c) => write!(s, "{}", c[i]).unwrap(),
                 ColRef::U8(c) => write!(s, "b{}", c[i]).unwrap(),
                 ColRef::F64(c) => write!(s, "{:?}", c[i]).unwrap(),
-                ColRef::Affine(f) => write!(s, "{}", f.at(i)).unwrap(),
+                ColRef::Const(f) => write!(s, "{}", f.value).unwrap(),
             },
             NodeKind::Prod { start, n: k, .. } => {
                 s.push('(');
