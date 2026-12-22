@@ -136,15 +136,13 @@ enum Bounds {
 /// Bounds not yet found, one per node: part of the bytes a loaded value is charged for.
 fn unknown(nodes: &[Node]) -> Vec<std::sync::OnceLock<(i64, i64)>> { nodes.iter().map(|_| std::sync::OnceLock::new()).collect() }
 
-/// The least and greatest integers of a lane: one pass over its offsets. Offsets that carry an
-/// integer past `i64::MAX` wrap, and then every `i64` is the bound.
+/// The least and greatest integers of a lane: one pass over its offsets.
 fn span(r: crate::flat::col::IntRef) -> (i64, i64) {
     if r.len() == 0 { return (0, 0); }
     // One integer repeated needs no pass, however many rows a frame claims.
     if r.offs.width() == Width::W0 { return (r.base, r.base); }
     let (l, h) = crate::flat::col::with_offs!(r.offs, |s| s.iter().fold((u64::MAX, 0u64), |(l, h), x| (l.min(crate::flat::col::Off::get(*x)), h.max(crate::flat::col::Off::get(*x)))));
-    let (lo, hi) = (r.base as i128 + l as i128, r.base as i128 + h as i128);
-    if hi > i64::MAX as i128 { (i64::MIN, i64::MAX) } else { (lo as i64, hi as i64) }
+    (r.base.wrapping_add(l as i64), r.base.wrapping_add(h as i64))
 }
 
 type Result<T> = std::result::Result<T, &'static str>;

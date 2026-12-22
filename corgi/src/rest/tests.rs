@@ -311,6 +311,16 @@ fn exact_constant_records_and_float_identity() {
     assert!(ValidatedValue::from_words(frame(&[1, 0, 6, 0, 0]), LIMITS).is_err());
     assert!(ValidatedValue::from_words(frame(&[1, 0, 7, 0, 0]), LIMITS).is_err());
     assert!(ValidatedValue::from_words(frame(&[1, 0, 5, 100, 0]), LIMITS).is_ok());
+    // An offset that carries an integer past `i64::MAX` is refused, plain words with a
+    // negative among them; the greatest that does not is taken.
+    let load = |words: &[u64]| ValidatedValue::from_words(frame(words), LIMITS).map(|v| v.root().ints().into_owned());
+    assert!(load(&[1, 0, 1, u64::MAX]).is_err());
+    assert!(load(&[1, 0, 8, 1, i64::MAX as u64]).is_err());
+    assert!(load(&[1, 0, 5, i64::MAX as u64 - 1, 2]).is_err());
+    assert_eq!(load(&[1, 0, 1, i64::MAX as u64]).unwrap(), [i64::MAX]);
+    assert_eq!(load(&[1, 0, 8, 1, i64::MAX as u64 - 1]).unwrap(), [i64::MAX]);
+    assert_eq!(load(&[1, 0, 5, i64::MAX as u64 - 1, 1]).unwrap(), [i64::MAX]);
+    assert_eq!(load(&[2, 0, 8, i64::MIN as u64, 0, u64::MAX]).unwrap(), [i64::MIN, i64::MAX]);
     // A constant equals the same value held in bytes.
     let a = ValidatedValue::from_words(frame(&[2, 0, 9, 17]), LIMITS).unwrap();
     let b = ValidatedValue::from_words(frame(&[2, 0, 0, 17 | 17 << 8]), LIMITS).unwrap();

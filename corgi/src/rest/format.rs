@@ -319,7 +319,18 @@ impl<'a> ValidatedValue<'a> {
         }
         for node in &mut nodes {
             if let Data::Leaf(k, Storage::Dense(at)) = &mut node.kind {
+                let lane = input.0;
                 *at = work.dense(&mut input, node.rows, *k)?;
+                // Offsets order as their integers: none may carry one past `i64::MAX`. A pass
+                // only where the base and width allow one that does.
+                if let Lay::Int(base, w) = *k {
+                    let most = crate::flat::col::reach(base);
+                    if w.max() > most {
+                        let lane = &lane[..k.bytes(node.rows).ok_or(OVERFLOW)?];
+                        let max = if w == Width::W8 { words(lane).max() } else { lane.iter().map(|&x| x as u64).max() };
+                        if max.unwrap_or(0) > most { return Err(INVALID); }
+                    }
+                }
             }
         }
         if !input.0.is_empty() {

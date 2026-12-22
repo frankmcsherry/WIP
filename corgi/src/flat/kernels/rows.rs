@@ -115,8 +115,8 @@ impl<'a> Heap<'a> {
             let (lo, hi) = self.int_col(&e).int_bounds();
             let mut xs = self.ints(&e).into_owned();
             match r {
-                Red::Add => { scan_rows_in_place(&mut xs, &ends, 0, |p, q| p.wrapping_add(q)); ColData::ints(Ints::words(xs, i64::MIN, i64::MAX)) }
-                Red::Mul => { scan_rows_in_place(&mut xs, &ends, 1, |p, q| p.wrapping_mul(q)); ColData::ints(Ints::words(xs, i64::MIN, i64::MAX)) }
+                Red::Add => { scan_rows_in_place(&mut xs, &ends, 0, |p, q| p.wrapping_add(q)); ColData::ints(Ints::wide(xs, i64::MIN, i64::MAX)) }
+                Red::Mul => { scan_rows_in_place(&mut xs, &ends, 1, |p, q| p.wrapping_mul(q)); ColData::ints(Ints::wide(xs, i64::MIN, i64::MAX)) }
                 Red::Min => { scan_rows_in_place(&mut xs, &ends, i64::MAX, |p, q| p.min(q)); ColData::ints(planned(lo, hi, &xs)) }
                 Red::Max => { scan_rows_in_place(&mut xs, &ends, i64::MIN, |p, q| p.max(q)); ColData::ints(planned(lo, hi, &xs)) }
                 Red::All | Red::Any => {
@@ -145,11 +145,11 @@ impl<'a> Heap<'a> {
             if self.leaf_f64s_mut(&V(elems)).is_none() { return false; }
         } else {
             // Integers: `min` and `max` stay within the elements' bounds, so they scan the
-            // offsets themselves when offsets order as the integers do. `add` and `mul` may
-            // leave any bounds, so they scan in place only over eight-byte offsets from zero
-            // (the integers themselves), which then hold every `i64`.
+            // offsets themselves, which order as the integers do. `add` and `mul` may
+            // leave any bounds, so they scan in place only over eight-byte offsets, which hold
+            // every `i64` from `i64::MIN`.
             let Some(i) = self.leaf_ints_mut(&V(elems)) else { return false };
-            let ok = match r { Red::Min | Red::Max => i.view().monotone(), _ => i.base == 0 && matches!(i.offs, Offs::U64(_)) };
+            let ok = match r { Red::Min | Red::Max => true, _ => matches!(i.offs, Offs::U64(_)) };
             if !ok { return false; }
         }
         // Lift the column's slot out, so the list's ends can be read while it is written.
@@ -176,9 +176,12 @@ impl<'a> Heap<'a> {
                     (Red::Min | Red::Max, Offs::U8(v)) => order(v, &ends, r),
                     (Red::Min | Red::Max, Offs::U64(v)) => order(v, &ends, r),
                     (_, Offs::U64(v)) => {
+                        let base = i.base;
+                        if base != 0 { for x in v.iter_mut() { *x = x.wrapping_add(base as u64); } }
                         let xs: &mut [i64] = bytemuck::cast_slice_mut(v);
                         if r == Red::Add { scan_rows_in_place(xs, &ends, 0, |p, q| p.wrapping_add(q)) } else { scan_rows_in_place(xs, &ends, 1, |p, q| p.wrapping_mul(q)) }
-                        (i.lo, i.hi) = (i64::MIN, i64::MAX);
+                        for x in v.iter_mut() { *x = x.wrapping_sub(i64::MIN as u64); }
+                        (i.base, i.lo, i.hi) = (i64::MIN, i64::MIN, i64::MAX);
                     }
                     (_, Offs::U0(_) | Offs::U8(_)) => unreachable!("checked above"),
                 }

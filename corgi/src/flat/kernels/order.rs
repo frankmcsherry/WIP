@@ -157,10 +157,7 @@ impl<'a> Heap<'a> {
         };
         match self.col(col) {
             // A frame's offsets order as its integers do.
-            ColRef::Int(r) if r.monotone() => crate::flat::col::with_offs!(r.offs, |w| in_order(w, ends, strict)),
-            // Words that do not order as offsets (negatives, or bounds every `i64`, as a scan
-            // leaves them) are read as integers.
-            ColRef::Int(r) => r.as_i64s().and_then(|w| in_order(w, ends, strict)),
+            ColRef::Int(r) => crate::flat::col::with_offs!(r.offs, |w| in_order(w, ends, strict)),
             ColRef::F64(w) => in_order(w, ends, strict),
         }
     }
@@ -333,9 +330,9 @@ impl<'a> Heap<'a> {
         };
         let (nends, hends) = (self.ends(nd.0), self.ends(hs.0));
         match (col(ne)?, col(he)?) {
-            // Integers in one monotone frame compare by their offsets; others by their order words,
+            // Integers in one frame compare by their offsets; others by their order words,
             // the haystack's made as each probe reads it and the needles' in one pass.
-            (ColRef::Int(n), ColRef::Int(h)) if n.orders_with(h) => {
+            (ColRef::Int(n), ColRef::Int(h)) if n.same_frame(h) => {
                 let nw: Vec<u64> = crate::flat::col::with_offs!(n.offs, |s| s.iter().map(|x| x.get()).collect());
                 Some(crate::flat::col::with_offs!(h.offs, |hv| find_rows(&nends, &hends, &nw, hv, |x| x.get())))
             }

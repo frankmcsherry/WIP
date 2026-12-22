@@ -59,7 +59,7 @@ pub enum Run {
 
 mod batch;
 pub use batch::Partition;
-pub use flat::col::IntReader;
+pub use flat::col::{IntLane, IntReader, OffsRef};
 pub use flat::heap::{Heap, V as Handle, Lens};
 pub use rest::{Field, Limits, ValidatedValue, Root, build, publish, write};
 
