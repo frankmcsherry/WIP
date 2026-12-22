@@ -34,7 +34,7 @@ fn add_scalar(h: &mut Heap<'_>, v: V, k: i64) -> (V, bool) {
 fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
 
 /// The runs of a survey, each with the rows it takes from either side.
-fn survey(h: &mut Heap, a: &V, b: &V) -> Vec<(u32, u32)> {
+fn survey(h: &mut Heap, a: &V, b: &V) -> Vec<(usize, usize)> {
     let (l, r) = h.survey(a, b);
     assert_eq!(l.len(), r.len());
     l.into_iter().zip(r).collect()
@@ -1009,16 +1009,16 @@ mod sort_random {
             let cmp = |h: &mut Heap, p: &V, i: usize, q: &V, j: usize| h.signs(p.id(), q.id(), &[i], &[j])[0];
             let (mut i, mut j, mut expect) = (0, 0, Vec::new());
             while i < n || j < m {
-                if j == m { expect.push(((n - i) as u32, 0)); break; }
-                if i == n { expect.push((0, (m - j) as u32)); break; }
+                if j == m { expect.push((n - i, 0)); break; }
+                if i == n { expect.push((0, m - j)); break; }
                 let s = cmp(&mut h, &a, i, &b, j);
                 let (si, sj) = (i, j);
-                if s < 0 { while i < n && cmp(&mut h, &a, i, &b, j) < 0 { i += 1; } expect.push(((i - si) as u32, 0)); }
-                else if s > 0 { while j < m && cmp(&mut h, &a, i, &b, j) > 0 { j += 1; } expect.push((0, (j - sj) as u32)); }
+                if s < 0 { while i < n && cmp(&mut h, &a, i, &b, j) < 0 { i += 1; } expect.push((i - si, 0)); }
+                else if s > 0 { while j < m && cmp(&mut h, &a, i, &b, j) > 0 { j += 1; } expect.push((0, j - sj)); }
                 else {
                     while i < n && cmp(&mut h, &a, i, &a, si) == 0 { i += 1; }
                     while j < m && cmp(&mut h, &b, j, &a, si) == 0 { j += 1; }
-                    expect.push(((i - si) as u32, (j - sj) as u32));
+                    expect.push((i - si, j - sj));
                 }
             }
             assert_eq!(crate::flat::tests::survey(&mut h, &a, &b), expect, "case {case} {sh:?} ({n} against {m})");
@@ -1034,7 +1034,7 @@ mod sort_random {
     }
 
     /// A two-pointer walk over plain Rust rows, finding each class by scanning.
-    fn naive_groups(a: &[review::Val], b: &[review::Val]) -> Vec<(u32, u32)> {
+    fn naive_groups(a: &[review::Val], b: &[review::Val]) -> Vec<(usize, usize)> {
         use std::cmp::Ordering;
         let (na, nb) = (a.len(), b.len());
         let (mut i, mut j) = (0, 0);
@@ -1046,14 +1046,14 @@ mod sort_random {
                     while i < na && compare_at(a, i, b, j) == Ordering::Less {
                         i += 1;
                     }
-                    out.push(((i - s) as u32, 0));
+                    out.push((i - s, 0));
                 }
                 Ordering::Greater => {
                     let s = j;
                     while j < nb && compare_at(b, j, a, i) == Ordering::Less {
                         j += 1;
                     }
-                    out.push((0, (j - s) as u32));
+                    out.push((0, j - s));
                 }
                 Ordering::Equal => {
                     let (si, sj) = (i, j);
@@ -1063,15 +1063,15 @@ mod sort_random {
                     while j < nb && compare_at(b, j, a, si) == Ordering::Equal {
                         j += 1;
                     }
-                    out.push(((i - si) as u32, (j - sj) as u32));
+                    out.push((i - si, j - sj));
                 }
             }
         }
         if i < na {
-            out.push(((na - i) as u32, 0));
+            out.push((na - i, 0));
         }
         if j < nb {
-            out.push((0, (nb - j) as u32));
+            out.push((0, nb - j));
         }
         out
     }
@@ -1088,10 +1088,10 @@ mod sort_random {
         let (mut tags, mut rows, mut common) = (Vec::new(), Vec::new(), Vec::new());
         let (mut i, mut j) = (0, 0);
         for (x, y) in runs {
-            let (k, l) = (i + x as usize, j + y as usize);
-            tags.extend(std::iter::repeat_n(0, k - i));
+            let (k, l) = (i + x, j + y);
+            tags.extend(std::iter::repeat_n(0, x));
             rows.extend(i..k);
-            tags.extend(std::iter::repeat_n(1, l - j));
+            tags.extend(std::iter::repeat_n(1, y));
             rows.extend(j..l);
             if x > 0 && y > 0 { common.push(((i, k), (j, l))); }
             (i, j) = (k, l);
@@ -1825,21 +1825,21 @@ mod sort_random {
         }
 
         /// The maximal runs of two sorted sequences, as survey reports them.
-        fn runs_of(a: &[Val], b: &[Val]) -> Vec<(u32, u32)> {
+        fn runs_of(a: &[Val], b: &[Val]) -> Vec<(usize, usize)> {
             let (mut i, mut j, mut out) = (0, 0, Vec::new());
             while i < a.len() || j < b.len() {
                 let (si, sj) = (i, j);
                 if j == b.len() || (i < a.len() && a[i] < b[j]) {
                     while i < a.len() && (j == b.len() || a[i] < b[j]) { i += 1; }
-                    out.push(((i - si) as u32, 0));
+                    out.push((i - si, 0));
                 } else if i == a.len() || b[j] < a[i] {
                     while j < b.len() && (i == a.len() || b[j] < a[i]) { j += 1; }
-                    out.push((0, (j - sj) as u32));
+                    out.push((0, j - sj));
                 } else {
                     let x = a[i].clone();
                     while i < a.len() && a[i] == x { i += 1; }
                     while j < b.len() && b[j] == x { j += 1; }
-                    out.push(((i - si) as u32, (j - sj) as u32));
+                    out.push((i - si, j - sj));
                 }
             }
             out
@@ -2331,20 +2331,20 @@ mod review_survey {
         (0..k).map(|_| match r.below(5) { 0 => usize::MAX, _ => r.below(n.max(1) as u64) as usize }).collect()
     }
 
-    fn expect_runs(h: &Heap, a: &V, n: usize, b: &V, m: usize) -> Vec<(u32, u32)> {
+    fn expect_runs(h: &Heap, a: &V, n: usize, b: &V, m: usize) -> Vec<(usize, usize)> {
         let cmp = |p: &V, i: usize, q: &V, j: usize| h.signs(p.id(), q.id(), &[i], &[j])[0];
         let (mut i, mut j, mut out) = (0, 0, Vec::new());
         while i < n || j < m {
-            if j == m { out.push(((n - i) as u32, 0)); break; }
-            if i == n { out.push((0, (m - j) as u32)); break; }
+            if j == m { out.push((n - i, 0)); break; }
+            if i == n { out.push((0, m - j)); break; }
             let s = cmp(a, i, b, j);
             let (si, sj) = (i, j);
-            if s < 0 { while i < n && cmp(a, i, b, j) < 0 { i += 1; } out.push(((i - si) as u32, 0)); }
-            else if s > 0 { while j < m && cmp(a, i, b, j) > 0 { j += 1; } out.push((0, (j - sj) as u32)); }
+            if s < 0 { while i < n && cmp(a, i, b, j) < 0 { i += 1; } out.push((i - si, 0)); }
+            else if s > 0 { while j < m && cmp(a, i, b, j) > 0 { j += 1; } out.push((0, j - sj)); }
             else {
                 while i < n && cmp(a, i, a, si) == 0 { i += 1; }
                 while j < m && cmp(b, j, a, si) == 0 { j += 1; }
-                out.push(((i - si) as u32, (j - sj) as u32));
+                out.push((i - si, j - sj));
             }
         }
         out
@@ -2371,7 +2371,7 @@ mod review_survey {
             let copies = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::flat::tests::survey(&mut h, &ca, &cb)));
             let routes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::flat::tests::survey(&mut h, &ra, &rb)));
             let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::flat::tests::survey(&mut h, &ra, &cb)));
-            let ok = |x: &std::thread::Result<Vec<(u32, u32)>>| matches!(x, Ok(v) if *v == expect);
+            let ok = |x: &std::thread::Result<Vec<(usize, usize)>>| matches!(x, Ok(v) if *v == expect);
             if !(ok(&copies) && ok(&routes) && ok(&mixed)) {
                 fails.push(format!("case {case} {sh:?} n={n}: copies ok {} routes ok {} mixed ok {}", ok(&copies), ok(&routes), ok(&mixed)));
             }
@@ -2918,9 +2918,7 @@ fn survey_counts_virtual_columns_wider_than_u32() {
     let n = u32::MAX as usize;
     let mut h = Heap::new();
     let (a, b) = (h.unit(n + 3), h.unit(n));
-    assert!(h.survey_items(&a, &b).intersection().eq([((0, n + 3), (0, n))]));
-    // Its counts are u32, so it refuses these.
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&a, &b))).is_err());
+    assert_eq!(h.survey(&a, &b), (vec![n + 3], vec![n]));
 }
 
 #[test]

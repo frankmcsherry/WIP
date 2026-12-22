@@ -71,7 +71,7 @@ pub fn group_bounds(keys: &ValidatedValue) -> Vec<usize> {
 /// How two columns, each in structural order, interleave: maximal runs of one side below the
 /// other's next row, and classes of rows equal on both sides, maximal on both.
 /// Each run is the rows it takes from `a` and from `b` (see [`Heap::survey`]).
-pub fn survey(a: &ValidatedValue, b: &ValidatedValue) -> (Vec<u32>, Vec<u32>) {
+pub fn survey(a: &ValidatedValue, b: &ValidatedValue) -> (Vec<usize>, Vec<usize>) {
     let mut h = Heap::new();
     let x = a.import(&mut h);
     let y = b.import(&mut h);

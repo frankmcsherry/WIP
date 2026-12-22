@@ -205,14 +205,14 @@ impl Items {
     /// Maximal exclusive runs and one entry per common value, in sorted order, as two columns: the
     /// rows each takes from either side. One of them is zero for an exclusive run, and neither for
     /// the rows of one common value.
-    pub fn counts(&self) -> (Vec<u32>, Vec<u32>) {
+    pub fn counts(&self) -> (Vec<usize>, Vec<usize>) {
         let (mut l, mut r) = (Vec::with_capacity(self.kinds.len()), Vec::with_capacity(self.kinds.len()));
         let mut at = 0;
-        let wide = |at: &mut usize| { *at += 1; u32::try_from(self.count(*at - 1)).expect("a run of 2^32 rows") };
+        let wide = |at: &mut usize| { *at += 1; self.count(*at - 1) };
         // Stretches of inline items, each read with no branch on its kind, and the item after each.
         for part in self.kinds.split_inclusive(|&k| k >= WIDE) {
             let (inline, last) = match part.split_last() { Some((&k, rest)) if k >= WIDE => (rest, Some(k & 3)), _ => (part, None) };
-            let side = |k: u8, side: u8| if k & side != 0 { (k >> 2) as u32 + 1 } else { 0 };
+            let side = |k: u8, side: u8| if k & side != 0 { usize::from(k >> 2) + 1 } else { 0 };
             l.extend(inline.iter().map(|&k| side(k, LEFT)));
             r.extend(inline.iter().map(|&k| side(k, RIGHT)));
             match last {
