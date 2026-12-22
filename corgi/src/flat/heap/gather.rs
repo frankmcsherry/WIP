@@ -482,13 +482,28 @@ fn as_rows<'s>(tags: &'s [usize], starts: &'s [usize], lens: Lens) -> (Cow<'s, [
 /// elements that appending enlisted values makes.
 fn copy_rows<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: &[S], tags: &[usize], starts: &[usize], lens: Lens, miss: T) {
     match (lens, srcs) {
-        (Lens::All(1), [src]) => out.extend(starts.iter().map(|&o| src.get(o).copied().unwrap_or(miss))),
-        (Lens::All(1), _) => out.extend(tags.iter().zip(starts).map(|(&t, &o)| srcs[t].get(o).copied().unwrap_or(miss))),
+        (Lens::All(1), [src]) => pick_one(out, src, starts, miss),
+        (Lens::All(1), _) => pick(out, srcs, tags, starts, miss),
         _ => for i in 0..tags.len() {
             let src = &srcs[tags[i]][starts[i]..starts[i] + lens.at(i)];
             if src.len() <= 8 { for &x in src { out.push(x); } } else { out.extend_from_slice(src); }
         },
     }
+}
+
+/// Rows `starts` of `src`, appended; one past its rows reads as `miss`. A function of its own, as
+/// is [`pick`], so that the loop's few values stay in registers: compiled into the gather, whose
+/// match on the width surrounds it, the loop kept its place in `tags` on the stack.
+#[inline(never)]
+fn pick_one<T: Copy>(out: &mut Vec<T>, src: &[T], starts: &[usize], miss: T) {
+    out.extend(starts.iter().map(|&o| src.get(o).copied().unwrap_or(miss)));
+}
+
+/// Row `starts[i]` of source `tags[i]`, for each `i`, appended; one past its source's rows reads
+/// as `miss`.
+#[inline(never)]
+fn pick<T: Copy, S: std::ops::Deref<Target = [T]>>(out: &mut Vec<T>, srcs: &[S], tags: &[usize], starts: &[usize], miss: T) {
+    out.extend(tags.iter().zip(starts).map(|(&t, &o)| srcs[t].get(o).copied().unwrap_or(miss)));
 }
 
 /// The runs `tags`, `starts` and `lens` describe, with each run that continues the one before it
