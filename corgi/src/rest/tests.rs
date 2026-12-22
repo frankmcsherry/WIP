@@ -367,7 +367,7 @@ fn depth_and_derived_space_are_bounded() {
     v[258] = 1;
     assert!(ValidatedValue::from_words(frame(&v), LIMITS).is_err());
     let f = frame(&[8, 2, 0, 1, 0, 0]);
-    let size = 2 * size_of::<Node>() + 64;
+    let size = 2 * (size_of::<Node>() + size_of::<std::sync::OnceLock<(i64, i64)>>()) + 64;
     assert!(ValidatedValue::copy_from(bytemuck::cast_slice(&f), Limits { loaded_bytes: size - 1, ..LIMITS }).is_err());
     assert!(ValidatedValue::copy_from(bytemuck::cast_slice(&f), Limits { loaded_bytes: size, ..LIMITS }).is_ok());
 }
@@ -605,5 +605,39 @@ fn literals_require_one_row_even_during_typing() {
         let mut h = crate::Heap::new();
         let arg = h.unit(3);
         assert_eq!(h.eval(&g, arg), Err(error));
+    }
+}
+
+/// A subtree's leaves have bounds of their own, not those of the leaves at the same places in
+/// another subtree: too narrow bounds would cut the results of arithmetic short.
+#[test]
+fn subtrees_imported_apart_keep_their_own_bounds() {
+    let mut h = Heap::new();
+    let (a, b, c) = (h.i64(vec![7, 7]), h.i64(vec![1000, 1001]), h.i64(vec![-5, 1 << 40]));
+    let inner = h.prod([b, c]);
+    let v = h.prod([a, inner]);
+    let words = write(&mut h, &v, LIMITS).unwrap();
+    let frame = ValidatedValue::from_words(words, LIMITS).unwrap();
+    let (first, second) = (frame.root().child(0).unwrap(), frame.root().child(1).unwrap());
+    for (field, expected) in [
+        (first, [7, 7]),
+        (second.child(0).unwrap(), [1000, 1001]),
+        (second.child(1).unwrap(), [-5, 1 << 40]),
+        (first, [7, 7]),
+    ] {
+        let mut h = Heap::new();
+        let x = field.import(&mut h);
+        let one = h.i64(vec![1, 1]);
+        let y = h.bin(x, one, crate::flat::kernels::wise::Bin::Add);
+        assert_eq!(&*h.ints(&y), &expected.map(|x| x + 1));
+    }
+    // A subtree of several nodes, after its fields and before the whole.
+    let mut h = Heap::new();
+    let x = second.import(&mut h);
+    let (x, y) = h.unpair(x);
+    for (x, expected) in [(x, [1000, 1001]), (y, [-5, 1 << 40])] {
+        let one = h.i64(vec![1, 1]);
+        let y = h.bin(x, one, crate::flat::kernels::wise::Bin::Add);
+        assert_eq!(&*h.ints(&y), &expected.map(|x| x + 1));
     }
 }

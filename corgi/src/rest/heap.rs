@@ -28,8 +28,10 @@ impl<'h> Field<'h> {
     /// Whole frames already have local indices. For a proper subtree, copy
     /// only its headers in breadth-first order and rebase each child run.
     pub fn import(self, h: &mut Heap<'h>) -> V {
-        if self.index == 0 { return self.value.import_nodes(h, &self.value.nodes); }
+        if self.index == 0 { return self.value.import_nodes(h, &self.value.nodes, |i| i); }
+        // The copied headers, and each one's index in the frame, which its bounds are kept by.
         let mut nodes = vec![self.value.nodes[self.index]];
+        let mut from = vec![self.index];
         let mut i = 0;
         while i < nodes.len() {
             let next = nodes.len();
@@ -40,9 +42,10 @@ impl<'h> Field<'h> {
             };
             let start = std::mem::replace(first, next);
             nodes.extend_from_slice(&self.value.nodes[start..start + count]);
+            from.extend(start..start + count);
             i += 1;
         }
-        self.value.import_nodes(h, &nodes)
+        self.value.import_nodes(h, &nodes, |i| from[i])
     }
 }
 
@@ -56,7 +59,7 @@ impl ValidatedValue<'_> {
             let data = self.lane(at, lay, 1).view().repeat_first(rows);
             return h.routed_leaf(lay.kind(), data);
         }
-        let one = import(h, &self.nodes, |at, k, n, b| self.lane_in(at, k, n, b).view().prefix(n).into());
+        let one = import(h, &self.nodes, |i| i, |at, k, n, b| self.lane_in(at, k, n, b).view().prefix(n).into());
         let zeros = h.leaf(crate::flat::col::ColData::constant(0, rows));
         let out = h.route_to(&one, &zeros);
         h.release(one);
@@ -64,20 +67,21 @@ impl ValidatedValue<'_> {
         out
     }
 
-    fn import_nodes<'h>(&'h self, h: &mut Heap<'h>, nodes: &[Node]) -> V {
-        import(h, nodes, |at, k, n, b| self.lane_in(at, k, n, b).into())
+    fn import_nodes<'h>(&'h self, h: &mut Heap<'h>, nodes: &[Node], from: impl Fn(usize) -> usize) -> V {
+        import(h, nodes, from, |at, k, n, b| self.lane_in(at, k, n, b).into())
     }
 }
 
+/// `from` gives the index in the frame of each of `nodes`, which may be a copied subtree.
 /// `lane` makes a column from a range of the frame, its layout, its rows, and where its
 /// integers' bounds come from.
-fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], lane: impl Fn(Range, Lay, usize, Bounds) -> ColIn<'h>) -> V {
+fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], from: impl Fn(usize) -> usize, lane: impl Fn(Range, Lay, usize, Bounds) -> ColIn<'h>) -> V {
     let mut handles: Vec<Option<V>> = (0..nodes.len()).map(|_| None).collect();
     for (i, node) in nodes.iter().enumerate().rev() {
         let rows = node.rows;
         let mut take = |child: usize| handles[child].take().unwrap();
         let v = match node.kind {
-            Data::Leaf(k, Storage::Dense(at)) => h.leaf(lane(at, k, rows, Bounds::Leaf(i))),
+            Data::Leaf(k, Storage::Dense(at)) => h.leaf(lane(at, k, rows, Bounds::Leaf(from(i)))),
             Data::Prod { count: 0, .. } => h.unit(rows),
             Data::Prod { first, count } => h.prod((first..first + count).map(take)),
             Data::List { child, ends } => {

@@ -128,11 +128,12 @@ impl ValidatedValue<'_> {
 #[derive(Clone, Copy)]
 enum Bounds {
     Known(i64, i64),
-    /// Found from the offsets of this leaf node, once.
+    /// Found from the offsets of this leaf node of the frame (not of a copied subtree), once.
     Leaf(usize),
     Loose,
 }
 
+/// Bounds not yet found, one per node: part of the bytes a loaded value is charged for.
 fn unknown(nodes: &[Node]) -> Vec<std::sync::OnceLock<(i64, i64)>> { nodes.iter().map(|_| std::sync::OnceLock::new()).collect() }
 
 /// The least and greatest integers of a lane: one pass over its offsets. Offsets that carry an
