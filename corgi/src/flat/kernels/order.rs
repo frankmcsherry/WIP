@@ -39,10 +39,12 @@ fn zero_word(kind: Kind) -> u64 {
     if kind == Kind::F64 { key(0.0) } else { SIGN }
 }
 
+mod blocks;
 mod differ;
 mod foldhash;
 mod hash;
 mod scatter;
+mod side;
 mod sort;
 mod survey;
 

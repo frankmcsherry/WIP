@@ -1103,6 +1103,37 @@ mod sort_random {
         assert_eq!(model(h, &got), expected, "{what}");
     }
 
+    /// Classes of every ratio of sizes, neither side's at row zero, in one survey: runs long and
+    /// short, needles that miss on either end, and words repeated past any block.
+    #[test]
+    fn survey_across_ratios() {
+        let mut r = Rng(0x5e1ec7);
+        for sizes in [vec![1usize, 3, 9], vec![1, 70, 300], vec![2, 1100, 5000], vec![40, 9000]] {
+            for spread in [1u64, 4, 60, 5000] {
+                let mut side = |flip: bool| {
+                    let (mut class, mut word) = (vec![], vec![]);
+                    let mut c = 0;
+                    for (i, &n) in sizes.iter().enumerate() { for &m in &sizes[i..] { for swap in [false, true] {
+                        let k = if swap != flip { n } else { m };
+                        let mut ws: Vec<i64> = (0..k).map(|_| (r.next() % (spread * m as u64)) as i64).collect();
+                        ws.sort_unstable();
+                        class.extend(vec![c; k]);
+                        word.extend(ws);
+                        c += 1;
+                    } } }
+                    (class, word)
+                };
+                let ((ca, wa), (cb, wb)) = (side(false), side(true));
+                let mut h = Heap::new();
+                let mut pair = |c: Vec<i64>, w: Vec<i64>| { let (c, w) = (h.i64(c), h.i64(w)); h.prod(vec![c, w]) };
+                let (a, b) = (pair(ca, wa), pair(cb, wb));
+                check_survey_gather(&mut h, &a, &b, &format!("{sizes:?} spread {spread}"));
+                h.release(a);
+                h.release(b);
+            }
+        }
+    }
+
     #[test]
     fn survey_and_gather_with_duplicates() {
         let mut rng = Rng(0xabcd_67ab_cdef_0123);

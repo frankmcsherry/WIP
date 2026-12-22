@@ -107,7 +107,11 @@ What supports the rule (December 5, `findbench`, `surveybench`, and the plain Ru
 
 Survey follows it too, since December 5. Its merge galloped every class in sequence, in flat and in corgi alike, and showed the same cliff (about 550 ns per row of the small side at 2^14 rows against 2^26).
 Now a class whose one side is at least 256 times the other (`SEARCH_RATIO`, a tuned constant, not a bound) is not merged: each distinct key of the small side is searched for in the large side's rows, the searches of every such class in one set of batches of sixteen, and the class's runs are read off in one pass.
-Other classes use the galloping merge. Both paths emit exclusive runs and tied groups into the same item stream.
+Other classes use the galloping merge.
+Since December 22, leaves are merged in blocks of decoded words, with one gallop per run only while runs average more than 8 rows, and are searched from a ratio of 64 (`blocks.rs`); `SEARCH_RATIO` still governs tags and list lengths.
+Its code is compiled once per storage of each side rather than per pair, which took a clean release build of the library from 20.6 s to 11.2 s.
+On sorted random words (2^20 a side) it takes 2.4 ns per row against 3.9; on classes of about 4 rows a side it takes about 1.4 times as long as before.
+Both paths emit exclusive runs and tied groups into the same item stream.
 This applies at every level that merges, including tag comparisons and element positions in lists, and so to find of non-leaf keys, which goes through survey.
 
 `surveybench` (sorted integers, values below four times the large side), ns per row of the small side, flat before and after, corgi in parentheses:
