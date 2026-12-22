@@ -2,7 +2,7 @@
 use super::format::{Record, MAGIC};
 use super::*;
 use crate::flat::{
-    col::{block_buf, by_width, plan, with_offs, ColRef, IntRef, Kind, Off, BLOCK},
+    col::{block_buf, by_width, plan, with_offs, ColRef, IntRef, Kind, Off, OffsRef, BLOCK},
     heap::{BoundsIn, Heap, ListEnds, NodeKind, ColIn, SumOffs, NONE, V},
 };
 
@@ -345,19 +345,26 @@ fn least_frame(r: IntRef) -> (i64, Width) {
 }
 
 /// The integers of `r` as offsets of width `w` from `base`, which hold them, little-endian: a
-/// copy where that is how they lie, and otherwise decoded and written a block at a time.
+/// copy where that is how they lie, and otherwise written a block at a time, each block zeroed
+/// just before (it is then in cache). Offsets held as words are read where they lie, and others
+/// are decoded into a buffer first, so that there is a loop for each width, not each pair.
 fn reframe(out: &mut Vec<u64>, r: IntRef, base: i64, w: Width) {
     if (r.base, r.offs.width()) == (base, w) { return offsets(out, r.offs); }
     if w == Width::W0 { return; }
     let n = r.len();
-    let dst = bytes(out, n * w.bytes());
     let mut buf = block_buf(n);
-    by_width!(w, W => for (a, d) in bytemuck::cast_slice_mut::<u8, W>(dst).chunks_mut(BLOCK).enumerate() {
-        let b = &mut buf[..d.len()];
-        ColRef::Int(r).decode(a * BLOCK, b);
-        for (d, &x) in d.iter_mut().zip(b.iter()) { *d = W::new(x.wrapping_sub(base) as u64); }
-    });
-    if cfg!(target_endian = "big") { for d in dst.chunks_exact_mut(w.bytes()) { d.reverse(); } }
+    for a in (0..n).step_by(BLOCK) {
+        let k = (n - a).min(BLOCK);
+        let (xs, from): (&[u64], i64) = if let OffsRef::U64(s) = r.offs { (&s[a..a + k], r.base) } else {
+            ColRef::Int(r).decode(a, &mut buf[..k]);
+            (bytemuck::cast_slice(&buf[..k]), 0)
+        };
+        let shift = from.wrapping_sub(base) as u64;
+        // A block fills whole words, but for the last.
+        let dst = bytes(out, k * w.bytes());
+        by_width!(w, W => for (d, &x) in bytemuck::cast_slice_mut::<u8, W>(dst).iter_mut().zip(xs) { *d = W::new(x.wrapping_add(shift)); });
+        if cfg!(target_endian = "big") { for d in dst.chunks_exact_mut(w.bytes()) { d.reverse(); } }
+    }
 }
 
 fn wide(out: &mut Vec<u64>, words: &[u64]) {

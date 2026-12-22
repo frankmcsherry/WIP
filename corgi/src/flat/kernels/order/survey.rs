@@ -9,12 +9,17 @@
 //! the runs reported (at most about twice the smaller side, plus one) times a logarithm and the
 //! columns, plus the elements compared (DESIGN.md).
 //!
+//! Leaves are merged by blocks of decoded words (`blocks`), so that their code grows with the
+//! storages and not their pairs. Tags, list lengths and slices of elements are merged in place here.
+//!
 //! A class is a range of top-level rows on each side. A level reads its node through a
 //! [`Path`], following routes, sum lanes and list positions at the rows a merge probes.
 //! The item stream holds the exclusive runs and common classes in order. Refining a field
 //! replaces only its common classes. Independent ranges for find, lanes and list positions
 //! share a stream with cursor resets. Their known endpoints can be read in one batch.
 
+use super::blocks;
+use super::side::Side;
 use super::{zero_word, Run};
 use crate::flat::col::{key, ColRef};
 use crate::flat::heap::path::Path;
@@ -25,9 +30,9 @@ pub(super) type Rows = (usize, usize);
 // Inline items carry the two membership bits and six bits of length minus one.
 // With all six length bits set, the count column holds one exclusive length or both tied lengths.
 // A reset has neither membership bit and stores the two absolute input cursors.
-const LEFT: u8 = 1;
-const RIGHT: u8 = 2;
-const TIED: u8 = LEFT | RIGHT;
+pub(super) const LEFT: u8 = 1;
+pub(super) const RIGHT: u8 = 2;
+pub(super) const TIED: u8 = LEFT | RIGHT;
 const START: u8 = 0;
 const SINGLE: u8 = TIED;
 const WIDE: u8 = 252;
@@ -63,7 +68,7 @@ impl Items {
         let word = self.word(self.counts.len(), n);
         self.counts.push(word);
     }
-    fn side(&mut self, kind: u8, n: usize) {
+    pub(super) fn side(&mut self, kind: u8, n: usize) {
         if n == 0 { return; }
         if let Some(last) = self.kinds.last_mut().filter(|k| **k & 3 == kind) {
             if *last >= WIDE {
@@ -91,7 +96,7 @@ impl Items {
         self.push_count(a);
         self.push_count(b);
     }
-    fn tied(&mut self, a: usize, b: usize) {
+    pub(super) fn tied(&mut self, a: usize, b: usize) {
         self.ties += 1;
         if a == 1 && b == 1 { self.kinds.push(SINGLE); return; }
         self.repeated_match = true;
@@ -102,11 +107,37 @@ impl Items {
         self.push_count(b);
     }
     /// A pair of singleton prefixes either stays tied or emits one row from each side.
-    fn singleton(&mut self, order: Ordering) {
+    pub(super) fn singleton(&mut self, order: Ordering) {
         if order == Ordering::Equal { self.tied(1, 1); return; }
         let first = if order == Ordering::Greater { RIGHT } else { LEFT };
         self.side(first, 1);
         self.kinds.push(first ^ TIED);
+    }
+
+    /// An empty stream with room for as many items as `of` has.
+    pub(super) fn with_room_of(of: &Items) -> Items {
+        Items { kinds: Vec::with_capacity(of.kinds.len()), counts: Vec::with_capacity(of.counts.len()), ..Items::default() }
+    }
+    /// The first rows and the number of the pairs, if the stream is one segment of shared
+    /// singletons.
+    pub(super) fn singletons(&self) -> Option<(usize, usize, usize)> {
+        let all = !self.repeated_match && self.kinds.len() == self.ties + 1 && self.counts.len() == 2;
+        all.then(|| (self.count(0), self.count(1), self.ties))
+    }
+    /// Keep the first `q` of the `n` pairs of [`Items::singletons`], with room to append the rest.
+    pub(super) fn cut_singletons(&mut self, q: usize, n: usize) {
+        self.kinds.truncate(q + 1);
+        self.ties = q;
+        self.kinds.reserve(2 * (n - q));
+    }
+    pub(super) fn items(&self) -> usize { self.kinds.len() }
+    /// Append inline items, `ties` of them single pairs and the others exclusive runs of
+    /// alternating sides. The first may extend the last item here.
+    pub(super) fn inline(&mut self, codes: &[u8], ties: usize) {
+        let Some((&first, rest)) = codes.split_first() else { return };
+        if first & 3 == TIED { self.kinds.push(first); } else { self.side(first & 3, usize::from(first >> 2) + 1); }
+        self.kinds.extend_from_slice(rest);
+        self.ties += ties;
     }
 
     fn refine_singletons(&mut self, cmp: impl Fn(usize, usize) -> Ordering) -> bool {
@@ -125,7 +156,7 @@ impl Items {
         }
         false
     }
-    fn push_singletons(&mut self, n: usize) {
+    pub(super) fn push_singletons(&mut self, n: usize) {
         self.kinds.resize(self.kinds.len() + n, SINGLE);
         self.ties += n;
     }
@@ -138,7 +169,7 @@ impl Items {
             (n, m) => self.tied(n, m),
         }
     }
-    fn events(&self) -> impl Iterator<Item = (u8, Rows, Rows)> + '_ {
+    pub(super) fn events(&self) -> impl Iterator<Item = (u8, Rows, Rows)> + '_ {
         let (mut i, mut a, mut b) = (0, 0, 0);
         self.kinds.iter().map(move |&kind| {
             if kind < WIDE && kind & 3 == TIED {
@@ -184,7 +215,7 @@ impl Items {
     pub fn intersection(&self) -> impl Iterator<Item = (Rows, Rows)> + '_ {
         self.events().filter_map(|(k, a, b)| (k == TIED).then_some((a, b)))
     }
-    fn append(&mut self, k: u8, a: Rows, b: Rows) {
+    pub(super) fn append(&mut self, k: u8, a: Rows, b: Rows) {
         match k {
             START => self.reset(a.0, b.0),
             LEFT => self.side(LEFT, a.1 - a.0),
@@ -292,15 +323,12 @@ impl Heap<'_> {
                 let col = |id| if id == NONE { EMPTY_INTS } else { self.col(id) };
                 let (ca, cb) = (col(a), col(b));
                 let (za, zb) = (zero_word(ka), zero_word(kb));
-                if pa.is_top() && pb.is_top() {
-                    with_words!(ca, |wa| with_words!(cb, |wb| merge(wa, wb, items)))
-                } else {
-                    // A miss reads as the leaf's default, zero.
-                    with_words!(ca, |wa| with_words!(cb, |wb| merge(
-                        |j| { let r = pa.at(j); if r >= ca.len() { za } else { wa(r) } },
-                        |j| { let r = pb.at(j); if r >= cb.len() { zb } else { wb(r) } },
-                        items)))
+                // One value on both sides, at every row: each class stays as it is.
+                if let (Some(k), Some(l)) = (ca.constant(), cb.constant()) {
+                    if k == l && (k == 0 || pa.is_top() && pb.is_top()) { return; }
                 }
+                // A miss reads as the leaf's default, zero.
+                blocks::refine(Side { col: ca, path: &pa, zero: za }, Side { col: cb, path: &pb, zero: zb }, items);
             }
             (NodeKind::Prod { start: sa, n }, NodeKind::Prod { start: sb, n: m }) => {
                 assert_eq!(n, m, "survey: product arity");
@@ -457,7 +485,7 @@ fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items:
         search(&ka, &kb, &mut groups);
     }
     let mut groups = groups.into_iter();
-    items.refine(|(mut i, ei), (mut j, ej), out| {
+    items.refine(|(i, ei), (j, ej), out| {
         if ei - i == 1 && ej - j == 1 {
             out.singleton(ka(i).cmp(&kb(j)));
             return;
@@ -477,58 +505,65 @@ fn merge<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K, items:
             out.side(large, z - at);
             return;
         }
-        // Only the first exclusive range can extend the previous parent’s last run.
-        // Each gallop below consumes the entire range up to the opposing key.
-        match out.last_kind() {
-            Some(LEFT) if ka(i) < kb(j) => {
-                let (start, bound) = (i, kb(j));
-                i += 1;
-                gallop(&mut i, ei, |r| ka(r) < bound);
-                out.side(LEFT, i - start);
-            }
-            Some(RIGHT) if kb(j) < ka(i) => {
-                let (start, bound) = (j, ka(i));
-                j += 1;
-                gallop(&mut j, ej, |r| kb(r) < bound);
-                out.side(RIGHT, j - start);
-            }
-            _ => {}
-        }
-        let mut check_prefix = true;
-        while i < ei && j < ej {
-            let a = ka(i);
-            let mut b = kb(j);
-            if b < a {
-                let start = j;
-                j += 1;
-                gallop(&mut j, ej, |r| kb(r) < a);
-                out.exclusive(RIGHT, j - start);
-                if j == ej { break; }
-                b = kb(j);
-            }
-            let (si, sj) = (i, j);
-            if a < b {
-                i += 1;
-                gallop(&mut i, ei, |r| ka(r) < b);
-                out.exclusive(LEFT, i - si);
-            } else {
-                if check_prefix {
-                    if let Some((x, y)) = shared_prefix(&ka, &kb, (i, ei), (j, ej), out) {
-                        (i, j) = (x, y);
-                        continue;
-                    }
-                    check_prefix = false;
-                }
-                i += 1;
-                j += 1;
-                gallop(&mut i, ei, |r| ka(r) == a);
-                gallop(&mut j, ej, |r| kb(r) == b);
-                out.tied(i - si, j - sj);
-            }
-        }
-        out.side(LEFT, ei - i);
-        out.side(RIGHT, ej - j);
+        interleave(&ka, &kb, (i, ei), (j, ej), out);
     });
+}
+
+/// Append the runs of rows `i .. ei` of one side and rows `j .. ej` of the other, a gallop to a run.
+#[inline]
+pub(super) fn interleave<K: Ord + Copy>(ka: impl Fn(usize) -> K, kb: impl Fn(usize) -> K,
+                                        (mut i, ei): Rows, (mut j, ej): Rows, out: &mut Items) {
+    // Only the first exclusive range can extend the previous parent’s last run.
+    // Each gallop below consumes the entire range up to the opposing key.
+    match out.last_kind().filter(|_| i < ei && j < ej) {
+        Some(LEFT) if ka(i) < kb(j) => {
+            let (start, bound) = (i, kb(j));
+            i += 1;
+            gallop(&mut i, ei, |r| ka(r) < bound);
+            out.side(LEFT, i - start);
+        }
+        Some(RIGHT) if kb(j) < ka(i) => {
+            let (start, bound) = (j, ka(i));
+            j += 1;
+            gallop(&mut j, ej, |r| kb(r) < bound);
+            out.side(RIGHT, j - start);
+        }
+        _ => {}
+    }
+    let mut check_prefix = true;
+    while i < ei && j < ej {
+        let a = ka(i);
+        let mut b = kb(j);
+        if b < a {
+            let start = j;
+            j += 1;
+            gallop(&mut j, ej, |r| kb(r) < a);
+            out.exclusive(RIGHT, j - start);
+            if j == ej { break; }
+            b = kb(j);
+        }
+        let (si, sj) = (i, j);
+        if a < b {
+            i += 1;
+            gallop(&mut i, ei, |r| ka(r) < b);
+            out.exclusive(LEFT, i - si);
+        } else {
+            if check_prefix {
+                if let Some((x, y)) = shared_prefix(&ka, &kb, (i, ei), (j, ej), out) {
+                    (i, j) = (x, y);
+                    continue;
+                }
+                check_prefix = false;
+            }
+            i += 1;
+            j += 1;
+            gallop(&mut i, ei, |r| ka(r) == a);
+            gallop(&mut j, ej, |r| kb(r) == b);
+            out.tied(i - si, j - sj);
+        }
+    }
+    out.side(LEFT, ei - i);
+    out.side(RIGHT, ej - j);
 }
 
 /// Starting at an equal key, emit a block on which both sorted sides agree. Distinct endpoints bound the work
@@ -597,6 +632,7 @@ fn search<K: Ord + Copy>(ka: &impl Fn(usize) -> K, kb: &impl Fn(usize) -> K, gro
 
 /// Advance `i` past the positions before `end` where `below` holds, which it does on a prefix:
 /// doubling steps, then bisection, so a run of `r` positions costs about `2 log r` probes.
+#[inline(always)]
 pub(super) fn gallop(i: &mut usize, end: usize, below: impl Fn(usize) -> bool) {
     let (mut lo, mut hi, mut step) = (*i, *i, 1);
     while hi < end && below(hi) { lo = hi + 1; hi = hi.saturating_add(step).min(end); step = step.saturating_mul(2); }
