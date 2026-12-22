@@ -5,7 +5,7 @@
 //! a new column instead.
 //!
 //! An integer column is stored by frame of reference ([`Ints`]); a constant is width zero. A frame-of-reference
-//! column holds a base and unsigned offsets of one or eight bytes, with bounds `lo ..= hi` that hold every
+//! column holds a base and unsigned offsets of one, four or eight bytes, with bounds `lo ..= hi` that hold every
 //! element. Element `i` is `base + offs[i]`, and that sum never passes `i64::MAX`: the base is no
 //! greater than any element, and offsets order as the elements do. The width is the
 //! narrowest that holds the bounds' span; the base is zero where that costs no width, so bytes of
@@ -40,25 +40,26 @@ impl Kind {
     pub fn is_int(self) -> bool { !matches!(self, Kind::F64) }
 }
 
-/// The width of a column's offsets, in bytes. Widths of two and four bytes are not yet held in
-/// memory; the wire format reserves their codes.
+/// The width of a column's offsets, in bytes. Two-byte offsets are not yet held in
+/// memory; the wire format reserves their code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Width {
     /// No offsets: every element is the base, a constant.
     W0 = 0,
     W1 = 1,
+    W4 = 4,
     W8 = 8,
 }
 
 impl Width {
     /// The largest offset the width holds.
     pub fn max(self) -> u64 {
-        match self { Width::W0 => 0, Width::W1 => u8::MAX as u64, Width::W8 => u64::MAX }
+        match self { Width::W0 => 0, Width::W1 => u8::MAX as u64, Width::W4 => u32::MAX as u64, Width::W8 => u64::MAX }
     }
     pub fn bytes(self) -> usize { self as usize }
     /// The narrowest width whose offsets hold `span`.
     pub fn of_span(span: u64) -> Width {
-        if span == 0 { Width::W0 } else if span <= u8::MAX as u64 { Width::W1 } else { Width::W8 }
+        if span == 0 { Width::W0 } else if span <= u8::MAX as u64 { Width::W1 } else if span <= u32::MAX as u64 { Width::W4 } else { Width::W8 }
     }
 }
 
@@ -77,7 +78,7 @@ pub fn plan(lo: i64, hi: i64) -> (i64, Width) {
     (base, w)
 }
 
-/// An unsigned offset type: `()` (width zero, a constant), `u8` or `u64`.
+/// An unsigned offset type: `()` (width zero, a constant), `u8`, `u32` or `u64`.
 pub trait Off: bytemuck::Pod + Default + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static {
     const WIDTH: Width;
     /// The offset as a word.
@@ -103,7 +104,7 @@ macro_rules! offs {
         }
     )*};
 }
-offs! { u8 => U8, W1, u64 => U64, W8 }
+offs! { u8 => U8, W1, u32 => U32, W4, u64 => U64, W8 }
 
 // Offsets of width zero occupy no memory: a `Vec<()>` of any length allocates nothing.
 impl Off for () {
@@ -120,10 +121,11 @@ impl Off for () {
 /// `n` offsets of width zero, borrowed for any lifetime: a slice of `()` holds no memory.
 pub fn units(n: usize) -> &'static [()] { Vec::leak(vec![(); n]) }
 
-/// Offsets, owned, at one of the three widths.
+/// Offsets, owned, at one of the four widths.
 pub enum Offs {
     U0(Vec<()>),
     U8(Vec<u8>),
+    U32(Vec<u32>),
     U64(Vec<u64>),
 }
 
@@ -133,6 +135,7 @@ pub enum Offs {
 pub enum OffsRef<'s> {
     U0(&'s [()]),
     U8(&'s [u8]),
+    U32(&'s [u32]),
     U64(&'s [u64]),
 }
 
@@ -142,6 +145,7 @@ macro_rules! with_offs {
         match $o {
             $crate::flat::col::OffsRef::U0($s) => $body,
             $crate::flat::col::OffsRef::U8($s) => $body,
+            $crate::flat::col::OffsRef::U32($s) => $body,
             $crate::flat::col::OffsRef::U64($s) => $body,
         }
     };
@@ -151,7 +155,7 @@ impl<'s> OffsRef<'s> {
     pub fn len(self) -> usize { with_offs!(self, |s| s.len()) }
     pub fn is_empty(self) -> bool { self.len() == 0 }
     pub(crate) fn width(self) -> Width {
-        match self { OffsRef::U0(_) => Width::W0, OffsRef::U8(_) => Width::W1, OffsRef::U64(_) => Width::W8 }
+        match self { OffsRef::U0(_) => Width::W0, OffsRef::U8(_) => Width::W1, OffsRef::U32(_) => Width::W4, OffsRef::U64(_) => Width::W8 }
     }
     /// Offset `i`, matching the width on each call.
     #[inline]
@@ -161,7 +165,7 @@ impl<'s> OffsRef<'s> {
         match self { OffsRef::U0(_) => &[], o => with_offs!(o, |s| bytemuck::cast_slice(s)) }
     }
     fn slice(self, a: usize, z: usize) -> OffsRef<'s> {
-        match self { OffsRef::U0(s) => OffsRef::U0(&s[a..z]), OffsRef::U8(s) => OffsRef::U8(&s[a..z]), OffsRef::U64(s) => OffsRef::U64(&s[a..z]) }
+        match self { OffsRef::U0(s) => OffsRef::U0(&s[a..z]), OffsRef::U8(s) => OffsRef::U8(&s[a..z]), OffsRef::U32(s) => OffsRef::U32(&s[a..z]), OffsRef::U64(s) => OffsRef::U64(&s[a..z]) }
     }
     fn to_owned(self) -> Offs { with_offs!(self, |s| Off::wrap(s.to_vec())) }
     pub(crate) fn as_ptr(self) -> *const u8 { self.bytes().as_ptr() }
@@ -169,10 +173,10 @@ impl<'s> OffsRef<'s> {
 
 impl Offs {
     pub fn view(&self) -> OffsRef<'_> {
-        match self { Offs::U0(v) => OffsRef::U0(v), Offs::U8(v) => OffsRef::U8(v), Offs::U64(v) => OffsRef::U64(v) }
+        match self { Offs::U0(v) => OffsRef::U0(v), Offs::U8(v) => OffsRef::U8(v), Offs::U32(v) => OffsRef::U32(v), Offs::U64(v) => OffsRef::U64(v) }
     }
     fn truncate(&mut self, n: usize) {
-        match self { Offs::U0(v) => v.truncate(n), Offs::U8(v) => v.truncate(n), Offs::U64(v) => v.truncate(n) }
+        match self { Offs::U0(v) => v.truncate(n), Offs::U8(v) => v.truncate(n), Offs::U32(v) => v.truncate(n), Offs::U64(v) => v.truncate(n) }
     }
 }
 
@@ -232,15 +236,17 @@ impl IntLane<'_> {
     pub fn value(self, offset: impl Offset) -> i64 { self.base.wrapping_add(offset.word() as i64) }
 }
 
-/// An offset as it is stored: `()`, `u8` or `u64`. Offsets of a column order as its integers do.
+/// An offset as it is stored: `()`, `u8`, `u32` or `u64`. Offsets of a column order as its integers do.
 pub trait Offset: Copy + Ord {
     fn word(self) -> u64;
 }
 impl Offset for () { #[inline(always)] fn word(self) -> u64 { 0 } }
 impl Offset for u8 { #[inline(always)] fn word(self) -> u64 { self as u64 } }
+impl Offset for u32 { #[inline(always)] fn word(self) -> u64 { self as u64 } }
 impl Offset for u64 { #[inline(always)] fn word(self) -> u64 { self } }
 
-/// Bind `$xs` to the offsets of an [`IntLane`](crate::IntLane), a slice of `()`, `u8` or `u64`,
+/// Bind `$xs` to the offsets of an [`IntLane`](crate::IntLane), a slice of `()`, `u8`, `u32` or
+/// `u64`,
 /// and evaluate `$body`, compiled for each. The width is matched once: put the loop inside. The
 /// body sees offsets, not integers: [`IntLane::offset`](crate::IntLane::offset) and
 /// [`IntLane::value`](crate::IntLane::value) go between the two.
@@ -250,6 +256,7 @@ macro_rules! with_offsets {
         match $lane.offs {
             $crate::OffsRef::U0($xs) => $body,
             $crate::OffsRef::U8($xs) => $body,
+            $crate::OffsRef::U32($xs) => $body,
             $crate::OffsRef::U64($xs) => $body,
         }
     };
@@ -345,6 +352,7 @@ impl Ints {
         match &mut self.offs {
             Offs::U0(s) => go(&mut s[a..z], base, to, buf, f),
             Offs::U8(s) => go(&mut s[a..z], base, to, buf, f),
+            Offs::U32(s) => go(&mut s[a..z], base, to, buf, f),
             Offs::U64(s) => go(&mut s[a..z], base, to, buf, f),
         }
     }
@@ -384,6 +392,7 @@ impl IntWriter {
         let offs = match w {
             Width::W0 => Offs::U0(Vec::with_capacity(cap)),
             Width::W1 => Offs::U8(Vec::with_capacity(cap)),
+            Width::W4 => Offs::U32(Vec::with_capacity(cap)),
             Width::W8 => Offs::U64(Vec::with_capacity(cap)),
         };
         IntWriter { base, lo, hi, offs, len: 0 }
@@ -396,7 +405,7 @@ impl IntWriter {
             v.truncate(len);
             v.extend(xs.iter().map(|&x| W::new(x.wrapping_sub(base) as u64)));
         }
-        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs), Offs::U8(v) => go(v, len, base, xs), Offs::U64(v) => go(v, len, base, xs) }
+        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs), Offs::U8(v) => go(v, len, base, xs), Offs::U32(v) => go(v, len, base, xs), Offs::U64(v) => go(v, len, base, xs) }
         self.len += xs.len();
     }
     /// Append `f(x, y)` over pairs of `xs` and `ys`, written as offsets in the same loop that
@@ -410,7 +419,7 @@ impl IntWriter {
             v.extend(xs.iter().zip(ys).map(|(&x, &y)| W::new(f(x, y).wrapping_sub(base) as u64)));
         }
         let (xs, ys) = (&xs[..n], &ys[..n]);
-        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs, ys, f), Offs::U8(v) => go(v, len, base, xs, ys, f), Offs::U64(v) => go(v, len, base, xs, ys, f) }
+        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs, ys, f), Offs::U8(v) => go(v, len, base, xs, ys, f), Offs::U32(v) => go(v, len, base, xs, ys, f), Offs::U64(v) => go(v, len, base, xs, ys, f) }
         self.len += n;
     }
     /// Append `f(x)` over `xs`, written as offsets in the same loop that computes them.
@@ -422,7 +431,7 @@ impl IntWriter {
             v.truncate(len);
             v.extend(xs.iter().map(|&x| W::new(f(x).wrapping_sub(base) as u64)));
         }
-        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs, f), Offs::U8(v) => go(v, len, base, xs, f), Offs::U64(v) => go(v, len, base, xs, f) }
+        match &mut self.offs { Offs::U0(v) => go(v, len, base, xs, f), Offs::U8(v) => go(v, len, base, xs, f), Offs::U32(v) => go(v, len, base, xs, f), Offs::U64(v) => go(v, len, base, xs, f) }
         self.len += xs.len();
     }
     /// Append `0 .. k` for each `k` of `ks` (nothing for `k <= 0`), and return the length after
@@ -433,13 +442,13 @@ impl IntWriter {
             v.truncate(len);
             ks.iter().map(|&k| { v.extend((0..k.max(0)).map(|j| W::new(j.wrapping_sub(base) as u64))); v.len() }).collect()
         }
-        let ends = match &mut self.offs { Offs::U0(v) => go(v, len, base, ks), Offs::U8(v) => go(v, len, base, ks), Offs::U64(v) => go(v, len, base, ks) };
+        let ends = match &mut self.offs { Offs::U0(v) => go(v, len, base, ks), Offs::U8(v) => go(v, len, base, ks), Offs::U32(v) => go(v, len, base, ks), Offs::U64(v) => go(v, len, base, ks) };
         self.len = ends.last().copied().unwrap_or(len);
         ends
     }
     pub fn finish(mut self) -> Ints {
         let len = self.len;
-        match &mut self.offs { Offs::U0(v) => v.truncate(len), Offs::U8(v) => v.truncate(len), Offs::U64(v) => v.truncate(len) }
+        match &mut self.offs { Offs::U0(v) => v.truncate(len), Offs::U8(v) => v.truncate(len), Offs::U32(v) => v.truncate(len), Offs::U64(v) => v.truncate(len) }
         Ints { base: self.base, lo: self.lo, hi: self.hi, offs: self.offs }
     }
 }
@@ -507,7 +516,7 @@ impl<'a> IntReader<'a> {
 
     // The public macro needs these projections. Keep the storage types private. Each reads a
     // slice, so an index past the column panics, at width zero too (a slice of `()`).
-    width_readers! { __w0 => U0, __w1 => U8, __w8 => U64 }
+    width_readers! { __w0 => U0, __w1 => U8, __w4 => U32, __w8 => U64 }
 
     // A common reader type lets the loop index sources without a storage match.
     #[doc(hidden)]
@@ -559,6 +568,7 @@ macro_rules! with_ints {
         let col = $crate::IntReader::from($col);
         if let ::core::option::Option::Some($read) = col.__w0() { $body }
         else if let ::core::option::Option::Some($read) = col.__w1() { $body }
+        else if let ::core::option::Option::Some($read) = col.__w4() { $body }
         else if let ::core::option::Option::Some($read) = col.__w8() { $body }
         else { ::core::unreachable!() }
     }};
@@ -566,6 +576,7 @@ macro_rules! with_ints {
         let cols: &[$crate::IntReader<'_>] = $cols;
         if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__w0) { $body }
         else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__w1) { $body }
+        else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__w4) { $body }
         else if let ::core::option::Option::Some(ref $read) = $crate::IntReader::__table(cols, $crate::IntReader::__w8) { $body }
         else { $mixed }
     }};
@@ -582,6 +593,7 @@ macro_rules! with_int_slice {
         match r.offs {
             $crate::flat::col::OffsRef::U0($xs) => { let $v = move |_: ()| base; $body }
             $crate::flat::col::OffsRef::U8($xs) => { let $v = move |x: u8| base.wrapping_add(x as i64); $body }
+            $crate::flat::col::OffsRef::U32($xs) => { let $v = move |x: u32| base.wrapping_add(x as i64); $body }
             $crate::flat::col::OffsRef::U64($xs) => { let $v = move |x: u64| base.wrapping_add(x as i64); $body }
         }
     }};
@@ -593,6 +605,7 @@ macro_rules! by_width {
         match $w {
             $crate::flat::col::Width::W0 => { type $W = (); $body }
             $crate::flat::col::Width::W1 => { type $W = u8; $body }
+            $crate::flat::col::Width::W4 => { type $W = u32; $body }
             $crate::flat::col::Width::W8 => { type $W = u64; $body }
         }
     };
