@@ -1083,6 +1083,15 @@ mod sort_random {
             _ => None,
         });
         assert!(h.survey_items(a, b).intersection().eq(common), "{what}");
+        // The same runs as counts.
+        let (l, r) = h.survey_counts(a, b);
+        let (mut i, mut j) = (0, 0);
+        let spans: Vec<_> = l.iter().zip(&r).map(|(&x, &y)| {
+            let (x, y) = (x as usize, y as usize);
+            (i, j) = (i + x, j + y);
+            if y == 0 { Run::A(i - x, i) } else if x == 0 { Run::B(j - y, j) } else { Run::Both(i - x, i, j - y, j) }
+        }).collect();
+        assert_eq!(spans, runs, "{what}");
         expected.extend(right);
         expected.sort();
 

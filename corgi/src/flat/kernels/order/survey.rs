@@ -211,6 +211,28 @@ impl Items {
             _ => None,
         })
     }
+    /// The runs as two columns: the rows each takes from either side. One of them is zero for an
+    /// exclusive run, and neither for the rows of one common value.
+    pub fn counts(&self) -> (Vec<u32>, Vec<u32>) {
+        let (mut l, mut r) = (Vec::with_capacity(self.kinds.len()), Vec::with_capacity(self.kinds.len()));
+        let mut at = 0;
+        let wide = |at: &mut usize| { *at += 1; u32::try_from(self.count(*at - 1)).expect("a run of 2^32 rows") };
+        // Stretches of inline items, each read with no branch on its kind, and the item after each.
+        for part in self.kinds.split_inclusive(|&k| k >= WIDE) {
+            let (inline, last) = match part.split_last() { Some((&k, rest)) if k >= WIDE => (rest, Some(k & 3)), _ => (part, None) };
+            let side = |k: u8, side: u8| if k & side != 0 { (k >> 2) as u32 + 1 } else { 0 };
+            l.extend(inline.iter().map(|&k| side(k, LEFT)));
+            r.extend(inline.iter().map(|&k| side(k, RIGHT)));
+            match last {
+                None => {}
+                Some(START) => at += 2,
+                Some(LEFT) => { l.push(wide(&mut at)); r.push(0); }
+                Some(RIGHT) => { l.push(0); r.push(wide(&mut at)); }
+                Some(_) => { l.push(wide(&mut at)); r.push(wide(&mut at)); }
+            }
+        }
+        (l, r)
+    }
     /// Equal ranges in the two inputs. Each has length one on consolidated inputs.
     pub fn intersection(&self) -> impl Iterator<Item = (Rows, Rows)> + '_ {
         self.events().filter_map(|(k, a, b)| (k == TIED).then_some((a, b)))

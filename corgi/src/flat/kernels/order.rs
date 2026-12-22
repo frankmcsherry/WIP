@@ -192,6 +192,12 @@ impl<'a> Heap<'a> {
         self.survey_items(a, b).runs().collect()
     }
 
+    /// [`Heap::survey`] as two columns, the rows each run takes from `a` and from `b`, in order: a
+    /// run of one side's rows has zero for the other, and `(x, y)` is one value, on `x` rows of
+    /// `a` and `y` of `b`. Where a run starts is the sum of those before it.
+    /// Panics on a run of 2^32 rows or more.
+    pub fn survey_counts(&mut self, a: &V, b: &V) -> (Vec<u32>, Vec<u32>) { self.survey_items(a, b).counts() }
+
     /// A stable order of each row's elements by key, rows kept in place, and the sorted keys.
     fn sort_by_key(&mut self, list: usize, k: usize) -> (Vec<usize>, Vec<bool>, V) {
         let ends: Vec<i64> = self.ends(list).iter().map(|z| z as i64).collect();
