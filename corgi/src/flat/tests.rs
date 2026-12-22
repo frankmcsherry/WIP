@@ -3059,6 +3059,25 @@ fn one_row_routes_fill_leaves_and_preserve_misses() {
     }
 }
 
+/// A planned frame holds its bounds with no offset wrapping, at the narrowest width, and prefers
+/// the bases that columns share.
+#[test]
+fn planned_frames_hold_their_bounds() {
+    use crate::flat::col::plan;
+    let edges = [i64::MIN, i64::MIN + 1, -(1 << 32), -65_537, -257, -256, -255, -129, -128, -127, -2, -1, 0, 1, 126, 127, 128, 254, 255, 256, 1000, 1 << 32, i64::MAX - 1, i64::MAX];
+    for (i, &lo) in edges.iter().enumerate() {
+        for &hi in &edges[i..] {
+            let (base, w) = plan(lo, hi);
+            let span = hi as i128 - lo as i128;
+            assert!(base <= lo && hi as i128 - base as i128 <= w.max() as i128, "{lo}..={hi} from {base} at {w:?}");
+            assert_eq!(w, if span == 0 { Width::W0 } else if span <= 255 { Width::W1 } else { Width::W8 });
+        }
+    }
+    for ((lo, hi), base) in [((0, 255), 0), ((1, 200), 0), ((-1, 1), -128), ((-128, 127), -128), ((-1, 128), -1), ((1000, 1200), 1000), ((-1, 1 << 40), i64::MIN), ((-1, -1), -1), ((7, 7), 7)] {
+        assert_eq!(plan(lo, hi).0, base, "{lo}..={hi}");
+    }
+}
+
 /// Missing positions, negative or past the rows, into sources about the size where a position
 /// needs a wider offset: each is stored as a position past the rows, never a negative one.
 #[test]

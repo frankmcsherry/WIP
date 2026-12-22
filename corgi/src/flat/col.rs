@@ -64,12 +64,17 @@ impl Width {
 }
 
 /// The base and width that hold integers in `lo ..= hi`: the narrowest width that holds the span,
-/// and a base of zero when the values fit that width from zero, else `lo`. Eight bytes hold every
-/// `i64` from zero (a negative one modulo 2^64), so there the offsets are the integers themselves.
+/// and a base no greater than `lo`, from which no offset wraps. The base is zero when the values
+/// fit that width from zero; else the least signed integer of the width (`i8::MIN` at one byte,
+/// `i64::MIN` at eight) when they fit from there, as at eight bytes they always do; else `lo`. The
+/// first two are common to many columns, whose offsets then copy and compare as they are.
 pub fn plan(lo: i64, hi: i64) -> (i64, Width) {
     debug_assert!(lo <= hi, "bounds out of order: {lo} > {hi}");
     let w = Width::of_span(hi.wrapping_sub(lo) as u64);
-    let base = if w == Width::W8 || lo >= 0 && hi as u64 <= w.max() { 0 } else { lo };
+    // The width's greatest signed integer, and its least, one further from zero.
+    let most = (w.max() / 2) as i64;
+    let least = -most - 1;
+    let base = if lo >= 0 && hi as u64 <= w.max() { 0 } else if least <= lo && hi <= most { least } else { lo };
     (base, w)
 }
 
@@ -217,8 +222,8 @@ impl<'s> IntRef<'s> {
     /// Whether `other` has the same base and width, so that its offsets compare and copy with these.
     pub fn same_frame(self, other: IntRef<'_>) -> bool { self.base == other.base && self.offs.width() == other.offs.width() }
     /// Whether the offsets order as the integers do: the bounds lie from the base to the base
-    /// plus the width's largest offset, so that no integer wraps. A frame [`plan`] chooses
-    /// does, except that eight-byte offsets, always from zero, do only when none is negative.
+    /// plus the width's largest offset, so that no integer wraps. A frame [`plan`] chooses always
+    /// does; words borrowed as offsets from zero do when none is negative.
     pub fn monotone(self) -> bool {
         self.lo >= self.base && (self.hi as i128 - self.base as i128) <= self.offs.width().max() as i128
     }
@@ -276,6 +281,11 @@ impl Ints {
         // Collected in place: the allocation is reused.
         let v: Vec<u64> = v.into_iter().map(|x| x as u64).collect();
         Ints { base: 0, lo, hi, offs: Offs::U64(v) }
+    }
+    /// Integers in `lo ..= hi`, at eight bytes in the frame [`plan`] chooses, reusing the allocation.
+    pub fn wide(v: Vec<i64>, lo: i64, hi: i64) -> Ints {
+        if lo >= 0 { return Ints::words(v, lo, hi); }
+        Ints { base: i64::MIN, lo, hi, offs: Offs::U64(v.into_iter().map(|x| x.wrapping_sub(i64::MIN) as u64).collect()) }
     }
     /// `n` copies of `k`: width zero, no offsets.
     pub fn constant(k: i64, n: usize) -> Ints { Ints { base: k, lo: k, hi: k, offs: Offs::U0(vec![(); n]) } }
@@ -642,10 +652,10 @@ pub type Col = Arc<ColData>;
 impl ColData {
     pub fn ints(i: Ints) -> Self { ColData { store: Store::Int(i) } }
     /// Integers from `i64` words, at the width their bounds need (a pass for the bounds): words
-    /// that need eight bytes are kept where they are.
+    /// that need eight bytes are rewritten where they are.
     pub fn i64(v: Vec<i64>) -> Self {
         let (lo, hi) = bounds(&v);
-        Self::ints(if plan(lo, hi).1 == Width::W8 { Ints::words(v, lo, hi) } else { Ints::encode_within(&v, lo, hi) })
+        Self::ints(if plan(lo, hi).1 == Width::W8 { Ints::wide(v, lo, hi) } else { Ints::encode_within(&v, lo, hi) })
     }
     /// Integers from bytes, as offsets from zero (a pass for the bounds).
     pub fn u8(v: Vec<u8>) -> Self {

@@ -61,7 +61,7 @@ fn records_and_padding() {
     let image = write(&mut h, &p, LIMITS).unwrap();
     assert_eq!(
         image,
-        frame(&[3, 1, 4, 1, 0, 0, 0, 0, 5, u64::MAX, 0, 2, 0x030201, 0x020100, 1 << 63, 0, 0xfff8000000000007])
+        frame(&[3, 1, 4, 1, 0, 0, 0, 0, 5, -128i64 as u64, 0, 2, 0x030201, 0x81807f, 1 << 63, 0, 0xfff8000000000007])
     );
     check(&mut h, &p);
     let list = h.list_with(vec![0, 3], p);

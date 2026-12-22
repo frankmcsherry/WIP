@@ -362,7 +362,7 @@ impl<'a> Heap<'a> {
         let h = self.row_hashes(&x);
         self.release(x);
         // Hashes take every bit, so no pass for bounds.
-        self.leaf(ColData::ints(Ints::words(h.into_iter().map(|w| w as i64).collect(), i64::MIN, i64::MAX)))
+        self.leaf(ColData::ints(Ints::wide(h.into_iter().map(|w| w as i64).collect(), i64::MIN, i64::MAX)))
     }
 }
 
