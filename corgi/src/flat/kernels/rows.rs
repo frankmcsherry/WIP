@@ -174,6 +174,7 @@ impl<'a> Heap<'a> {
                     // One integer repeated is its own least and greatest.
                     (Red::Min | Red::Max, Offs::U0(_)) => {}
                     (Red::Min | Red::Max, Offs::U8(v)) => order(v, &ends, r),
+                    (Red::Min | Red::Max, Offs::U16(v)) => order(v, &ends, r),
                     (Red::Min | Red::Max, Offs::U32(v)) => order(v, &ends, r),
                     (Red::Min | Red::Max, Offs::U64(v)) => order(v, &ends, r),
                     (_, Offs::U64(v)) => {
@@ -184,7 +185,7 @@ impl<'a> Heap<'a> {
                         for x in v.iter_mut() { *x = x.wrapping_sub(i64::MIN as u64); }
                         (i.base, i.lo, i.hi) = (i64::MIN, i64::MIN, i64::MAX);
                     }
-                    (_, Offs::U0(_) | Offs::U8(_) | Offs::U32(_)) => unreachable!("checked above"),
+                    (_, Offs::U0(_) | Offs::U8(_) | Offs::U16(_) | Offs::U32(_)) => unreachable!("checked above"),
                 }
             }
         }

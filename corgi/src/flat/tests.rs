@@ -3064,16 +3064,16 @@ fn one_row_routes_fill_leaves_and_preserve_misses() {
 #[test]
 fn planned_frames_hold_their_bounds() {
     use crate::flat::col::plan;
-    let edges = [i64::MIN, i64::MIN + 1, -(1 << 32), -(1 << 31) - 1, -(1 << 31), -65_537, -257, -256, -255, -129, -128, -127, -2, -1, 0, 1, 126, 127, 128, 254, 255, 256, 1000, 65_535, 65_536, (1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32, i64::MAX - 1, i64::MAX];
+    let edges = [i64::MIN, i64::MIN + 1, -(1 << 32), -(1 << 31) - 1, -(1 << 31), -65_537, -32_769, -32_768, -257, -256, -255, -129, -128, -127, -2, -1, 0, 1, 126, 127, 128, 254, 255, 256, 1000, 32_767, 32_768, 65_535, 65_536, (1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32, i64::MAX - 1, i64::MAX];
     for (i, &lo) in edges.iter().enumerate() {
         for &hi in &edges[i..] {
             let (base, w) = plan(lo, hi);
             let span = hi as i128 - lo as i128;
             assert!(base <= lo && hi as i128 - base as i128 <= w.max() as i128, "{lo}..={hi} from {base} at {w:?}");
-            assert_eq!(w, if span == 0 { Width::W0 } else if span <= 255 { Width::W1 } else if span <= u32::MAX as i128 { Width::W4 } else { Width::W8 });
+            assert_eq!(w, if span == 0 { Width::W0 } else if span <= 255 { Width::W1 } else if span <= 65_535 { Width::W2 } else if span <= u32::MAX as i128 { Width::W4 } else { Width::W8 });
         }
     }
-    for ((lo, hi), base) in [((0, 255), 0), ((1, 200), 0), ((-1, 1), -128), ((-128, 127), -128), ((-1, 128), -1), ((1000, 1200), 1000), ((-1, 1000), i32::MIN as i64), ((-1, 1 << 31), -1), ((-1, 1 << 40), i64::MIN), ((-1, -1), -1), ((7, 7), 7)] {
+    for ((lo, hi), base) in [((0, 255), 0), ((1, 200), 0), ((-1, 1), -128), ((-128, 127), -128), ((-1, 128), -1), ((1000, 1200), 1000), ((-1, 1000), i16::MIN as i64), ((-1, 65_000), -1), ((-1, 70_000), i32::MIN as i64), ((-1, 1 << 31), -1), ((-1, 1 << 40), i64::MIN), ((-1, -1), -1), ((7, 7), 7)] {
         assert_eq!(plan(lo, hi).0, base, "{lo}..={hi}");
     }
 }
