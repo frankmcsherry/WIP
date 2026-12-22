@@ -13,7 +13,7 @@
 //! - `hash` is the content hash, through `foldhash`;
 //! - `scatter` is the keyed reductions, on the hash and `differ`.
 
-use crate::flat::col::{key, ColData, ColRef, Kind, Off};
+use crate::flat::col::{key, ColData, ColRef, Ints, Kind, Off};
 use crate::flat::heap::path::Path;
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
 use crate::{Red, Run};
@@ -361,7 +361,8 @@ impl<'a> Heap<'a> {
     pub(crate) fn hash_rows(&mut self, x: V) -> V {
         let h = self.row_hashes(&x);
         self.release(x);
-        self.leaf(ColData::i64(h.into_iter().map(|w| w as i64).collect()))
+        // Hashes take every bit, so no pass for bounds.
+        self.leaf(ColData::ints(Ints::words(h.into_iter().map(|w| w as i64).collect(), i64::MIN, i64::MAX)))
     }
 }
 

@@ -64,11 +64,12 @@ impl Width {
 }
 
 /// The base and width that hold integers in `lo ..= hi`: the narrowest width that holds the span,
-/// and a base of zero when the values fit that width from zero, else `lo`.
+/// and a base of zero when the values fit that width from zero, else `lo`. Eight bytes hold every
+/// `i64` from zero (a negative one modulo 2^64), so there the offsets are the integers themselves.
 pub fn plan(lo: i64, hi: i64) -> (i64, Width) {
     debug_assert!(lo <= hi, "bounds out of order: {lo} > {hi}");
     let w = Width::of_span(hi.wrapping_sub(lo) as u64);
-    let base = if lo >= 0 && hi as u64 <= w.max() { 0 } else { lo };
+    let base = if w == Width::W8 || lo >= 0 && hi as u64 <= w.max() { 0 } else { lo };
     (base, w)
 }
 
@@ -216,8 +217,8 @@ impl<'s> IntRef<'s> {
     /// Whether `other` has the same base and width, so that its offsets compare and copy with these.
     pub fn same_frame(self, other: IntRef<'_>) -> bool { self.base == other.base && self.offs.width() == other.offs.width() }
     /// Whether the offsets order as the integers do: the bounds lie from the base to the base
-    /// plus the width's largest offset, so that no integer wraps. A frame [`plan`] chooses always
-    /// does; words borrowed as offsets from zero do when none is negative.
+    /// plus the width's largest offset, so that no integer wraps. A frame [`plan`] chooses
+    /// does, except that eight-byte offsets, always from zero, do only when none is negative.
     pub fn monotone(self) -> bool {
         self.lo >= self.base && (self.hi as i128 - self.base as i128) <= self.offs.width().max() as i128
     }
@@ -232,6 +233,10 @@ impl Ints {
     /// `xs`, at the width their bounds need: one pass for the bounds and one to write.
     pub fn encode(xs: &[i64]) -> Ints {
         let (lo, hi) = bounds(xs);
+        Ints::encode_within(xs, lo, hi)
+    }
+    /// `xs`, all of which lie in `lo ..= hi`, at the width those bounds need.
+    pub fn encode_within(xs: &[i64], lo: i64, hi: i64) -> Ints {
         let mut w = IntWriter::new(lo, hi, xs.len());
         w.extend(xs);
         w.finish()
@@ -636,8 +641,12 @@ pub type Col = Arc<ColData>;
 
 impl ColData {
     pub fn ints(i: Ints) -> Self { ColData { store: Store::Int(i) } }
-    /// Integers from `i64` words, at the width their bounds need (a pass for the bounds).
-    pub fn i64(v: Vec<i64>) -> Self { Self::ints(Ints::encode(&v)) }
+    /// Integers from `i64` words, at the width their bounds need (a pass for the bounds): words
+    /// that need eight bytes are kept where they are.
+    pub fn i64(v: Vec<i64>) -> Self {
+        let (lo, hi) = bounds(&v);
+        Self::ints(if plan(lo, hi).1 == Width::W8 { Ints::words(v, lo, hi) } else { Ints::encode_within(&v, lo, hi) })
+    }
     /// Integers from bytes, as offsets from zero (a pass for the bounds).
     pub fn u8(v: Vec<u8>) -> Self {
         let (lo, hi) = if v.is_empty() { (0, 0) } else { v.iter().fold((u8::MAX, 0), |(l, h), &x| (l.min(x), h.max(x))) };

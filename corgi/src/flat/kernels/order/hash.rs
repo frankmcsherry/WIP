@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use crate::columns as col;
-use crate::flat::col::{key, ColRef};
+use crate::flat::col::{key, with_offs, ColRef, Off};
 use crate::flat::heap::{Heap, NodeKind, NONE};
 use super::foldhash;
 
@@ -31,36 +31,26 @@ impl<'a> Heap<'a> {
                 self.flat_node(elems);
                 if let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind {
                     let ends = self.ends(n);
-                    // Rows of bytes are hashed where they are, and rows of other integers as
-                    // words, each row read into a buffer.
+                    // Rows of bytes, and rows of words held as `i64`, are hashed where they are.
+                    // Other integers are read as words, a row at a time, the width matched once.
                     let mut a = 0;
-                    match (col != NONE).then(|| self.col(col)) {
-                        Some(ColRef::Int(r)) if r.as_bytes().is_some() => { let bytes = r.as_bytes().unwrap(); return ends.iter().map(|z| { let h = foldhash::hash(&bytes[a..z], LIST); a = z; h }).collect() }
-                        Some(c @ ColRef::Int(_)) => {
-                            let (mut buf, mut words) = (Vec::new(), Vec::new());
-                            return ends.iter().map(|z| {
-                                words.resize(z - a, 0i64);
-                                c.decode(a, &mut words);
-                                let row = &words[..];
-                                a = z;
-                                if row.iter().all(|&x| (x as u64) <= 255) {
-                                    buf.clear();
-                                    buf.extend(row.iter().map(|&x| x as u8));
-                                    foldhash::hash(&buf, LIST)
-                                } else if cfg!(target_endian = "little") {
-                                    // corgi hashes words as their little-endian bytes: the row
-                                    // in place, on a little-endian machine.
-                                    foldhash::hash(bytemuck::cast_slice(row), WORDS)
-                                } else {
-                                    buf.clear();
-                                    buf.extend(row.iter().flat_map(|&x| x.to_le_bytes()));
-                                    foldhash::hash(&buf, WORDS)
-                                }
-                            }).collect();
+                    if let Some(ColRef::Int(r)) = (col != NONE).then(|| self.col(col)) {
+                        if let Some(bytes) = r.as_bytes() {
+                            return ends.iter().map(|z| { let h = foldhash::hash(&bytes[a..z], LIST); a = z; h }).collect();
                         }
-                        _ => {}
+                        let mut buf = Vec::new();
+                        if let Some(xs) = r.as_i64s() {
+                            return ends.iter().map(|z| { let h = hash_row(&xs[a..z], &mut buf); a = z; h }).collect();
+                        }
+                        let mut words = Vec::new();
+                        return with_offs!(r.offs, |s| ends.iter().map(|z| {
+                            words.clear();
+                            words.extend(s[a..z].iter().map(|x| r.base.wrapping_add(x.get() as i64)));
+                            a = z;
+                            hash_row(&words, &mut buf)
+                        }).collect());
                     }
-                    // Floats (by their keys), other integer frames and empty columns, as words.
+                    // Floats (by their keys) and empty columns, as words.
                     let words = self.hash_words(elems);
                     let mut buf = Vec::new();
                     ends.iter().map(|z| {
@@ -102,6 +92,24 @@ const LIST: u64 = 0xa409_3822_299f_31d0;
 const UNIT: u64 = 0x082e_fa98_ec4e_6c89;
 const WORDS: u64 = 0x4528_21e6_38d0_1377;
 const K: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// The hash of a row of integers, as bytes when all fit and otherwise as words; `buf` is scratch.
+#[inline]
+fn hash_row(row: &[i64], buf: &mut Vec<u8>) -> u64 {
+    if row.iter().all(|&x| (x as u64) <= 255) {
+        buf.clear();
+        buf.extend(row.iter().map(|&x| x as u8));
+        foldhash::hash(buf, LIST)
+    } else if cfg!(target_endian = "little") {
+        // corgi hashes words as their little-endian bytes: the row
+        // in place, on a little-endian machine.
+        foldhash::hash(bytemuck::cast_slice(row), WORDS)
+    } else {
+        buf.clear();
+        buf.extend(row.iter().flat_map(|&x| x.to_le_bytes()));
+        foldhash::hash(buf, WORDS)
+    }
+}
 
 fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

@@ -59,11 +59,9 @@ impl<'h> Heap<'h> {
     pub fn i64(&mut self, data: Vec<i64>) -> V { self.leaf(ColData::i64(data)) }
     pub fn u8(&mut self, data: Vec<u8>) -> V { self.leaf(ColData::u8(data)) }
     pub fn f64(&mut self, data: Vec<f64>) -> V { self.leaf(ColData::f64(data)) }
-    /// Borrow `i64` words as eight-byte offsets from zero, with their bounds (a pass to find them).
-    pub fn borrow_i64(&mut self, data: &'h [i64]) -> V {
-        let (lo, hi) = crate::flat::col::bounds(data);
-        self.leaf(Lane::Int(crate::flat::col::IntRef { lo, hi, ..crate::flat::col::IntRef::wide(data) }))
-    }
+    /// Borrow `i64` words where they are, reading none of them: no bounds are known, so what is
+    /// computed from them is stored at eight bytes. Use [`Self::i64`] for values that may be narrow.
+    pub fn borrow_i64(&mut self, data: &'h [i64]) -> V { self.leaf(Lane::Int(crate::flat::col::IntRef::wide(data))) }
 
     pub fn list_from_ends(&mut self, ends: Vec<usize>, elems: V) -> Result<V, String> {
         let n = self.rows(&elems);

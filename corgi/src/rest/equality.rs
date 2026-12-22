@@ -22,9 +22,7 @@ impl Words<'_> {
                 }
             }
             Self::Ints(r) => {
-                for (i, d) in buf.iter_mut().enumerate() {
-                    *d = r.at(at + i) as u64;
-                }
+                crate::flat::col::ColRef::Int(*r).decode(at, bytemuck::cast_slice_mut(buf));
             }
             &Self::Steps { a, b, .. } => {
                 for (i, d) in buf.iter_mut().enumerate() {
