@@ -197,7 +197,7 @@ impl<'s> Ends<'s> {
     #[inline]
     pub fn end(&self, r: usize) -> usize { match self { Ends::Stride { k, .. } => k * (r + 1), Ends::Col(e) => e.at(r) as usize } }
     /// Ends held as `i64` words.
-    pub fn wide(e: &'s [i64]) -> Self { Ends::Col(IntRef::wide(e)) }
+    pub fn wide(e: &'s [i64]) -> Self { Ends::Col(IntRef::words(e)) }
     #[inline]
     pub fn start(&self, r: usize) -> usize { if r == 0 { 0 } else { self.end(r - 1) } }
     /// Row `r`'s elements as `(start, end)`; a row past the rows (a miss) is empty.

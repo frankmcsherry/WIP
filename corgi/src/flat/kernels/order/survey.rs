@@ -398,7 +398,7 @@ impl Heap<'_> {
             };
         }
         match (ca, cb) {
-            (ColRef::Int(x), ColRef::Int(y)) if x.orders_with(y) => crate::flat::col::with_offs!(x.offs, |a| { let b = y.offs_as().unwrap(); slices!(a, b, |s| s) }),
+            (ColRef::Int(x), ColRef::Int(y)) if x.same_frame(y) => crate::flat::col::with_offs!(x.offs, |a| { let b = y.offs_as().unwrap(); slices!(a, b, |s| s) }),
             (ColRef::F64(a), ColRef::F64(b)) => slices!(a, b, Floats),
             _ => return false,
         }

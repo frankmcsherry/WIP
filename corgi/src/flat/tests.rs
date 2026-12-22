@@ -3078,6 +3078,101 @@ fn planned_frames_hold_their_bounds() {
     }
 }
 
+/// Columns made from negatives at eight bytes, by scans and by arithmetic in place, have a base no
+/// greater than any element: what a host reads through a lane it can search by offset.
+#[test]
+fn offsets_order_as_their_integers() {
+    use crate::{IntLane, OffsRef, Red};
+    let sorted = |h: &Heap, v: &V, xs: &[i64]| {
+        assert_eq!(&*h.ints(v), xs);
+        let IntLane { base, offs } = h.int_reader(v).lane();
+        let OffsRef::U64(offs) = offs else { panic!("eight bytes") };
+        assert!(xs.iter().zip(offs).all(|(&x, &o)| base <= x && x as i128 == base as i128 + o as i128), "{base} {xs:?}");
+        let mut by_offset: Vec<usize> = (0..xs.len()).collect();
+        let mut by_value = by_offset.clone();
+        by_offset.sort_by_key(|&i| offs[i]);
+        by_value.sort_by_key(|&i| xs[i]);
+        assert_eq!(by_offset, by_value);
+    };
+    let far = 1i64 << 40;
+    for xs in [vec![far, 5, 0, 7], vec![-far, 5, -3, 7], vec![i64::MIN, i64::MAX, 0, -1]] {
+        for (r, step) in [(Red::Add, i64::wrapping_add as fn(i64, i64) -> i64), (Red::Mul, i64::wrapping_mul)] {
+            // Held alone, the scan is in place; shared, it copies.
+            for shared in [false, true] {
+                let mut h = Heap::new();
+                let e = h.i64(xs.clone());
+                let list = h.list_with(vec![4], e);
+                let kept = shared.then(|| h.share(&list));
+                let out = h.scan(list, r);
+                let e = h.elems_of(out.id()); let e = h.handle(e);
+                h.release(out);
+                let mut want = xs.clone();
+                for i in 1..4 { want[i] = step(want[i - 1], want[i]); }
+                sorted(&h, &e, &want);
+                h.release(e);
+                if let Some(k) = kept { h.release(k); }
+            }
+        }
+        // A result past the operand's base moves the base with it.
+        let mut h = Heap::new();
+        for k in [1, far + 1, -far - 1] {
+            let x = h.i64(xs.clone());
+            let ks = h.i64(vec![k, k + far, k, k + far]);
+            let want: Vec<i64> = xs.iter().zip([k, k + far, k, k + far]).map(|(&x, k)| x.wrapping_sub(k)).collect();
+            let out = h.bin(x, ks, crate::flat::kernels::wise::Bin::Sub);
+            sorted(&h, &out, &want);
+            h.release(out);
+        }
+    }
+}
+
+/// A key's offset compares with a lane's offsets as the key does with its integers, for keys below
+/// the base, past the width, and further from the base than an `i64` holds.
+#[test]
+fn keys_compare_by_offset() {
+    use crate::{with_offsets, IntLane, OffsRef, Offset};
+    let keys = [i64::MIN, i64::MIN + 1, -129, -128, -1, 0, 1, 127, 128, 256, i64::MAX - 1, i64::MAX];
+    for (base, offs) in [
+        (i64::MIN, OffsRef::U64(&[0, 1, (1 << 63) - 1, 1 << 63, u64::MAX])),
+        (0, OffsRef::U64(&[0, 256, i64::MAX as u64])),
+        (-128, OffsRef::U8(&[0, 127, 128, 255])),
+        (i64::MAX - 1, OffsRef::U8(&[0, 1])),
+        (-1, OffsRef::U0(&[(); 2])),
+    ] {
+        let lane = IntLane { base, offs };
+        with_offsets!(lane, |xs| for &x in xs {
+            let value = lane.value(x);
+            assert_eq!(value as i128, base as i128 + x.word() as i128);
+            for k in keys {
+                assert_eq!(lane.offset(k).map_or(std::cmp::Ordering::Greater, |k| x.word().cmp(&k)), value.cmp(&k), "{value} and {k}");
+            }
+        });
+    }
+}
+
+/// A lent column reads as itself at every width, and what is computed from it is right.
+#[test]
+fn lent_lanes_read_where_they_are() {
+    use crate::{IntLane, OffsRef};
+    let words = [0u64, 1 << 63, u64::MAX, 5];
+    let mut h = Heap::new();
+    for (base, offs, want) in [
+        (i64::MIN, OffsRef::U64(&words), vec![i64::MIN, 0, i64::MAX, i64::MIN + 5]),
+        (-3, OffsRef::U8(&[0, 255, 4]), vec![-3, 252, 1]),
+        (9, OffsRef::U0(&[(); 3]), vec![9; 3]),
+    ] {
+        let v = h.borrow_ints(IntLane { base, offs });
+        assert_eq!(&*h.ints(&v), &want[..]);
+        let lane = h.int_reader(&v).lane();
+        assert_eq!((lane.base, lane.offs.len()), (base, offs.len()));
+        let (order, _) = h.sort_segments(&v, &[]);
+        let mut sorted = want.clone();
+        sorted.sort();
+        assert_eq!(order.iter().map(|&i| want[i]).collect::<Vec<_>>(), sorted);
+        h.release(v);
+    }
+}
+
 /// Missing positions, negative or past the rows, into sources about the size where a position
 /// needs a wider offset: each is stored as a position past the rows, never a negative one.
 #[test]

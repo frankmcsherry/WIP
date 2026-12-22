@@ -244,11 +244,11 @@ impl<'a> Heap<'a> {
     /// takes the bounds, and otherwise decoded, computed and written a block at a time at the width the
     /// bounds need.
     pub(crate) fn map_planned(&mut self, v: V, (lo, hi): (i64, i64), f: impl Fn(i64) -> i64) -> V {
-        if let Some(ints) = self.leaf_ints_mut(&v).filter(|i| i.takes(lo, hi)) {
+        if let Some((ints, to)) = self.leaf_ints_mut(&v).and_then(|i| i.takes(lo, hi).map(|to| (i, to))) {
             let n = ints.offs.view().len();
             let mut buf = Vec::new();
-            for a in (0..n).step_by(BLOCK) { ints.rewrite_block(a, (a + BLOCK).min(n), &mut buf, |b| for x in b.iter_mut() { *x = f(*x); }); }
-            (ints.lo, ints.hi) = (lo, hi);
+            for a in (0..n).step_by(BLOCK) { ints.rewrite_block(a, (a + BLOCK).min(n), to, &mut buf, |b| for x in b.iter_mut() { *x = f(*x); }); }
+            (ints.base, ints.lo, ints.hi) = (to, lo, hi);
             return v;
         }
         let c = self.int_col(&v);
@@ -268,17 +268,17 @@ impl<'a> Heap<'a> {
     pub(crate) fn zip_planned(&mut self, x: V, y: V, (lo, hi): (i64, i64), f: impl Fn(i64, i64) -> i64) -> V {
         let n = self.rows(&x);
         let mut ys = block_buf(n);
-        if self.leaf_ints_mut(&x).is_some_and(|i| i.takes(lo, hi)) {
+        if let Some(to) = self.leaf_ints_mut(&x).and_then(|i| i.takes(lo, hi)) {
             let mut buf = Vec::new();
             for a in (0..n).step_by(BLOCK) {
                 let z = (a + BLOCK).min(n);
                 let yb = &mut ys[..z - a];
                 self.int_col(&y).decode(a, yb);
                 let ints = self.leaf_ints_mut(&x).expect("writable");
-                ints.rewrite_block(a, z, &mut buf, |b| for (p, &q) in b.iter_mut().zip(yb.iter()) { *p = f(*p, q); });
+                ints.rewrite_block(a, z, to, &mut buf, |b| for (p, &q) in b.iter_mut().zip(yb.iter()) { *p = f(*p, q); });
             }
             let ints = self.leaf_ints_mut(&x).expect("writable");
-            (ints.lo, ints.hi) = (lo, hi);
+            (ints.base, ints.lo, ints.hi) = (to, lo, hi);
             self.release(y);
             return x;
         }
@@ -433,12 +433,11 @@ impl<'a> Heap<'a> {
     /// Rows compared with a constant: a mask of 0 and 1.
     pub(crate) fn cmp_k(&mut self, a: V, p: Pred, k: Scalar) -> V {
         let out: Vec<u8> = match k {
-            // Offsets that order as their integers (a monotone frame) are compared with the
+            // Offsets order as their integers, and are compared with the
             // constant's offset at their own width, so a narrow column compares in narrow lanes.
             Scalar::Int(k) => {
                 let c = self.int_col(&a);
-                let ordered = matches!(c, ColRef::Int(r) if r.monotone());
-                with_int_slice!(c, |xs, v| with_pred!(p, t => if ordered { cmp_offsets(xs, k as i128 - v(Default::default()) as i128, t) } else { xs.iter().map(|&x| t(v(x).cmp(&k)) as u8).collect() }))
+                with_int_slice!(c, |xs, v| with_pred!(p, t => cmp_offsets(xs, k as i128 - v(Default::default()) as i128, t)))
             }
             // The immediate is already in the order used for comparisons.
             Scalar::Float(k) => { let xs = self.floats(&a); with_pred!(p, t => xs.iter().map(|&x| t(key(x).cmp(&k)) as u8).collect()) }
@@ -600,7 +599,7 @@ impl<'a> Heap<'a> {
     /// through their readers). A missed row is an empty range.
     fn row_signs<const EQ: bool>(&self, a: usize, b: usize, sa: &[(usize, usize)], sb: &[(usize, usize)], out: &mut Vec<i8>) {
         match (self.leaf_ref(a).expect("a leaf"), self.leaf_ref(b).expect("a leaf")) {
-            (ColRef::Int(x), ColRef::Int(y)) if x.orders_with(y) => with_offs!(x.offs, |xs| {
+            (ColRef::Int(x), ColRef::Int(y)) if x.same_frame(y) => with_offs!(x.offs, |xs| {
                 let ys = y.offs_as().expect("one frame");
                 by_spans(sa, sb, out, |(a0, a1), (b0, b1)| compare::<EQ, _>(&xs[a0..a1], &ys[b0..b1]))
             }),
@@ -800,7 +799,7 @@ impl Divisor {
 }
 
 /// Each offset of `xs` against `d`, the constant's offset from the frame's base: the offsets of
-/// a monotone frame order as their integers, so a constant below the base is less than every
+/// a frame order as their integers, so a constant below the base is less than every
 /// integer and one past the width's largest offset is greater than every one.
 fn cmp_offsets<T: Off>(xs: &[T], d: i128, t: impl Fn(std::cmp::Ordering) -> bool) -> Vec<u8> {
     use std::cmp::Ordering::{Greater, Less};

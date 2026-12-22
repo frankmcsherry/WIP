@@ -134,7 +134,7 @@ fn loaded_literal_through_host_preserves_bits_and_typed_empty_lanes() {
 #[test]
 fn rows_and_evaluation() {
     let mut h = Heap::new();
-    let x = h.borrow_i64(&[2, 1, 1]);
+    let x = h.borrow_ints(corgi::IntLane { base: 0, offs: corgi::OffsRef::U64(&[2, 1, 1]) });
     assert_eq!(h.sort_segments(&x, &[]).0, [1, 2, 0]);
     assert_eq!(h.sort_segments(&x, &[2, 3]).1, [true, true, true]);
     let sorted = h.gather_rows(&x, &[1, 2, 0]);

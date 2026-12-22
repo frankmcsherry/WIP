@@ -178,13 +178,13 @@ impl<'a> ValidatedValue<'a> {
     pub fn load(bytes: &'a [u8], limits: Limits) -> Result<Self> {
         let image = if cfg!(target_endian = "little") { bytemuck::try_cast_slice(bytes).unwrap_or(&[]) } else { &[] };
         let (nodes, work) = Self::parse(bytes, image.len(), limits)?;
-        Ok(Self { bounds: unknown(&nodes), nodes, image: Cow::Borrowed(image), work })
+        Self { bounds: unknown(&nodes), nodes, image: Cow::Borrowed(image), work }.in_order()
     }
 
     /// Return a value independent of the input, copying only the lanes needed at run time.
     pub fn copy_from(bytes: &[u8], limits: Limits) -> Result<ValidatedValue<'static>> {
         let (nodes, work) = Self::parse(bytes, 0, limits)?;
-        Ok(ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Borrowed(&[]), work })
+        ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Borrowed(&[]), work }.in_order()
     }
 
     /// Own a frame received at any alignment. Retain its bytes on little-endian hosts.
@@ -197,11 +197,17 @@ impl<'a> ValidatedValue<'a> {
         let mut frame = Vec::new();
         frame.try_reserve_exact(bytes.len() / 8).map_err(|_| LIMIT)?;
         frame.extend(words(bytes));
-        Ok(ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Owned(frame), work })
+        ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Owned(frame), work }.in_order()
     }
 
     /// Take ownership of a frame without copying its leaves on little-endian hosts.
     pub fn from_words(frame: Vec<u64>, limits: Limits) -> Result<ValidatedValue<'static>> {
+        Self::from_heap(frame, limits)?.in_order()
+    }
+
+    /// [`Self::from_words`] of a frame just written from a heap, whose columns' offsets order as
+    /// their integers: they are not read to check it.
+    pub(super) fn from_heap(frame: Vec<u64>, limits: Limits) -> Result<ValidatedValue<'static>> {
         if cfg!(target_endian = "big") {
             return Self::copy_from(bytemuck::cast_slice(&frame), limits);
         }
@@ -210,6 +216,22 @@ impl<'a> ValidatedValue<'a> {
         limits.loaded_bytes = limits.loaded_bytes.checked_sub(spare).ok_or(LIMIT)?;
         let (nodes, work) = Self::parse(bytemuck::cast_slice(&frame), frame.len(), limits)?;
         Ok(ValidatedValue { bounds: unknown(&nodes), nodes, image: Cow::Owned(frame), work })
+    }
+
+    /// This value, if in every integer leaf offsets order as their integers: none carries one
+    /// past `i64::MAX`. A leaf is read only where its base and width allow one that does, and
+    /// its bounds are kept, so that importing it does not read it again.
+    fn in_order(self) -> Result<Self> {
+        for (i, node) in self.nodes.iter().enumerate() {
+            let Data::Leaf(k @ Lay::Int(base, w), Storage::Dense(at)) = node.kind else { continue };
+            let most = crate::flat::col::reach(base);
+            if node.rows == 0 || w.max() <= most { continue; }
+            let Lane::Int(r) = self.lane(at, k, node.rows) else { unreachable!() };
+            let (lo, hi) = extremes(r);
+            if hi > most { return Err(INVALID); }
+            let _ = self.bounds[i].set((base.wrapping_add(lo as i64), base.wrapping_add(hi as i64)));
+        }
+        Ok(self)
     }
 
     fn parse(bytes: &[u8], image_words: usize, limits: Limits) -> Result<(Vec<Node>, Vec<u64>)> {
