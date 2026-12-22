@@ -317,9 +317,9 @@ impl<'a> Heap<'a> {
             Some(ColRef::Int(r)) if live().all(|c| matches!(c, ColRef::Int(q) if q.same_frame(*r))) => Some(*r),
             _ => None,
         };
-        // Whether a start misses: only by rows. A frame from zero holds zero, and then the
+        // Whether a start misses: only by rows. Where the frame holds zero, the
         // bounds take zero whether or not a start misses, with no pass to find out.
-        let holds_zero = frame.is_some_and(|r| r.base == 0);
+        let holds_zero = frame.is_some_and(|r| r.lane().offset(0).is_some_and(|z| z <= r.offs.width().max()));
         let misses = by_rows && (holds_zero || match &cols[..] {
             [c] => { let len = c.len(); starts.iter().any(|&o| o >= len) }
             _ => tags.iter().zip(starts).any(|(&t, &o)| o >= cols[t].len()),
@@ -327,7 +327,7 @@ impl<'a> Heap<'a> {
         if misses { (lo, hi) = (lo.min(0), hi.max(0)); }
         if let Some(r) = frame {
             let zero = 0i64.wrapping_sub(r.base) as u64;
-            if !misses || (r.base <= 0 && zero <= r.offs.width().max()) {
+            if !misses || holds_zero {
                 fn go<W: Off>(cols: &[ColRef], tags: &[usize], starts: &[usize], lens: Lens, rows: usize, zero: u64) -> Vec<W> {
                     let srcs: Vec<&[W]> = cols.iter().map(|c| match c { ColRef::Int(q) => q.offs_as::<W>().unwrap_or(&[]), _ => &[] }).collect();
                     let mut out = Vec::with_capacity(rows);

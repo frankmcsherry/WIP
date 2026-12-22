@@ -203,25 +203,56 @@ pub struct IntRef<'s> {
 /// eight-byte offset passes `i64::MAX`.
 ///
 /// ```
-/// use corgi::{Heap, IntLane, OffsRef};
+/// use corgi::{with_offsets, Heap, IntLane, Offset};
 /// /// How many elements of a sorted column are less than `k`.
 /// fn below(col: IntLane, k: i64) -> usize {
-///     let Some(k) = k.checked_sub(col.base).map_or((k > col.base).then_some(u64::MAX), |d| u64::try_from(d).ok()) else { return 0 };
-///     match col.offs {
-///         OffsRef::U0(xs) => xs.partition_point(|_| 0 < k),
-///         OffsRef::U8(xs) => xs.partition_point(|&x| (x as u64) < k),
-///         OffsRef::U64(xs) => xs.partition_point(|&x| x < k),
-///     }
+///     let Some(k) = col.offset(k) else { return 0 };
+///     with_offsets!(col, |xs| xs.partition_point(|x| x.word() < k))
 /// }
 /// let mut h = Heap::new();
 /// let v = h.i64(vec![1000, 1003, 1003, 1100]);
-/// assert_eq!(below(h.int_reader(&v).lane(), 1003), 1);
+/// assert_eq!([0, 1003, 5000].map(|k| below(h.int_reader(&v).lane(), k)), [0, 1, 4]);
 /// h.release(v);
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct IntLane<'a> {
     pub base: i64,
     pub offs: OffsRef<'a>,
+}
+
+impl IntLane<'_> {
+    /// The offset `key` would have, or `None` for one below the base, which is less than every
+    /// element. It may be greater than any offset of the column's width, and `key` is then
+    /// greater than every element: compare it with offsets as words ([`Offset::word`]), and do
+    /// not narrow it to theirs.
+    #[inline]
+    pub fn offset(self, key: i64) -> Option<u64> { (key >= self.base).then(|| key.abs_diff(self.base)) }
+    /// The integer that `offset`, one of the column's, stands for.
+    #[inline]
+    pub fn value(self, offset: impl Offset) -> i64 { self.base.wrapping_add(offset.word() as i64) }
+}
+
+/// An offset as it is stored: `()`, `u8` or `u64`. Offsets of a column order as its integers do.
+pub trait Offset: Copy + Ord {
+    fn word(self) -> u64;
+}
+impl Offset for () { #[inline(always)] fn word(self) -> u64 { 0 } }
+impl Offset for u8 { #[inline(always)] fn word(self) -> u64 { self as u64 } }
+impl Offset for u64 { #[inline(always)] fn word(self) -> u64 { self } }
+
+/// Bind `$xs` to the offsets of an [`IntLane`](crate::IntLane), a slice of `()`, `u8` or `u64`,
+/// and evaluate `$body`, compiled for each. The width is matched once: put the loop inside. The
+/// body sees offsets, not integers: [`IntLane::offset`](crate::IntLane::offset) and
+/// [`IntLane::value`](crate::IntLane::value) go between the two.
+#[macro_export]
+macro_rules! with_offsets {
+    ($lane:expr, |$xs:ident| $body:expr) => {
+        match $lane.offs {
+            $crate::OffsRef::U0($xs) => $body,
+            $crate::OffsRef::U8($xs) => $body,
+            $crate::OffsRef::U64($xs) => $body,
+        }
+    };
 }
 
 /// The greatest offset from `base` that does not pass `i64::MAX`.
@@ -244,6 +275,7 @@ impl<'s> From<IntLane<'s>> for IntRef<'s> {
 
 impl<'s> IntRef<'s> {
     pub fn len(self) -> usize { self.offs.len() }
+    pub fn lane(self) -> IntLane<'s> { IntLane { base: self.base, offs: self.offs } }
     /// Element `i`, matching the width on each call.
     #[inline]
     pub fn at(self, i: usize) -> i64 { self.base.wrapping_add(self.offs.at(i) as i64) }
@@ -471,7 +503,7 @@ impl<'a> IntReader<'a> {
 
     /// The column as it is stored, borrowed whatever its width: for a loop that works on the
     /// offsets themselves, such as a search. [`crate::with_ints!`] is for one that wants integers.
-    pub fn lane(self) -> IntLane<'a> { IntLane { base: self.0.base, offs: self.0.offs } }
+    pub fn lane(self) -> IntLane<'a> { self.0.lane() }
 
     // The public macro needs these projections. Keep the storage types private. Each reads a
     // slice, so an index past the column panics, at width zero too (a slice of `()`).

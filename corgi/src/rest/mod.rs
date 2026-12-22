@@ -28,8 +28,9 @@ pub struct ValidatedValue<'a> {
     image: Cow<'a, [u64]>,
     work: Vec<u64>,
     /// Each dense integer leaf's least and greatest, by node, found by a pass over its offsets
-    /// the first time the leaf is imported: a frame is not trusted to state them, and a value
-    /// published and never imported does not pay for the pass.
+    /// the first time the leaf is imported, or at load where the pass checks the offsets (see
+    /// `in_order`): a frame is not trusted to state them, and a value published and never imported
+    /// does not pay for the pass.
     bounds: Vec<std::sync::OnceLock<(i64, i64)>>,
 }
 
@@ -141,8 +142,13 @@ fn span(r: crate::flat::col::IntRef) -> (i64, i64) {
     if r.len() == 0 { return (0, 0); }
     // One integer repeated needs no pass, however many rows a frame claims.
     if r.offs.width() == Width::W0 { return (r.base, r.base); }
-    let (l, h) = crate::flat::col::with_offs!(r.offs, |s| s.iter().fold((u64::MAX, 0u64), |(l, h), x| (l.min(crate::flat::col::Off::get(*x)), h.max(crate::flat::col::Off::get(*x)))));
+    let (l, h) = extremes(r);
     (r.base.wrapping_add(l as i64), r.base.wrapping_add(h as i64))
+}
+
+/// The least and greatest offsets of a lane of at least one row, in one pass.
+fn extremes(r: crate::flat::col::IntRef) -> (u64, u64) {
+    crate::flat::col::with_offs!(r.offs, |s| s.iter().fold((u64::MAX, 0u64), |(l, h), x| (l.min(crate::flat::col::Off::get(*x)), h.max(crate::flat::col::Off::get(*x)))))
 }
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -174,7 +180,7 @@ pub fn publish(h: &mut crate::Heap, v: crate::Handle) -> Result<Root> {
     let limits = LOCAL;
     let words = write(h, &v, limits);
     h.release(v);
-    Ok(std::sync::Arc::new(ValidatedValue::from_words(words?, limits)?))
+    Ok(std::sync::Arc::new(ValidatedValue::from_heap(words?, limits)?))
 }
 
 /// Human-readable rendering used by tests and demos.

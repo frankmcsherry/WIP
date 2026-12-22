@@ -3126,6 +3126,30 @@ fn offsets_order_as_their_integers() {
     }
 }
 
+/// A key's offset compares with a lane's offsets as the key does with its integers, for keys below
+/// the base, past the width, and further from the base than an `i64` holds.
+#[test]
+fn keys_compare_by_offset() {
+    use crate::{with_offsets, IntLane, OffsRef, Offset};
+    let keys = [i64::MIN, i64::MIN + 1, -129, -128, -1, 0, 1, 127, 128, 256, i64::MAX - 1, i64::MAX];
+    for (base, offs) in [
+        (i64::MIN, OffsRef::U64(&[0, 1, (1 << 63) - 1, 1 << 63, u64::MAX])),
+        (0, OffsRef::U64(&[0, 256, i64::MAX as u64])),
+        (-128, OffsRef::U8(&[0, 127, 128, 255])),
+        (i64::MAX - 1, OffsRef::U8(&[0, 1])),
+        (-1, OffsRef::U0(&[(); 2])),
+    ] {
+        let lane = IntLane { base, offs };
+        with_offsets!(lane, |xs| for &x in xs {
+            let value = lane.value(x);
+            assert_eq!(value as i128, base as i128 + x.word() as i128);
+            for k in keys {
+                assert_eq!(lane.offset(k).map_or(std::cmp::Ordering::Greater, |k| x.word().cmp(&k)), value.cmp(&k), "{value} and {k}");
+            }
+        });
+    }
+}
+
 /// A lent column reads as itself at every width, and what is computed from it is right.
 #[test]
 fn lent_lanes_read_where_they_are() {
