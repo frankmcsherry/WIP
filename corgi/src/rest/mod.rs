@@ -151,9 +151,14 @@ fn span(r: crate::flat::col::IntRef) -> (i64, i64) {
     (r.base.wrapping_add(l as i64), r.base.wrapping_add(h as i64))
 }
 
-/// The least and greatest offsets of a lane of at least one row, in one pass.
+/// The least and greatest offsets of a lane of at least one row, in one pass, compared at their
+/// own width.
 fn extremes(r: crate::flat::col::IntRef) -> (u64, u64) {
-    crate::flat::col::with_offs!(r.offs, |s| s.iter().fold((u64::MAX, 0u64), |(l, h), x| (l.min(crate::flat::col::Off::get(*x)), h.max(crate::flat::col::Off::get(*x)))))
+    use crate::flat::col::Off;
+    crate::flat::col::with_offs!(r.offs, |s| {
+        let (l, h) = s.iter().fold((s[0], s[0]), |(l, h), &x| (l.min(x), h.max(x)));
+        (l.get(), h.get())
+    })
 }
 
 type Result<T> = std::result::Result<T, &'static str>;
