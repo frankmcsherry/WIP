@@ -2058,6 +2058,37 @@ fn find_merges_sorted_dense_needles() {
     }
 }
 
+/// Every scan of a list of one integer repeated, held alone (so written in place where it may be)
+/// and shared, against the prefix folds of its rows.
+#[test]
+fn scan_of_a_constant() {
+    use crate::flat::heap::NodeKind;
+    use crate::Red;
+    let ends = [0usize, 3, 3, 4, 9];
+    for k in [0i64, 1, 7, -3, 300, i64::MIN, i64::MAX] {
+        for (r, id, f) in [
+            (Red::Min, i64::MAX, (|p, q| p.min(q)) as fn(i64, i64) -> i64),
+            (Red::Max, i64::MIN, |p, q| p.max(q)),
+            (Red::Add, 0, |p, q| p.wrapping_add(q)),
+            (Red::Mul, 1, |p, q| p.wrapping_mul(q)),
+        ] {
+            let mut expected = Vec::new();
+            let mut a = 0;
+            for z in ends { let mut acc = id; for _ in a..z { acc = f(acc, k); expected.push(acc); } a = z; }
+            for shared in [false, true] {
+                let mut h = Heap::new();
+                let e = h.leaf(ColData::constant(k, 9));
+                let x = h.list_with(ends.to_vec(), e);
+                let held = shared.then(|| h.handle(x.id()));
+                let y = h.scan(x, r);
+                let NodeKind::List { elems, .. } = h.hdrs[y.id()].kind else { panic!() };
+                assert_eq!(&*h.ints(&V(elems)), &expected, "{k} {r:?} shared {shared}");
+                if let Some(x) = held { h.release(x); }
+            }
+        }
+    }
+}
+
 /// Scan writes over a list's elements when the list and its elements are held alone, and leaves a
 /// list held elsewhere as it was; empty rows, floats and `all` (bytes) too.
 #[test]

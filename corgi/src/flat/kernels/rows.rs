@@ -171,6 +171,8 @@ impl<'a> Heap<'a> {
                     if r == Red::Min { scan_rows_in_place(xs, ends, W::new(u64::MAX), |p, q| p.min(q)) } else { scan_rows_in_place(xs, ends, W::new(0), |p, q| p.max(q)) }
                 }
                 match (r, &mut i.offs) {
+                    // One integer repeated is its own least and greatest.
+                    (Red::Min | Red::Max, Offs::U0(_)) => {}
                     (Red::Min | Red::Max, Offs::U8(v)) => order(v, &ends, r),
                     (Red::Min | Red::Max, Offs::U64(v)) => order(v, &ends, r),
                     (_, Offs::U64(v)) => {
@@ -178,7 +180,7 @@ impl<'a> Heap<'a> {
                         if r == Red::Add { scan_rows_in_place(xs, &ends, 0, |p, q| p.wrapping_add(q)) } else { scan_rows_in_place(xs, &ends, 1, |p, q| p.wrapping_mul(q)) }
                         (i.lo, i.hi) = (i64::MIN, i64::MAX);
                     }
-                    _ => unreachable!("checked above"),
+                    (_, Offs::U0(_) | Offs::U8(_)) => unreachable!("checked above"),
                 }
             }
         }

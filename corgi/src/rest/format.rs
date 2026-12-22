@@ -242,7 +242,7 @@ impl<'a> ValidatedValue<'a> {
         let space = limits
             .loaded_bytes
             .checked_sub(image_words * 8)
-            .and_then(|n| n.checked_sub(count.checked_mul(size_of::<Node>())?))
+            .and_then(|n| n.checked_sub(count.checked_mul(size_of::<Node>() + size_of::<std::sync::OnceLock<(i64, i64)>>())?))
             .ok_or(LIMIT)?;
         let mut work = Work { words: Vec::new(), limit: space / 8, image_words };
         let mut nodes = Vec::new();

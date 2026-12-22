@@ -5,8 +5,10 @@
 //! a new column instead.
 //!
 //! An integer column is stored by frame of reference ([`Ints`]); a constant is width zero. A frame-of-reference
-//! column holds a base and unsigned offsets of one or eight bytes, element `i` being
-//! `base + offs[i]` (wrapping), with bounds `lo ..= hi` that hold every element. The width is the
+//! column holds a base and unsigned offsets of one or eight bytes, with bounds `lo ..= hi` that hold every
+//! element. Every element is an `i64`: element `i` is `base + offs[i]` modulo 2^64, which recovers
+//! it exactly, and offsets order as the elements do only where the column is
+//! [`monotone`](IntRef::monotone). The width is the
 //! narrowest that holds the bounds' span; the base is zero where that costs no width, so bytes of
 //! text, masks, small counts, positions and row ends read as their offsets ([`plan`]). The ways to
 //! read one, by how much of it a kernel reads:

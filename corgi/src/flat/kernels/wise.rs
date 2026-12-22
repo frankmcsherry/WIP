@@ -374,8 +374,10 @@ impl<'a> Heap<'a> {
                     }
                 }
                 // The output's bounds from the operand's and the constant (every `i64` when the op
-                // could wrap). Adding a constant to a writable leaf moves its base, when no result
-                // wraps: the offsets stay as they are.
+                // could wrap). Adding a constant to a writable leaf moves its base, and the offsets stay
+                // as they are. That gives the right integers even where a result wraps, but it is
+                // done only when none can, so that the bounds stay tight and the offsets still
+                // order as the integers do.
                 let ab = self.int_col(&a).int_bounds();
                 let bounds = if left { op.bounds((k, k), ab) } else { op.bounds(ab, (k, k)) };
                 let shift = match (op, left) { (Bin::Add, _) => Some(k), (Bin::Sub, false) => k.checked_neg(), _ => None };
