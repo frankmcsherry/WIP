@@ -56,7 +56,7 @@ impl ValidatedValue<'_> {
             Data::List { ends, .. } => (
                 (3, n, 1),
                 match ends {
-                    Ends::Column(at) => dense(at, Lay::WORDS),
+                    Ends::Column(at, w) => dense(at, Lay::Int(0, w)),
                     Ends::Stride(k) => Words::Steps { a: k as i64, b: k as i64, len: n },
                 },
             ),

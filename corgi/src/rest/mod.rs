@@ -58,7 +58,7 @@ pub(super) enum Lay {
 impl Lay {
     /// Bytes from zero: tags, and narrow integers.
     pub(super) const BYTES: Lay = Lay::Int(0, Width::W1);
-    /// `i64` words: derived row ends and sum offsets, and wide integers.
+    /// `i64` words: wide integers, and row ends derived from an older frame's lengths.
     pub(super) const WORDS: Lay = Lay::Int(0, Width::W8);
     pub(super) fn kind(self) -> Kind { match self { Lay::Int(..) => Kind::Int, Lay::Float => Kind::F64 } }
     /// The bytes `rows` elements take.
@@ -77,11 +77,13 @@ enum Storage {
 }
 #[derive(Clone, Copy, Debug)]
 enum Ends {
-    Column(Range),
+    /// Ends from zero at a width.
+    Column(Range, Width),
     Stride(usize),
 }
 #[derive(Clone, Copy, Debug)]
 enum Tags {
+    /// The tags, and the offsets derived from them, laid out as [`lane_offsets`] says.
     Columns(Range, Range),
     Constant(usize),
 }
@@ -90,6 +92,9 @@ enum Range {
     Image(usize),
     Work(usize),
 }
+
+/// How a sum of `rows` rows holds its lane offsets, each below `rows`.
+fn lane_offsets(rows: usize) -> Lay { Lay::Int(0, crate::flat::col::plan(0, rows as i64).1) }
 
 impl ValidatedValue<'_> {
     pub fn len(&self) -> usize {

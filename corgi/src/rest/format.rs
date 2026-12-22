@@ -2,6 +2,7 @@
 //! All explicit controls follow, then all dense leaves, both in node order.
 //! Widths and parent counts determine extents. Each byte lane ends in zero padding.
 use super::*;
+use crate::flat::col::{by_width, Off};
 
 pub(super) const MAGIC: u64 = u64::from_le_bytes(*b"CORGIAR2");
 
@@ -10,7 +11,10 @@ pub(super) const MAGIC: u64 = u64::from_le_bytes(*b"CORGIAR2");
 pub(super) enum Record {
     Dense(Lay),
     Prod(usize),
+    /// List row lengths, as bytes or words: read from older frames, no longer written.
     Lengths(bool),
+    /// List row ends, as offsets of a width from zero.
+    Ends(Width),
     Stride(usize),
     Tags(usize),
     Constant(usize, usize),
@@ -20,7 +24,7 @@ impl Record {
     pub(super) fn children(self) -> usize {
         match self {
             Self::Prod(n) | Self::Tags(n) | Self::Constant(n, _) => n,
-            Self::Lengths(_) | Self::Stride(_) => 1,
+            Self::Lengths(_) | Self::Ends(_) | Self::Stride(_) => 1,
             _ => 0,
         }
     }
@@ -41,6 +45,8 @@ impl Record {
             ]),
             Self::Prod(n) => out.extend([1, n as u64]),
             Self::Lengths(wide) => out.extend([2, wide as u64]),
+            // Offsets of `2^c` bytes, as in a leaf's record, always from zero.
+            Self::Ends(w) => out.extend([2, 5 + Lay::code(w)]),
             Self::Stride(k) => out.extend([2, 2, k as u64]),
             Self::Tags(n) => out.extend([3, n as u64, 0]),
             Self::Constant(n, t) => out.extend([3, n as u64, 1, t as u64]),
@@ -88,6 +94,7 @@ impl<'a> Cursor<'a> {
             (1, n) => Prod(n),
             (2, w @ 0..=1) => Lengths(w == 1),
             (2, 2) => Stride(self.count()?),
+            (2, c @ 5..=8) => Ends([Width::W1, Width::W2, Width::W4, Width::W8][c - 5]),
             (3, n) => match self.word()? {
                 0 => Tags(n),
                 1 => Constant(n, self.count()?),
@@ -111,6 +118,30 @@ impl<'a> Cursor<'a> {
 
 fn words(bytes: &[u8]) -> impl ExactSizeIterator<Item = u64> + '_ {
     bytes.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap()))
+}
+
+/// The last of a list's row ends, little-endian at width `w`, if none falls below the one before.
+fn last_end(lane: &[u8], w: Width) -> Result<usize> {
+    macro_rules! go {
+        ($t:ty) => {{
+            let (mut prev, mut fell) = (0, false);
+            for x in lane.chunks_exact(size_of::<$t>()) {
+                let end = <$t>::from_le_bytes(x.try_into().unwrap());
+                fell |= end < prev;
+                prev = end;
+            }
+            if fell { return Err(INVALID); }
+            prev as u64
+        }};
+    }
+    let end = match w {
+        Width::W0 => 0,
+        Width::W1 => go!(u8),
+        Width::W2 => go!(u16),
+        Width::W4 => go!(u32),
+        Width::W8 => go!(u64),
+    };
+    i64::try_from(end).ok().and_then(|n| usize::try_from(n).ok()).ok_or(OVERFLOW)
 }
 
 struct Work {
@@ -303,7 +334,13 @@ impl<'a> ValidatedValue<'a> {
                     } else {
                         work.lengths(lane.iter().copied().map(u64::from))?
                     };
-                    Data::List { child: first, ends: Ends::Column(Range::Work(at)) }
+                    Data::List { child: first, ends: Ends::Column(Range::Work(at), Width::W8) }
+                }
+                Record::Ends(w) => {
+                    // Read where they lie: checked, with nothing derived.
+                    let lay = Lay::Int(0, w);
+                    children[0].rows = last_end({ input }.take(rows, lay)?, w)?;
+                    Data::List { child: first, ends: Ends::Column(work.dense(&mut input, rows, lay)?, w) }
                 }
                 Record::Constant(count, t) => {
                     children[t].rows = rows;
@@ -314,12 +351,20 @@ impl<'a> ValidatedValue<'a> {
                     // Reserve both lanes together to avoid growing once for the
                     // tag copy and immediately again for the derived offsets.
                     let copied = if image_words == 0 { rows.div_ceil(8) } else { 0 };
-                    let at = work.reserve(rows.checked_add(copied).ok_or(OVERFLOW)?)? + copied;
+                    let lay = lane_offsets(rows);
+                    let at = work.reserve(lay.words(rows).checked_add(copied).ok_or(OVERFLOW)?)? + copied;
                     let tags = work.dense(&mut input, rows, Lay::BYTES)?;
-                    for &t in bytes {
-                        let child = children.get_mut(t as usize).ok_or(INVALID)?;
-                        work.words.push(child.rows as u64);
-                        child.rows += 1;
+                    work.words.resize(at + lay.words(rows), 0);
+                    let Lay::Int(_, w) = lay else { unreachable!() };
+                    if rows > 0 {
+                        by_width!(w, W => {
+                            let offs: &mut [W] = bytemuck::cast_slice_mut(&mut work.words[at..]);
+                            for (o, &t) in offs.iter_mut().zip(bytes) {
+                                let child = children.get_mut(t as usize).ok_or(INVALID)?;
+                                *o = W::new(child.rows as u64);
+                                child.rows += 1;
+                            }
+                        });
                     }
                     Data::Sum { first, count, tags: Tags::Columns(tags, Range::Work(at)) }
                 }

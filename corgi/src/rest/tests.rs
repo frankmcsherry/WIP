@@ -65,13 +65,14 @@ fn records_and_padding() {
     );
     check(&mut h, &p);
     let list = h.list_with(vec![0, 3], p);
-    assert_eq!(write(&mut h, &list, LIMITS).unwrap()[..6], frame(&[2, 2, 0, 1, 4]));
+    assert_eq!(write(&mut h, &list, LIMITS).unwrap()[..6], frame(&[2, 2, 5, 1, 4]));
     check(&mut h, &list);
     for len in [0, 7, 8, 9, 255, 256] {
         let elems = h.leaf(ColData::u8(vec![4; len]));
         let list = h.list_with(vec![0, len], elems);
         let image = write(&mut h, &list, LIMITS).unwrap();
-        assert_eq!(image[3], u64::from(len > 255).to_le());
+        // Ends at the width of the last, or a stride of zero.
+        assert_eq!(image[3], [2u64, 5, 6][usize::from(len > 0) + usize::from(len > 255)].to_le());
         check(&mut h, &list);
     }
 }
@@ -141,7 +142,8 @@ fn sum_records_and_derived_offsets() {
     let image = write(&mut h, &s, LIMITS).unwrap();
     assert_eq!(image, frame(&[3, 3, 2, 0, 1, 0, 1, 0, 256]));
     let x = ValidatedValue::load(bytemuck::cast_slice(&image), LIMITS).unwrap();
-    assert_eq!(x.work, [0, 0, 1]);
+    // The offsets [0, 0, 1], a byte each.
+    assert_eq!(x.work, [1 << 16].map(u64::to_le));
     if cfg!(target_endian = "little") {
         let Data::Sum { tags: Tags::Columns(at, _), .. } = x.nodes[0].kind else { panic!() };
         let Lane::Int(tags) = x.lane(at, Lay::BYTES, 3) else { panic!() };
@@ -386,15 +388,50 @@ fn depth_and_derived_space_are_bounded() {
 
 #[test]
 fn single_destination_reserves_tags_and_offsets_together() {
-    let mut f = vec![64, 2, 0, 3, 1, 0, 1, 0];
-    f.extend([0x0101010101010101; 8]);
+    let mut f = vec![1, 2, 2, 64, 3, 1, 0, 1, 0];
     f.extend([0; 8]);
     let f = frame(&f);
     let v = ValidatedValue::copy_from(bytemuck::cast_slice(&f), LIMITS).unwrap();
-    assert_eq!(v.work.len(), 64 + 8 + 64);
+    // The tags, then an offset a byte each.
+    assert_eq!(v.work.len(), 8 + 8);
     assert_eq!(v.work.capacity(), v.work.len());
-    assert_eq!(v.work[64 + 8..], (0..64).collect::<Vec<u64>>());
+    assert_eq!(bytemuck::cast_slice::<u64, u8>(&v.work[8..]), (0..64).collect::<Vec<u8>>());
     assert_eq!(v, ValidatedValue::load(bytemuck::cast_slice(&f), LIMITS).unwrap());
+}
+
+/// Row ends at each width: written at the least that holds the last, read where they lie, refused
+/// where they fall or pass the elements, and equal to the value an older frame's lengths give.
+#[test]
+fn list_ends_at_each_width() {
+    let mut h = Heap::new();
+    for (total, code) in [(1, 5), (255, 5), (256, 6), (65_535, 6), (65_536, 7), (1 << 19, 7)] {
+        for held in [ColData::i64(vec![0, 1, 1, total]), ColData::ints(crate::flat::col::Ints::wide(vec![0, 1, 1, total], 0, i64::MAX))] {
+            let units = h.unit(total as usize);
+            let list = h.list(BoundsIn::Ends(held.into()), units);
+            let new = write(&mut h, &list, LIMITS).unwrap();
+            assert_eq!(new[..6], frame(&[4, 2, code, 1, 0]));
+            let new = ValidatedValue::from_words(new, LIMITS).unwrap();
+            let old = ValidatedValue::from_words(frame(&[4, 2, 1, 1, 0, 0, 1, 0, total as u64 - 1]), LIMITS).unwrap();
+            assert_eq!((&new, hash(&new)), (&old, hash(&old)));
+            assert_eq!(*new.root().ends(), [0, 1, 1, total]);
+            assert_eq!(new.work.len(), if cfg!(target_endian = "little") { 0 } else { new.work.len() });
+            check(&mut h, &list);
+        }
+    }
+    let load = |f: &[u64]| ValidatedValue::from_words(frame(f), LIMITS).map(|v| v.root().ends().into_owned());
+    // Two rows of units, at one, two, four and eight bytes: in order, then falling.
+    for (code, bits) in [(5, 8), (6, 16), (7, 32)] {
+        assert_eq!(load(&[2, 2, code, 1, 0, 1 | 3 << bits]).unwrap(), [1, 3]);
+        assert!(load(&[2, 2, code, 1, 0, 3 | 1 << bits]).is_err());
+    }
+    assert_eq!(load(&[2, 2, 8, 1, 0, 1, 3]).unwrap(), [1, 3]);
+    for ends in [[3, 1], [0, u64::MAX], [u64::MAX, 0], [0, 1 << 63]] {
+        assert!(load(&[2, 2, 8, 1, 0, ends[0], ends[1]]).is_err());
+    }
+    // No constant ends, no rows, and nonzero padding.
+    assert!(load(&[2, 2, 9, 1, 0]).is_err());
+    assert_eq!(load(&[0, 2, 5, 1, 0]).unwrap(), []);
+    assert!(load(&[2, 2, 5, 1, 0, 1 | 3 << 8 | 1 << 16]).is_err());
 }
 
 /// A counted unit in a literal fills to its anchor.
@@ -475,7 +512,8 @@ fn nested_rows_and_payload_size() {
     let v = col::sum(vec![0], vec![list, col::unit(0)]);
     assert_eq!(v.max_node_rows(), 10_000);
     assert!(ValidatedValue::load(&v.encoded().unwrap(), Limits { rows: 10_001, ..LIMITS }).is_err());
-    assert!(v.nodes.capacity() > 0 && v.work.capacity() > 0);
+    // The row ends are read in the frame.
+    assert!(v.nodes.capacity() > 0 && v.work.is_empty());
     if cfg!(target_endian = "little") {
         let Cow::Owned(image) = &v.image else { panic!("published frame must own its bytes") };
         assert!(8 * image.capacity() >= v.encoded().unwrap().len());

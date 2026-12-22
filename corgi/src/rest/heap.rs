@@ -2,7 +2,7 @@
 use super::format::{Record, MAGIC};
 use super::*;
 use crate::flat::{
-    col::{ColRef, Kind},
+    col::{block_buf, by_width, plan, ColRef, IntRef, Kind, Off, BLOCK},
     heap::{BoundsIn, Heap, ListEnds, NodeKind, ColIn, SumOffs, NONE, V},
 };
 
@@ -88,7 +88,7 @@ fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], from: impl Fn(usize) -> usize, l
                 let bounds = match ends {
                     Ends::Stride(k) => BoundsIn::Stride { k, rows },
                     // Row ends lie from zero to the number of elements.
-                    Ends::Column(at) => BoundsIn::Ends(lane(at, Lay::WORDS, rows, Bounds::Known(0, nodes[child].rows as i64))),
+                    Ends::Column(at, w) => BoundsIn::Ends(lane(at, Lay::Int(0, w), rows, Bounds::Known(0, nodes[child].rows as i64))),
                 };
                 h.list(bounds, take(child))
             }
@@ -100,7 +100,7 @@ fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], from: impl Fn(usize) -> usize, l
                     Tags::Columns(t, o) => (
                         h.push_col(lane(t, Lay::BYTES, rows, Bounds::Loose).into()),
                         // A lane offset lies below the sum's rows.
-                        SumOffs::of(h.push_col(lane(o, Lay::WORDS, rows, Bounds::Known(0, rows as i64)).into())),
+                        SumOffs::of(h.push_col(lane(o, lane_offsets(rows), rows, Bounds::Known(0, rows as i64)).into())),
                     ),
                 };
                 h.finish_sum(rows, t, o, (first..first + count).map(take), true)
@@ -199,7 +199,9 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                         if c.len() != rows {
                             return Err(INVALID);
                         }
-                        Record::Lengths(length_width(c, total)?)
+                        check_ends(c, total)?;
+                        // Every row is empty, or the ends lie from zero to the last.
+                        if total == 0 { Record::Stride(0) } else { Record::Ends(plan(0, total as i64).1) }
                     }
                 }
             }
@@ -233,8 +235,8 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
         rec.emit(&mut out);
         let words = match rec {
             Record::Dense(k) => k.bytes(rows).ok_or(OVERFLOW)?.div_ceil(8),
-            Record::Lengths(false) | Record::Tags(_) => rows.div_ceil(8),
-            Record::Lengths(true) => rows,
+            Record::Tags(_) => rows.div_ceil(8),
+            Record::Ends(w) => Lay::Int(0, w).bytes(rows).ok_or(OVERFLOW)?.div_ceil(8),
             _ => 0,
         };
         payload = payload.checked_add(words).ok_or(OVERFLOW)?;
@@ -251,14 +253,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
     for (&(id, _), rec) in queue.iter().zip(records) {
         let rows = h.hdrs[id].rows;
         match (rec, h.hdrs[id].kind) {
-            (Record::Lengths(true), NodeKind::List { ends: ListEnds::Col(c), .. }) => {
-                let start = out.len();
-                out.resize(start + rows, 0);
-                write_lengths(h.col(c), &mut out[start..], u64::to_le);
-            }
-            (Record::Lengths(false), NodeKind::List { ends: ListEnds::Col(c), .. }) => {
-                write_lengths(h.col(c), bytes(&mut out, rows), |n| n as u8);
-            }
+            (Record::Ends(w), NodeKind::List { ends: ListEnds::Col(c), .. }) => reframe(&mut out, h.col(c).ints_ref(), 0, w),
             (Record::Tags(_), NodeKind::Sum { tags, .. }) => {
                 let dst = bytes(&mut out, rows);
                 match h.col(tags) {
@@ -305,10 +300,10 @@ fn bytes(out: &mut Vec<u64>, n: usize) -> &mut [u8] {
     &mut bytemuck::cast_slice_mut(&mut out[start..])[..n]
 }
 
-/// A negative end sets its sign bit. Between nonnegative ends a decrease
-/// sets the sign bit of the wrapping difference. With neither, the last
-/// end bounds every end, and the union of length bits tells us the width.
-fn length_width(c: ColRef, total: usize) -> Result<bool> {
+/// Whether a list's row ends rise from zero to `total`. A negative end sets its sign bit. Between
+/// nonnegative ends a decrease sets the sign bit of the wrapping difference. With neither, the
+/// last end bounds every end.
+fn check_ends(c: ColRef, total: usize) -> Result<()> {
     let mut prev = 0;
     let mut ends = 0;
     let mut lengths = 0;
@@ -321,18 +316,23 @@ fn length_width(c: ColRef, total: usize) -> Result<bool> {
     if (ends | lengths) > i64::MAX as u64 || prev != total as u64 {
         return Err(INVALID);
     }
-    Ok(lengths > u8::MAX as u64)
+    Ok(())
 }
 
-/// The sizing pass has checked the ends and chosen the encoding.
-fn write_lengths<T>(c: ColRef, dst: &mut [T], encode: impl Fn(u64) -> T) {
-    assert_eq!(c.len(), dst.len());
-    let mut prev = 0;
-    crate::flat::col::with_ints!(c, |read| for (i, slot) in dst.iter_mut().enumerate() {
-        let end = read(i) as u64;
-        *slot = encode(end - prev);
-        prev = end;
+/// The integers of `r` as offsets of width `w` from `base`, which hold them, little-endian: a
+/// copy where that is how they lie, and otherwise decoded and written a block at a time.
+fn reframe(out: &mut Vec<u64>, r: IntRef, base: i64, w: Width) {
+    if (r.base, r.offs.width()) == (base, w) { return offsets(out, r.offs); }
+    if w == Width::W0 { return; }
+    let n = r.len();
+    let dst = bytes(out, n * w.bytes());
+    let mut buf = block_buf(n);
+    by_width!(w, W => for (a, d) in bytemuck::cast_slice_mut::<u8, W>(dst).chunks_mut(BLOCK).enumerate() {
+        let b = &mut buf[..d.len()];
+        ColRef::Int(r).decode(a * BLOCK, b);
+        for (d, &x) in d.iter_mut().zip(b.iter()) { *d = W::new(x.wrapping_sub(base) as u64); }
     });
+    if cfg!(target_endian = "big") { for d in dst.chunks_exact_mut(w.bytes()) { d.reverse(); } }
 }
 
 fn wide(out: &mut Vec<u64>, words: &[u64]) {
