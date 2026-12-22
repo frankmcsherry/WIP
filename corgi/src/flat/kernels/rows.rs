@@ -2,9 +2,10 @@
 //! row's slice of a leaf; `range` and `iota` make one list row per input row.
 
 use crate::Red;
+use crate::flat::col::{IntWriter, Ints, Off, Offs};
 use crate::flat::col::{canon, key, ColData, ColRef};
 use crate::flat::col::with_int_slice;
-use crate::flat::heap::{slot_mut, Ends, Heap, NodeKind, Slot, TagsIn, V};
+use crate::flat::heap::{slot_data_mut, Ends, Heap, NodeKind, Slot, TagsIn, V};
 
 /// The family's ops, as programs name them.
 #[derive(Clone, Debug)]
@@ -73,13 +74,17 @@ impl<'a> Heap<'a> {
                 Red::All | Red::Any => panic!("all/any of floats"),
             })
         } else {
-            with_int_slice!(self.int_col(&e), |xs| match r {
-                Red::Add => ColData::i64(per_row(xs, &ends, |s| s.iter().fold(0i64, |p, &q| p.wrapping_add(i64::from(q))))),
-                Red::Mul => ColData::i64(per_row(xs, &ends, |s| s.iter().fold(1i64, |p, &q| p.wrapping_mul(i64::from(q))))),
-                Red::Min => ColData::i64(per_row(xs, &ends, |s| s.iter().map(|&q| i64::from(q)).min().unwrap_or(0))),
-                Red::Max => ColData::i64(per_row(xs, &ends, |s| s.iter().map(|&q| i64::from(q)).max().unwrap_or(0))),
-                Red::All => ColData::u8(per_row(xs, &ends, |s| s.iter().all(|&q| i64::from(q) != 0) as u8)),
-                Red::Any => ColData::u8(per_row(xs, &ends, |s| s.iter().any(|&q| i64::from(q) != 0) as u8)),
+            let (lo, hi) = self.int_col(&e).int_bounds();
+            with_int_slice!(self.int_col(&e), |xs, v| match r {
+                // The offsets summed at their own width into a word, and the base once per
+                // element: sums wrap, so the order does not change the result.
+                Red::Add => ColData::i64(per_row(xs, &ends, |s| (s.iter().fold(0u64, |p, &q| p.wrapping_add(q.get())) as i64).wrapping_add(v(Default::default()).wrapping_mul(s.len() as i64)))),
+                Red::Mul => ColData::i64(per_row(xs, &ends, |s| s.iter().fold(1i64, |p, &q| p.wrapping_mul(v(q))))),
+                // A row's least or greatest lies in the elements' bounds, or is 0 for an empty row.
+                Red::Min => ColData::ints(planned(lo.min(0), hi.max(0), &per_row(xs, &ends, |s| s.iter().map(|&q| v(q)).min().unwrap_or(0)))),
+                Red::Max => ColData::ints(planned(lo.min(0), hi.max(0), &per_row(xs, &ends, |s| s.iter().map(|&q| v(q)).max().unwrap_or(0)))),
+                Red::All => ColData::mask(per_row(xs, &ends, |s| s.iter().all(|&q| v(q) != 0) as u8)),
+                Red::Any => ColData::mask(per_row(xs, &ends, |s| s.iter().any(|&q| v(q) != 0) as u8)),
             })
         };
         self.release(e);
@@ -103,15 +108,20 @@ impl<'a> Heap<'a> {
                 Red::All | Red::Any => panic!("all/any of floats"),
             })
         } else {
-            let xs = self.ints(&e);
+            // The integers in one owned copy, scanned over in place. Running sums and products
+            // may leave any bounds, so they are kept as words with every `i64` as the bound;
+            // running least and greatest stay within the elements' bounds, and are written at
+            // the width those need.
+            let (lo, hi) = self.int_col(&e).int_bounds();
+            let mut xs = self.ints(&e).into_owned();
             match r {
-                Red::Add => ColData::i64(scan_rows(&xs, &ends, 0, |p, q| p.wrapping_add(q))),
-                Red::Mul => ColData::i64(scan_rows(&xs, &ends, 1, |p, q| p.wrapping_mul(q))),
-                Red::Min => ColData::i64(scan_rows(&xs, &ends, i64::MAX, |p, q| p.min(q))),
-                Red::Max => ColData::i64(scan_rows(&xs, &ends, i64::MIN, |p, q| p.max(q))),
+                Red::Add => { scan_rows_in_place(&mut xs, &ends, 0, |p, q| p.wrapping_add(q)); ColData::ints(Ints::words(xs, i64::MIN, i64::MAX)) }
+                Red::Mul => { scan_rows_in_place(&mut xs, &ends, 1, |p, q| p.wrapping_mul(q)); ColData::ints(Ints::words(xs, i64::MIN, i64::MAX)) }
+                Red::Min => { scan_rows_in_place(&mut xs, &ends, i64::MAX, |p, q| p.min(q)); ColData::ints(planned(lo, hi, &xs)) }
+                Red::Max => { scan_rows_in_place(&mut xs, &ends, i64::MIN, |p, q| p.max(q)); ColData::ints(planned(lo, hi, &xs)) }
                 Red::All | Red::Any => {
                     let bits: Vec<u8> = xs.iter().map(|&q| (q != 0) as u8).collect();
-                    ColData::u8(if r == Red::All { scan_rows(&bits, &ends, 1, |p, q| p.min(q)) } else { scan_rows(&bits, &ends, 0, |p, q| p.max(q)) })
+                    ColData::mask(if r == Red::All { scan_rows(&bits, &ends, 1, |p, q| p.min(q)) } else { scan_rows(&bits, &ends, 0, |p, q| p.max(q)) })
                 }
             }
         };
@@ -123,22 +133,31 @@ impl<'a> Heap<'a> {
     }
 
     /// [`Heap::scan`] written over the elements where it may be: a list held alone, whose elements
-    /// are a leaf it alone holds, stored as `i64` or `f64` (a column held alone and not borrowed).
-    /// `all` and `any`, which give bytes, are not. Whether it wrote.
+    /// are a leaf it alone holds (a column held alone and not borrowed): floats, and integers
+    /// where the results stay in the column's frame. Whether it wrote.
     fn scan_in_place(&mut self, x: &V, r: Red) -> bool {
         if matches!(r, Red::All | Red::Any) || self.hdrs[x.0].refs != 1 { return false; }
         self.flat(x);
         let NodeKind::List { elems, .. } = self.hdrs[x.0].kind else { return false };
         let NodeKind::Leaf { col, .. } = self.hdrs[elems].kind else { return false };
         let float = self.is_float(&V(elems));
-        let writable = if float { self.leaf_mut::<f64>(&V(elems)).is_some() } else { self.leaf_mut::<i64>(&V(elems)).is_some() };
-        if !writable { return false; }
+        if float {
+            if self.leaf_f64s_mut(&V(elems)).is_none() { return false; }
+        } else {
+            // Integers: `min` and `max` stay within the elements' bounds, so they scan the
+            // offsets themselves when offsets order as the integers do. `add` and `mul` may
+            // leave any bounds, so they scan in place only over eight-byte offsets from zero
+            // (the integers themselves), which then hold every `i64`.
+            let Some(i) = self.leaf_ints_mut(&V(elems)) else { return false };
+            let ok = match r { Red::Min | Red::Max => i.view().monotone(), _ => i.base == 0 && matches!(i.offs, Offs::U64(_)) };
+            if !ok { return false; }
+        }
         // Lift the column's slot out, so the list's ends can be read while it is written.
         let mut slot = std::mem::replace(&mut self.cols[col], Slot::Dead);
         {
             let ends = self.ends(x.0);
             if float {
-                let xs: &mut [f64] = slot_mut(&mut slot).expect("checked writable");
+                let xs: &mut [f64] = slot_data_mut(&mut slot).and_then(|d| d.f64s_mut()).expect("checked writable");
                 match r {
                     Red::Add => scan_rows_in_place(xs, &ends, 0.0, |p, q| canon(p + q)),
                     Red::Mul => scan_rows_in_place(xs, &ends, 1.0, |p, q| canon(p * q)),
@@ -147,13 +166,21 @@ impl<'a> Heap<'a> {
                     Red::All | Red::Any => unreachable!(),
                 }
             } else {
-                let xs: &mut [i64] = slot_mut(&mut slot).expect("checked writable");
-                match r {
-                    Red::Add => scan_rows_in_place(xs, &ends, 0, |p, q| p.wrapping_add(q)),
-                    Red::Mul => scan_rows_in_place(xs, &ends, 1, |p, q| p.wrapping_mul(q)),
-                    Red::Min => scan_rows_in_place(xs, &ends, i64::MAX, |p, q| p.min(q)),
-                    Red::Max => scan_rows_in_place(xs, &ends, i64::MIN, |p, q| p.max(q)),
-                    Red::All | Red::Any => unreachable!(),
+                let i = slot_data_mut(&mut slot).and_then(|d| d.ints_mut()).expect("checked writable");
+                fn order<W: Off>(xs: &mut [W], ends: &Ends, r: Red) {
+                    if r == Red::Min { scan_rows_in_place(xs, ends, W::new(u64::MAX), |p, q| p.min(q)) } else { scan_rows_in_place(xs, ends, W::new(0), |p, q| p.max(q)) }
+                }
+                match (r, &mut i.offs) {
+                    // One integer repeated is its own least and greatest.
+                    (Red::Min | Red::Max, Offs::U0(_)) => {}
+                    (Red::Min | Red::Max, Offs::U8(v)) => order(v, &ends, r),
+                    (Red::Min | Red::Max, Offs::U64(v)) => order(v, &ends, r),
+                    (_, Offs::U64(v)) => {
+                        let xs: &mut [i64] = bytemuck::cast_slice_mut(v);
+                        if r == Red::Add { scan_rows_in_place(xs, &ends, 0, |p, q| p.wrapping_add(q)) } else { scan_rows_in_place(xs, &ends, 1, |p, q| p.wrapping_mul(q)) }
+                        (i.lo, i.hi) = (i64::MIN, i64::MAX);
+                    }
+                    (_, Offs::U0(_) | Offs::U8(_)) => unreachable!("checked above"),
                 }
             }
         }
@@ -169,8 +196,7 @@ impl<'a> Heap<'a> {
         // One pass at the elements' storage: elements other than the delimiter copy straight
         // through, each delimiter and each row end closes a piece, each row end closes the row.
         let (elems, inner, outer) = match self.int_col(&e) {
-            ColRef::U8(s) => { let (o, i, r) = split_rows(s, &ends, d); (ColData::u8(o), i, r) }
-            ColRef::I64(s) => { let (o, i, r) = split_rows(s, &ends, d as i64); (ColData::i64(o), i, r) }
+            ColRef::Int(r) if r.as_bytes().is_some() => { let (o, i, rw) = split_rows(r.as_bytes().unwrap(), &ends, d); (ColData::ints(crate::flat::col::Ints::bytes(o, r.lo, r.hi)), i, rw) }
             c => { let v = c.map_ints(|x| x); let (o, i, r) = split_rows(&v, &ends, d as i64); (ColData::i64(o), i, r) }
         };
         self.release(e);
@@ -215,10 +241,10 @@ impl<'a> Heap<'a> {
     pub(crate) fn range(&mut self, x: V) -> V {
         let (lo, hi) = self.unpair(x);
         // Both bounds read at their storage, with no widened copy.
-        let (xs, ends) = with_int_slice!(self.int_col(&lo), |l| with_int_slice!(self.int_col(&hi), |h| {
+        let (xs, ends) = with_int_slice!(self.int_col(&lo), |l, vl| with_int_slice!(self.int_col(&hi), |h, vh| {
             let (mut ends, mut xs) = (Vec::with_capacity(l.len()), Vec::new());
             for (&a, &b) in l.iter().zip(h) {
-                let (a, b) = (i64::from(a), i64::from(b));
+                let (a, b) = (vl(a), vh(b));
                 if b > a { xs.extend(a..b); }
                 ends.push(xs.len());
             }
@@ -232,17 +258,13 @@ impl<'a> Heap<'a> {
 
     /// Per row the integers `0 .. n`: the counts read at their storage, with no column of zeros.
     pub(crate) fn iota(&mut self, x: V) -> V {
-        let (xs, ends) = with_int_slice!(self.int_col(&x), |n| {
-            let (mut ends, mut xs) = (Vec::with_capacity(n.len()), Vec::new());
-            for &k in n {
-                let k = i64::from(k);
-                if k > 0 { xs.extend(0..k); }
-                ends.push(xs.len());
-            }
-            (xs, ends)
-        });
+        // Elements lie from zero to one below the greatest count, and are written at that width.
+        let c = self.int_col(&x);
+        let ks = c.map_ints(|k| k);
+        let mut w = IntWriter::new(0, c.int_bounds().1.saturating_sub(1).max(0), 0);
+        let ends = w.extend_iotas(&ks);
         self.release(x);
-        let e = self.leaf(ColData::i64(xs));
+        let e = self.leaf(ColData::ints(w.finish()));
         self.list_with(ends, e)
     }
 }
@@ -300,4 +322,11 @@ fn split_rows<T: Copy + PartialEq>(xs: &[T], ends: &Ends, d: T) -> (Vec<T>, Vec<
     out.truncate(n);
     pieces.truncate(k);
     (out, pieces, rows)
+}
+
+/// Integers in `lo ..= hi`, written at the width the bounds need (no pass to find them).
+fn planned(lo: i64, hi: i64, xs: &[i64]) -> crate::flat::col::Ints {
+    let mut w = crate::flat::col::IntWriter::new(lo, hi, xs.len());
+    w.extend(xs);
+    w.finish()
 }

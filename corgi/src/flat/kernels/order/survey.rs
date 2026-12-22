@@ -18,7 +18,7 @@
 use super::{zero_word, Run};
 use crate::flat::col::{key, ColRef};
 use crate::flat::heap::path::Path;
-use crate::flat::heap::{Bounds, Ends, Heap, NodeKind, V, MISS, NONE};
+use crate::flat::heap::{Ends, Heap, NodeKind, V, MISS, NONE, EMPTY_INTS};
 use std::cmp::Ordering;
 
 pub(super) type Rows = (usize, usize);
@@ -289,7 +289,7 @@ impl Heap<'_> {
         match (self.hdrs[x].kind, self.hdrs[y].kind) {
             (NodeKind::Leaf { col: a, kind: ka }, NodeKind::Leaf { col: b, kind: kb }) => {
                 // An empty leaf has no column. Any path into it reads the default.
-                let col = |id| if id == NONE { crate::flat::col::ColRef::U8(&[]) } else { self.col(id) };
+                let col = |id| if id == NONE { EMPTY_INTS } else { self.col(id) };
                 let (ca, cb) = (col(a), col(b));
                 let (za, zb) = (zero_word(ka), zero_word(kb));
                 if pa.is_top() && pb.is_top() {
@@ -372,18 +372,18 @@ impl Heap<'_> {
         }
     }
 
-    /// Lists whose elements are leaves at one slice storage, or integers as bytes on one side and
-    /// as `i64` on the other, read at the named rows through `pa` and `pb`: each row is the slice
-    /// of its elements (a miss the empty list), in corgi's order, element by element and a proper
-    /// prefix first. False, with `items` untouched, for lists of anything else, or of leaves that
-    /// are constants or at other pairs of storages.
+    /// Lists whose elements are leaves at one slice storage (integers in one frame, whose offsets
+    /// order as they do, or floats), read at the named rows through `pa` and `pb`: each row is the
+    /// slice of its elements (a miss the empty list), in corgi's order, element by element and a
+    /// proper prefix first. False, with `items` untouched, for lists of anything else, or of
+    /// leaves in two frames.
     fn survey_slices(&self, (ea, ex, pa): (usize, Ends, &Path), (eb, ey, pb): (usize, Ends, &Path), items: &mut Items) -> bool {
         let leaf = |e: usize| match self.hdrs[e].kind {
             NodeKind::Leaf { col, .. } if col != NONE => Some(self.col(col)),
             _ => None,
         };
         let (Some(ca), Some(cb)) = (leaf(ea), leaf(eb)) else { return false };
-        let (sa, sb) = (ex.bounds(), ey.bounds());
+        let (sa, sb) = (ex, ey);
         // At the top the named rows are the lists' rows, read with no path.
         let top = pa.is_top() && pb.is_top();
         // `$ka` and `$kb` each side's row key, one type, which compares the two sides' rows.
@@ -398,11 +398,8 @@ impl Heap<'_> {
             };
         }
         match (ca, cb) {
-            (ColRef::I64(a), ColRef::I64(b)) => slices!(a, b, |s| s),
-            (ColRef::U8(a), ColRef::U8(b)) => slices!(a, b, |s| s),
+            (ColRef::Int(x), ColRef::Int(y)) if x.orders_with(y) => crate::flat::col::with_offs!(x.offs, |a| { let b = y.offs_as().unwrap(); slices!(a, b, |s| s) }),
             (ColRef::F64(a), ColRef::F64(b)) => slices!(a, b, Floats),
-            (ColRef::U8(a), ColRef::I64(b)) => slices!(a, b, Ints::Bytes, Ints::Words),
-            (ColRef::I64(a), ColRef::U8(b)) => slices!(a, b, Ints::Words, Ints::Bytes),
             _ => return false,
         }
         true
@@ -411,33 +408,10 @@ impl Heap<'_> {
 
 /// Row `r`'s elements: its span of `elems`, empty for a miss.
 #[inline]
-fn row<'s, T>(elems: &'s [T], ends: Bounds, r: usize) -> &'s [T] {
+fn row<'s, T>(elems: &'s [T], ends: Ends, r: usize) -> &'s [T] {
     let (a, z) = ends.span(r);
     &elems[a..z]
 }
-
-/// A row of integers held as bytes or as `i64`, in corgi's order: a row of bytes against a row of
-/// words compares element by element, each byte read as an integer, nothing widened ahead.
-#[derive(Clone, Copy)]
-enum Ints<'s> { Bytes(&'s [u8]), Words(&'s [i64]) }
-
-impl Ord for Ints<'_> {
-    fn cmp(&self, o: &Self) -> Ordering {
-        match (*self, *o) {
-            (Ints::Bytes(a), Ints::Bytes(b)) => a.cmp(b),
-            (Ints::Words(a), Ints::Words(b)) => a.cmp(b),
-            (Ints::Bytes(a), Ints::Words(b)) => a.iter().map(|&x| i64::from(x)).cmp(b.iter().copied()),
-            (Ints::Words(a), Ints::Bytes(b)) => a.iter().copied().cmp(b.iter().map(|&x| i64::from(x))),
-        }
-    }
-}
-impl PartialOrd for Ints<'_> {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) }
-}
-impl PartialEq for Ints<'_> {
-    fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal }
-}
-impl Eq for Ints<'_> {}
 
 /// A row of floats in corgi's order: element by element by the floats' order key, a proper
 /// prefix first.

@@ -14,7 +14,7 @@
 //! runs of more than one position left: positions whose rows are equal on the column, still to be
 //! told apart by whatever follows.
 
-use crate::flat::col::{f64_of_key, ColData, ColRef, Kind};
+use crate::flat::col::{f64_of_key, with_offs, ColData, ColRef, Ints, Kind, Off};
 use crate::flat::heap::{BoundsIn, Heap, NodeKind, MISS, NONE, V};
 use crate::flat::heap::path::Step;
 use super::SIGN;
@@ -74,9 +74,11 @@ impl<'a> Heap<'a> {
         // either. The positions are read only at the rows asked for (every row at the top).
         // A route that misses one of those rows is copied (the copy holds the defaults).
         if let NodeKind::Select { base, positions } = self.hdrs[n].kind {
-            let step = Step::At(self.positions(positions));
+            let step = Step::At(self.positions(positions).ints_ref(), self.hdrs[base].rows);
             let rows: Vec<usize> = match at { None => (0..self.hdrs[n].rows).map(|r| step.apply(r)).collect(), Some(a) => a.iter().map(|&i| step.apply(i)).collect() };
-            if !rows.contains(&MISS) {
+            // A miss is `MISS`, or a stored position past the base's rows.
+            let len = self.hdrs[base].rows;
+            if !rows.iter().any(|&r| r >= len) {
                 let (ties, _) = self.sort_at(base, Some(&rows), o, ties, Ask { emit: false, ..ask });
                 return (ties, emit.then(|| self.rows_at(n, o.index)));
             }
@@ -120,13 +122,19 @@ impl<'a> Heap<'a> {
         out
     }
 
-    /// A leaf over order words, at the storage of column `col` (a constant at its leaf's, `kind`).
+    /// A leaf over the words [`Heap::sort_leaf`] sorted column `col` by, at its storage: a
+    /// monotone frame's offsets in that frame, floats' keys as floats, the order words of other
+    /// integers as integers.
     fn leaf_of_words(&mut self, col: usize, kind: Kind, words: Vec<u64>) -> V {
+        debug_assert!(kind.is_int() || matches!(self.col(col), ColRef::F64(_)));
         let data = match self.col(col) {
-            ColRef::U8(_) => ColData::u8(words.into_iter().map(|w| w as u8).collect()),
+            ColRef::Int(r) if r.monotone() => {
+                fn go<W: Off>(words: Vec<u64>) -> crate::flat::col::Offs { W::wrap(words.into_iter().map(W::new).collect()) }
+                let offs = crate::flat::col::by_width!(r.offs.width(), W => go::<W>(words));
+                ColData::ints(Ints { base: r.base, lo: r.lo, hi: r.hi, offs })
+            }
             ColRef::F64(_) => ColData::f64(words.into_iter().map(f64_of_key).collect()),
-            ColRef::Const(f) => return self.const_leaf(f.value, words.len(), kind),
-            ColRef::I64(_) => ColData::i64(words.into_iter().map(|w| (w ^ SIGN) as i64).collect()),
+            ColRef::Int(_) => ColData::i64(words.into_iter().map(|w| (w ^ SIGN) as i64).collect()),
         };
         self.leaf(data)
     }
@@ -142,16 +150,25 @@ impl<'a> Heap<'a> {
     }
 
     /// A leaf: by its order words, read at its storage (the storage matched once) at the rows
-    /// the entries name. With `out`, also each position's word after the sort.
+    /// the entries name; a monotone frame's offsets are its order words, since they order as its
+    /// integers do. With `out`, also each position's word after the sort.
     fn sort_leaf(&self, col: usize, at: At, o: &mut Order, ties: &[(usize, usize)], last: bool, out: Option<&mut Vec<u64>>) -> Ties {
         let c = self.col(col);
         // A constant orders nothing.
-        if let ColRef::Const(f) = c {
-            if let Some(out) = out { out.clear(); out.resize(o.index.len(), f.value as u64 ^ SIGN); }
+        if let Some(k) = c.constant() {
+            if let Some(out) = out { out.clear(); out.resize(o.index.len(), k as u64 ^ SIGN); }
             return ties.to_vec();
         }
         // `w` the word at a row of the leaf, read at the row entry `i` names: every position's
         // entry names a row, so a word may be read anywhere.
+        // (Offsets that do not order as their integers, words with negatives, go by value.)
+        match c {
+            ColRef::Int(r) if r.monotone() => return with_offs!(r.offs, |s| match at {
+                None => by_words(o, ties, last, true, |_, i| s[i].get(), out),
+                Some(at) => by_words(o, ties, last, true, |_, i| s[at[i]].get(), out),
+            }),
+            _ => {}
+        }
         with_words!(c, |w| match at {
             None => by_words(o, ties, last, true, |_, i| w(i), out),
             Some(at) => by_words(o, ties, last, true, |_, i| w(at[i]), out),
@@ -169,8 +186,8 @@ impl<'a> Heap<'a> {
             // fields `rebuild` finds. Below the top `sort_at` reads the route at the rows it is
             // asked for, and nothing here reads it.
             let kid = self.kids[start + i];
-            if let (true, NodeKind::Select { positions, .. }) = (emit, self.hdrs[kid].kind) {
-                if self.positions_of(positions).contains(&MISS) { self.flat_node(kid); }
+            if let (true, NodeKind::Select { base, positions }) = (emit, self.hdrs[kid].kind) {
+                if self.positions_of(positions, self.hdrs[base].rows).contains(&MISS) { self.flat_node(kid); }
             }
             if matches!(self.hdrs[kid].kind, NodeKind::Prod { .. }) { self.fields(kid, emit, out) } else { out.push(kid) }
         }
@@ -253,7 +270,8 @@ impl<'a> Heap<'a> {
             NodeKind::Leaf { col, .. } => match self.col(col) {
                 // A run that a pass leaves whole first passes over the bytes its rows all share,
                 // as lists of integers do below.
-                ColRef::U8(s) => {
+                ColRef::Int(r) if r.as_bytes().is_some() => {
+                    let s = r.as_bytes().unwrap();
                     // Bytes each position's run has passed over, beyond a window per pass (one
                     // value per run); made when a run first passes over any.
                     let mut skip: Option<Vec<usize>> = None;
@@ -278,17 +296,17 @@ impl<'a> Heap<'a> {
                     }
                     done
                 }
-                // Integers held as words: as for other leaves, but each run of tied rows first
-                // passes over the elements its rows all share, so that a position is sorted only
-                // where some of the run's rows differ.
-                ColRef::I64(v) => {
+                // Integers in a frame: as for other leaves, by their offsets, but each run of tied
+                // rows first passes over the elements its rows all share, so that a position is
+                // sorted only where some of the run's rows differ.
+                ColRef::Int(r) if r.monotone() => with_offs!(r.offs, |v| {
                     let rest = |r: usize, d: usize| { let (a, z) = span(r); &v[(a + d).min(z)..z] };
                     let shared = |rows: &[usize], d: usize| shared(rows, |r| rest(r, d));
                     by_shared_positions(keep, o, ties, len, shared, |o, go, p, skip| match skip {
-                        None => by_words(o, go, false, false, |_, i| v[span(i).0 + p] as u64 ^ SIGN, None),
-                        Some(s) => by_words(o, go, false, false, |q, i| v[span(i).0 + p + s[q]] as u64 ^ SIGN, None),
+                        None => by_words(o, go, false, false, |_, i| v[span(i).0 + p].get(), None),
+                        Some(s) => by_words(o, go, false, false, |q, i| v[span(i).0 + p + s[q]].get(), None),
                     })
-                }
+                }),
                 // Other leaves: the rows go on by the order word of their element at each position.
                 c => with_words!(c, |w| by_positions(keep, o, ties, len, |o, go, p| {
                     by_words(o, go, false, false, |_, i| w(span(i).0 + p), None)

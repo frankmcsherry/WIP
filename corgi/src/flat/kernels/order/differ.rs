@@ -3,9 +3,9 @@
 //! `signs`).
 
 use crate::flat::col::{key, ColRef, Kind};
-use crate::flat::col::with_ints;
+use crate::flat::col::{with_ints, with_offs};
 use crate::flat::heap::path::Step;
-use crate::flat::heap::{with_offs, Ends, Heap, NodeKind, MISS, NONE};
+use crate::flat::heap::{with_sum_offs, Ends, Heap, NodeKind, MISS, NONE};
 use std::hint::select_unpredictable;
 
 /// The pairs of rows [`Heap::pairs_differ`] compares: pair `k` is rows `(k, k + 1)` of the node
@@ -61,7 +61,7 @@ impl<'a> Heap<'a> {
         match self.hdrs[n].kind {
             NodeKind::Opaque(_) => assert!(d.is_empty()),
             NodeKind::Select { base, positions } => {
-                let at = Step::At(self.positions(positions));
+                let at = Step::At(self.positions(positions).ints_ref(), self.hdrs[base].rows);
                 let (na, nb): (Vec<usize>, Vec<usize>) = (0..d.len()).map(|k| (at.apply(pairs.a(k)), at.apply(pairs.b(k)))).unzip();
                 self.pairs_differ(base, Pairs::Explicit(&na, &nb), d);
             }
@@ -80,11 +80,10 @@ impl<'a> Heap<'a> {
         let c = self.col(col);
         if let Pairs::Adjacent = pairs {
             match c {
-                ColRef::I64(s) => mark(d, s),
-                ColRef::U8(s) => mark(d, s),
+                // One column's offsets are equal when its integers are.
+                ColRef::Int(r) => with_offs!(r.offs, |s| mark(d, s)),
                 // Floats are equal when their order keys are (-0.0 is not 0.0, as in sort).
                 ColRef::F64(s) => for (dk, w) in d.iter_mut().zip(s.windows(2)) { *dk |= (key(w[0]) != key(w[1])) as u8; },
-                ColRef::Const(_) => {}
             }
             return;
         }
@@ -111,7 +110,7 @@ impl<'a> Heap<'a> {
             // instead of one of the lane's, so that no choice per pair is a branch; a lane's
             // offset `of(k)` is at most its rows less one, so reading it is always in bounds.
             let mut lane_d: Vec<Vec<u8>> = (0..lanes).map(|l| vec![1u8; self.hdrs[self.kids[start + l]].rows.max(1)]).collect();
-            with_ints!(t, |tf| with_offs!(self, offs, |of| for (k, &dk) in d.iter().enumerate() {
+            with_ints!(t, |tf| with_sum_offs!(self, offs, |of| for (k, &dk) in d.iter().enumerate() {
                 let (x, y) = (tf(k) as usize, tf(k + 1) as usize);
                 let ld = &mut lane_d[x];
                 let at = select_unpredictable(x == y, of(k), ld.len() - 1);
@@ -121,7 +120,7 @@ impl<'a> Heap<'a> {
                 let pairs = ld.len() - 1;
                 if pairs > 0 { self.pairs_differ(self.kids[start + l], Pairs::Adjacent, &mut ld[..pairs]); }
             }
-            with_ints!(t, |tf| with_offs!(self, offs, |of| for (k, dk) in d.iter_mut().enumerate() {
+            with_ints!(t, |tf| with_sum_offs!(self, offs, |of| for (k, dk) in d.iter_mut().enumerate() {
                 let (x, y) = (tf(k) as usize, tf(k + 1) as usize);
                 *dk |= (x != y) as u8 | lane_d[x][of(k)];
             }));
@@ -130,15 +129,11 @@ impl<'a> Heap<'a> {
         // Each pair's two tags and offsets, read once at each storage (a miss: lane 0, at
         // its default).
         let rows = self.hdrs[n].rows;
-        let read = |c: usize| { let c = self.col(c); with_ints!(c, |f| (0..d.len()).map(|k| {
-            let at = |r: usize| if r == MISS || r >= rows { None } else { Some(f(r) as usize) };
+        macro_rules! read { ($f:ident) => { (0..d.len()).map(|k| {
+            let at = |r: usize| if r == MISS || r >= rows { None } else { Some($f(r) as usize) };
             (at(pairs.a(k)), at(pairs.b(k)))
-        }).collect::<Vec<_>>()) };
-        let tg = read(tags);
-        let of: Vec<_> = with_offs!(self, offs, |f| (0..d.len()).map(|k| {
-            let at = |r: usize| if r == MISS || r >= rows { None } else { Some(f(r)) };
-            (at(pairs.a(k)), at(pairs.b(k)))
-        }).collect());
+        }).collect::<Vec<_>>() } }
+        let (tg, of) = (with_ints!(self.col(tags), |f| read!(f)), with_sum_offs!(self, offs, |f| read!(f)));
         let tag = |x: Option<usize>| x.unwrap_or(0);
         for (dk, &(x, y)) in d.iter_mut().zip(&tg) { *dk |= (tag(x) != tag(y)) as u8; }
         // The pairs not yet marked, grouped by their lane in one pass: each lane reads only its own.
@@ -168,17 +163,12 @@ impl<'a> Heap<'a> {
             }
             // Neighbours: each row against the one before, with no pairs or misses to read.
             if let Pairs::Adjacent = pairs {
-                match self.col(col) {
-                    ColRef::I64(s) => return neighbours(d, e, s),
-                    ColRef::U8(s) => return neighbours(d, e, s),
-                    _ => {}
-                }
+                if let ColRef::Int(r) = self.col(col) { return with_offs!(r.offs, |s| neighbours(d, e, s)); }
             }
             // The storage matched once, outside the loop over pairs.
             let ab = |k: usize| (span(a(k)), span(b(k)));
             match self.col(col) {
-                ColRef::I64(s) => slices(d, s, ab),
-                ColRef::U8(s) => slices(d, s, ab),
+                ColRef::Int(r) => with_offs!(r.offs, |s| slices(d, s, ab)),
                 c => with_words!(c, |w| for k in crate::flat::kernels::where_kept(d.len(), |k| d[k] == 0) {
                     // Only the pairs not yet marked, as in `slices`.
                     let (x, y) = ab(k);

@@ -61,7 +61,7 @@ fn records_and_padding() {
     let image = write(&mut h, &p, LIMITS).unwrap();
     assert_eq!(
         image,
-        frame(&[3, 1, 4, 1, 0, 0, 0, 0, 1, 0, 2, 0x030201, u64::MAX, 0, 1, 1 << 63, 0, 0xfff8000000000007])
+        frame(&[3, 1, 4, 1, 0, 0, 0, 0, 5, -128i64 as u64, 0, 2, 0x030201, 0x81807f, 1 << 63, 0, 0xfff8000000000007])
     );
     check(&mut h, &p);
     let list = h.list_with(vec![0, 3], p);
@@ -77,75 +77,14 @@ fn records_and_padding() {
 }
 
 #[test]
-fn read_integers_in_place() {
-    let mut h = Heap::new();
-    let words = h.i64(vec![i64::MIN, -1, 7]);
-    let bytes = h.u8(vec![255, 0, 17]);
-    let mixed = [h.int_reader(&words), h.int_reader(&bytes)];
-    let pair = crate::with_ints!(&mixed, |read| Some(read(0, 0)), else None);
-    assert_eq!(pair, None);
-
-    let constant = h.affine_leaf(Affine::constant(10, 3), Kind::I64);
-    let empty = h.empty_leaf(Kind::I64);
-    for (v, expected) in [(words, &[i64::MIN, -1, 7][..]), (bytes, &[255, 0, 17]), (constant, &[10, 10, 10]), (empty, &[])] {
-        let frame = check(&mut h, &v);
-        let cols = [h.int_reader(&v), frame.root().int_reader()];
-        for col in cols {
-            assert_eq!(col.len(), expected.len());
-            crate::with_ints!(col, |read| {
-                for i in (0..col.len()).rev() { assert_eq!(read(i), expected[i]); }
-            });
-        }
-        crate::with_ints!(&cols, |read| {
-            fn require_copy(_: impl Copy) {}
-            require_copy(read);
-            for i in 0..expected.len() { assert_eq!(read(i % 2, i), expected[i]); }
-        }, else panic!("same storage"));
-        h.release(v);
-    }
-}
-
-#[test]
-#[should_panic(expected = "integer index out of bounds")]
-fn constant_reader_checks_bounds() {
-    let mut h = Heap::new();
-    let v = h.affine_leaf(Affine::constant(5, 3), Kind::I64);
-    crate::with_ints!(h.int_reader(&v), |read| read(3));
-}
-
-#[test]
-fn positional_kernels_handle_misses() {
-    let mut h = Heap::new();
-    let rows = [2, 3, usize::MAX, 0];
-    let values = h.affine_leaf(Affine { a: 7, b: -2, len: 3 }, Kind::I64);
-    let picked = h.gather_rows(&values, &rows);
-    assert_eq!(&*h.ints(&picked), &[3, 0, 0, 7]);
-
-    // The last position is -1. Missing list rows have empty spans.
-    let positions = h.affine_leaf(Affine { a: 2, b: -1, len: 4 }, Kind::I64);
-    let list = h.list_stride(1, 3, values).unwrap();
-    let routed = h.route_to(&list, &positions);
-    assert_eq!(h.row_spans(routed.id()).1, [(2, 3), (1, 2), (0, 1), (0, 0)]);
-    assert_eq!(h.signs(routed.id(), list.id(), &[0, 3, 4, 2], &rows), [0; 4]);
-
-    // A constant tag, with the row numbers as offsets.
-    let empty = h.unit(0);
-    let sum = h.sum(TagsIn::Const { tag: 1, rows: 3 }, [empty, list]);
-    assert_eq!(h.group_bounds(&sum), [1, 2, 3]);
-    assert_eq!(h.equal_idx(&sum, &sum, &[2, 0, 3, 1], &rows), [0, 1, 0, 1]);
-    let (tags, offsets) = h.lanes_of(sum.id(), &rows);
-    assert_eq!(tags, [1, 0, 0, 1]);
-    assert_eq!(offsets, [2, usize::MAX, usize::MAX, 0]);
-}
-
-#[test]
 fn constants_and_widths() {
     let mut h = Heap::new();
     for n in [0, 1, 255, 256, 257, 1025] {
-        let a = h.affine_leaf(Affine::constant(7, n), Kind::U8);
+        let a = h.affine_leaf(Affine::constant(7, n));
         let b = h.leaf(ColData::i64(vec![7; n]));
         let c = h.leaf(ColData::u8(vec![7; n]));
-        assert_eq!(write(&mut h, &a, LIMITS).unwrap(), frame(&[n as u64, 0, 3, 7, 0]));
+        // A constant is width zero from its value: no payload.
+        assert_eq!(write(&mut h, &a, LIMITS).unwrap(), frame(&[n as u64, 0, 9, 7]));
         let expected = check(&mut h, &a);
         for v in [&b, &c] {
             let actual = check(&mut h, v);
@@ -163,7 +102,7 @@ fn constants_and_widths() {
             assert_eq!(rows(&mut h, x), rows(&mut h, y));
         }
     }
-    let a = h.affine_leaf(Affine { a: 333, b: -2, len: 400 }, Kind::I64);
+    let a = h.affine_leaf(Affine { a: 333, b: -2, len: 400 });
     let b = h.leaf(ColData::i64((0..400).map(|i| 333 - 2 * i).collect()));
     let x = h.list_with(vec![0, 300, 400], a);
     let y = h.list_with(vec![0, 300, 400], b);
@@ -205,8 +144,8 @@ fn sum_records_and_derived_offsets() {
     assert_eq!(x.work, [0, 0, 1]);
     if cfg!(target_endian = "little") {
         let Data::Sum { tags: Tags::Columns(at, _), .. } = x.nodes[0].kind else { panic!() };
-        let Lane::U8(tags) = x.lane(at, Kind::U8, 3) else { panic!() };
-        assert_eq!(tags.as_ptr(), image[9..].as_ptr().cast());
+        let Lane::Int(tags) = x.lane(at, Lay::BYTES, 3) else { panic!() };
+        assert_eq!(tags.offs.as_ptr(), image[9..].as_ptr().cast());
     }
     let lanes: Vec<_> = (0..256).map(|i| h.unit(if i == 255 { 3 } else { 0 })).collect();
     let s = h.sum(TagsIn::Const { tag: 255, rows: 3 }, lanes);
@@ -229,14 +168,14 @@ fn borrowed_input_and_owned_output() {
         let v = value.import(&mut h);
         if cfg!(target_endian = "little") {
             assert_eq!(h.ints(&v).as_ptr(), ptr.cast());
-            assert!(h.leaf_i64s_mut(&v).is_none());
+            assert!(h.leaf_ints_mut(&v).is_none());
         }
         let graph = crate::parse_ml("(input, 1) add").unwrap();
         let v = h.eval(&graph, v).unwrap();
         write(&mut h, &v, LIMITS).unwrap()
     };
     drop(value);
-    assert_eq!(output, frame(&[3, 0, 1, 4, 6, 8]));
+    assert_eq!(output, frame(&[3, 0, 0, 0x08_06_04]));
 }
 
 #[test]
@@ -292,19 +231,89 @@ fn reject_bad_frames_and_budgets() {
 }
 
 #[test]
+#[should_panic(expected = "index out of bounds")]
+fn constant_reader_checks_bounds() {
+    let mut h = Heap::new();
+    let v = h.affine_leaf(Affine::constant(5, 3));
+    crate::with_ints!(h.int_reader(&v), |read| read(3));
+}
+
+#[test]
+fn positional_kernels_handle_misses() {
+    let mut h = Heap::new();
+    let rows = [2, 3, usize::MAX, 0];
+    let values = h.affine_leaf(Affine { a: 7, b: -2, len: 3 });
+    let picked = h.gather_rows(&values, &rows);
+    assert_eq!(&*h.ints(&picked), &[3, 0, 0, 7]);
+
+    // The last position is -1. Missing list rows have empty spans.
+    let positions = h.affine_leaf(Affine { a: 2, b: -1, len: 4 });
+    let list = h.list_stride(1, 3, values).unwrap();
+    let routed = h.route_to(&list, &positions);
+    assert_eq!(h.row_spans(routed.id()).1, [(2, 3), (1, 2), (0, 1), (0, 0)]);
+    assert_eq!(h.signs(routed.id(), list.id(), &[0, 3, 4, 2], &rows), [0; 4]);
+
+    // A constant tag, with the row numbers as offsets.
+    let empty = h.unit(0);
+    let sum = h.sum(TagsIn::Const { tag: 1, rows: 3 }, [empty, list]);
+    assert_eq!(h.group_bounds(&sum), [1, 2, 3]);
+    assert_eq!(h.equal_idx(&sum, &sum, &[2, 0, 3, 1], &rows), [0, 1, 0, 1]);
+    let (tags, offsets) = h.lanes_of(sum.id(), &rows);
+    assert_eq!(tags, [1, 0, 0, 1]);
+    assert_eq!(offsets, [2, usize::MAX, usize::MAX, 0]);
+}
+
+#[test]
+fn read_integers_in_place() {
+    let mut h = Heap::new();
+    let words = h.i64(vec![i64::MIN, -1, 7]);
+    let bytes = h.u8(vec![255, 0, 17]);
+    let mixed = [h.int_reader(&words), h.int_reader(&bytes)];
+    let pair = crate::with_ints!(&mixed, |read| Some(read(0, 0)), else None);
+    assert_eq!(pair, None);
+
+    let constant = h.affine_leaf(Affine::constant(10, 3));
+    let empty = h.empty_leaf(Kind::Int);
+    for (v, expected) in [(words, &[i64::MIN, -1, 7][..]), (bytes, &[255, 0, 17]), (constant, &[10, 10, 10]), (empty, &[])] {
+        let frame = check(&mut h, &v);
+        let cols = [h.int_reader(&v), frame.root().int_reader()];
+        for col in cols {
+            assert_eq!(col.len(), expected.len());
+            crate::with_ints!(col, |read| {
+                for i in (0..col.len()).rev() { assert_eq!(read(i), expected[i]); }
+            });
+        }
+        // The heap and the frame hold a column at one width, except an empty one, whose width
+        // is arbitrary.
+        crate::with_ints!(&cols, |read| {
+            fn require_copy(_: impl Copy) {}
+            require_copy(read);
+            for i in 0..expected.len() { assert_eq!(read(i % 2, i), expected[i]); }
+        }, else assert!(expected.is_empty(), "same storage"));
+        h.release(v);
+    }
+}
+
+#[test]
 fn exact_constant_records_and_float_identity() {
     let mut h = Heap::new();
-    let x = h.affine_leaf(Affine::constant(5, 6), Kind::I64);
+    let x = h.leaf(ColData::constant(5, 6));
     let x = h.list(BoundsIn::Stride { k: 2, rows: 3 }, x);
     let x = h.sum(TagsIn::Const { tag: 0, rows: 3 }, [x]);
-    assert_eq!(write(&mut h, &x, LIMITS).unwrap(), frame(&[3, 3, 1, 1, 0, 2, 2, 2, 0, 4, 5, 0]));
+    assert_eq!(write(&mut h, &x, LIMITS).unwrap(), frame(&[3, 3, 1, 1, 0, 2, 2, 2, 0, 9, 5]));
     let f = |bits| ValidatedValue::from_words(frame(&[1, 0, 2, bits]), LIMITS).unwrap();
     assert_ne!(f(0), f(1 << 63));
     assert_ne!(f(0x7ff8000000000001), f(0x7ff8000000000002));
-    // A formula record with a step is no longer a storage, even on one row.
-    assert_eq!(ValidatedValue::from_words(frame(&[1, 0, 4, 17, 999]), LIMITS).unwrap_err(), INVALID);
-    let a = ValidatedValue::from_words(frame(&[1, 0, 4, 17, 0]), LIMITS).unwrap();
-    let b = ValidatedValue::from_words(frame(&[1, 0, 3, 17, 0]), LIMITS).unwrap();
+    // Formula records (codes 3 and 4) are no longer part of the format.
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 4, 17, 999]), LIMITS).is_err());
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 3, 17, 0]), LIMITS).is_err());
+    // Offsets of two and four bytes (codes 6 and 7) are reserved; one byte (code 5) loads.
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 6, 0, 0]), LIMITS).is_err());
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 7, 0, 0]), LIMITS).is_err());
+    assert!(ValidatedValue::from_words(frame(&[1, 0, 5, 100, 0]), LIMITS).is_ok());
+    // A constant equals the same value held in bytes.
+    let a = ValidatedValue::from_words(frame(&[2, 0, 9, 17]), LIMITS).unwrap();
+    let b = ValidatedValue::from_words(frame(&[2, 0, 0, 17 | 17 << 8]), LIMITS).unwrap();
     assert_eq!(a, b);
     assert_eq!(hash(&a), hash(&b));
 }
@@ -338,9 +347,9 @@ fn writer_rejects_incomplete_lists_and_invalid_sums() {
     let child = h.unit(1);
     let s = h.sum(TagsIn::Column { tags: vec![0], offs: vec![2] }, [child]);
     assert!(write(&mut h, &s, LIMITS).is_err());
-    let x = h.empty_leaf(Kind::I64);
+    let x = h.empty_leaf(Kind::Int);
     assert_eq!(write(&mut h, &x, LIMITS).unwrap(), frame(&[0, 0, 1]));
-    let x = h.affine_leaf(Affine::iota(100), Kind::I64);
+    let x = h.affine_leaf(Affine::iota(100));
     assert!(write(&mut h, &x, Limits { rows: 99, ..LIMITS }).is_err());
     assert!(write(&mut h, &x, Limits { input_bytes: 47, ..LIMITS }).is_err());
 }
@@ -360,7 +369,7 @@ fn depth_and_derived_space_are_bounded() {
     v[258] = 1;
     assert!(ValidatedValue::from_words(frame(&v), LIMITS).is_err());
     let f = frame(&[8, 2, 0, 1, 0, 0]);
-    let size = 2 * size_of::<Node>() + 64;
+    let size = 2 * (size_of::<Node>() + size_of::<std::sync::OnceLock<(i64, i64)>>()) + 64;
     assert!(ValidatedValue::copy_from(bytemuck::cast_slice(&f), Limits { loaded_bytes: size - 1, ..LIMITS }).is_err());
     assert!(ValidatedValue::copy_from(bytemuck::cast_slice(&f), Limits { loaded_bytes: size, ..LIMITS }).is_ok());
 }
@@ -450,6 +459,7 @@ fn wide_lengths_round_trip_and_obey_budgets() {
 #[test]
 fn nested_rows_and_payload_size() {
     let xs = col::ints((0..10_000).collect());
+    // Words, since two-byte offsets are not yet held: a record of two words, then the words.
     assert_eq!(xs.encoded().unwrap().len(), 32 + 8 * 10_000);
     let list = col::list(vec![10_000], xs);
     let v = col::sum(vec![0], vec![list, col::unit(0)]);
@@ -597,5 +607,39 @@ fn literals_require_one_row_even_during_typing() {
         let mut h = crate::Heap::new();
         let arg = h.unit(3);
         assert_eq!(h.eval(&g, arg), Err(error));
+    }
+}
+
+/// A subtree's leaves have bounds of their own, not those of the leaves at the same places in
+/// another subtree: too narrow bounds would cut the results of arithmetic short.
+#[test]
+fn subtrees_imported_apart_keep_their_own_bounds() {
+    let mut h = Heap::new();
+    let (a, b, c) = (h.i64(vec![7, 7]), h.i64(vec![1000, 1001]), h.i64(vec![-5, 1 << 40]));
+    let inner = h.prod([b, c]);
+    let v = h.prod([a, inner]);
+    let words = write(&mut h, &v, LIMITS).unwrap();
+    let frame = ValidatedValue::from_words(words, LIMITS).unwrap();
+    let (first, second) = (frame.root().child(0).unwrap(), frame.root().child(1).unwrap());
+    for (field, expected) in [
+        (first, [7, 7]),
+        (second.child(0).unwrap(), [1000, 1001]),
+        (second.child(1).unwrap(), [-5, 1 << 40]),
+        (first, [7, 7]),
+    ] {
+        let mut h = Heap::new();
+        let x = field.import(&mut h);
+        let one = h.i64(vec![1, 1]);
+        let y = h.bin(x, one, crate::flat::kernels::wise::Bin::Add);
+        assert_eq!(&*h.ints(&y), &expected.map(|x| x + 1));
+    }
+    // A subtree of several nodes, after its fields and before the whole.
+    let mut h = Heap::new();
+    let x = second.import(&mut h);
+    let (x, y) = h.unpair(x);
+    for (x, expected) in [(x, [1000, 1001]), (y, [-5, 1 << 40])] {
+        let one = h.i64(vec![1, 1]);
+        let y = h.bin(x, one, crate::flat::kernels::wise::Bin::Add);
+        assert_eq!(&*h.ints(&y), &expected.map(|x| x + 1));
     }
 }

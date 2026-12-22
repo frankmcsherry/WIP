@@ -2,7 +2,7 @@
 use super::format::{Record, MAGIC};
 use super::*;
 use crate::flat::{
-    col::ColRef,
+    col::{ColRef, Kind},
     heap::{BoundsIn, Heap, ListEnds, NodeKind, ColIn, SumOffs, NONE, V},
 };
 
@@ -28,8 +28,10 @@ impl<'h> Field<'h> {
     /// Whole frames already have local indices. For a proper subtree, copy
     /// only its headers in breadth-first order and rebase each child run.
     pub fn import(self, h: &mut Heap<'h>) -> V {
-        if self.index == 0 { return self.value.import_nodes(h, &self.value.nodes); }
+        if self.index == 0 { return self.value.import_nodes(h, &self.value.nodes, |i| i); }
+        // The copied headers, and each one's index in the frame, which its bounds are kept by.
         let mut nodes = vec![self.value.nodes[self.index]];
+        let mut from = vec![self.index];
         let mut i = 0;
         while i < nodes.len() {
             let next = nodes.len();
@@ -40,9 +42,10 @@ impl<'h> Field<'h> {
             };
             let start = std::mem::replace(first, next);
             nodes.extend_from_slice(&self.value.nodes[start..start + count]);
+            from.extend(start..start + count);
             i += 1;
         }
-        self.value.import_nodes(h, &nodes)
+        self.value.import_nodes(h, &nodes, |i| from[i])
     }
 }
 
@@ -52,40 +55,40 @@ impl ValidatedValue<'_> {
     pub(crate) fn literal(&self, h: &mut Heap, rows: usize) -> V {
         // All positions are zero. A leaf route can read the frame directly,
         // whereas a compound route needs a base that survives the graph.
-        if let Data::Leaf(kind, storage) = self.nodes[0].kind {
-            let data = match storage {
-                Storage::Dense(at) => self.lane(at, kind, 1).view().repeat_first(rows),
-                Storage::Constant(f) => ColRef::Const(f).repeat_first(rows),
-            };
-            return h.routed_leaf(kind, data);
+        if let Data::Leaf(lay, Storage::Dense(at)) = self.nodes[0].kind {
+            let data = self.lane(at, lay, 1).view().repeat_first(rows);
+            return h.routed_leaf(lay.kind(), data);
         }
-        let one = import(h, &self.nodes, |at, k, n| self.lane(at, k, n).view().prefix(n).into());
-        let zeros = h.const_leaf(0, rows, Kind::I64);
+        let one = import(h, &self.nodes, |i| i, |at, k, n, b| self.lane_in(at, k, n, b).view().prefix(n).into());
+        let zeros = h.leaf(crate::flat::col::ColData::constant(0, rows));
         let out = h.route_to(&one, &zeros);
         h.release(one);
         h.release(zeros);
         out
     }
 
-    fn import_nodes<'h>(&'h self, h: &mut Heap<'h>, nodes: &[Node]) -> V {
-        import(h, nodes, |at, k, n| self.lane(at, k, n).into())
+    fn import_nodes<'h>(&'h self, h: &mut Heap<'h>, nodes: &[Node], from: impl Fn(usize) -> usize) -> V {
+        import(h, nodes, from, |at, k, n, b| self.lane_in(at, k, n, b).into())
     }
 }
 
-fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], lane: impl Fn(Range, Kind, usize) -> ColIn<'h>) -> V {
+/// `from` gives the index in the frame of each of `nodes`, which may be a copied subtree.
+/// `lane` makes a column from a range of the frame, its layout, its rows, and where its
+/// integers' bounds come from.
+fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], from: impl Fn(usize) -> usize, lane: impl Fn(Range, Lay, usize, Bounds) -> ColIn<'h>) -> V {
     let mut handles: Vec<Option<V>> = (0..nodes.len()).map(|_| None).collect();
     for (i, node) in nodes.iter().enumerate().rev() {
         let rows = node.rows;
         let mut take = |child: usize| handles[child].take().unwrap();
         let v = match node.kind {
-            Data::Leaf(k, Storage::Dense(at)) => h.leaf(lane(at, k, rows)),
-            Data::Leaf(k, Storage::Constant(f)) => h.const_leaf(f.value, f.len, k),
+            Data::Leaf(k, Storage::Dense(at)) => h.leaf(lane(at, k, rows, Bounds::Leaf(from(i)))),
             Data::Prod { count: 0, .. } => h.unit(rows),
             Data::Prod { first, count } => h.prod((first..first + count).map(take)),
             Data::List { child, ends } => {
                 let bounds = match ends {
                     Ends::Stride(k) => BoundsIn::Stride { k, rows },
-                    Ends::Column(at) => BoundsIn::Ends(lane(at, Kind::I64, rows)),
+                    // Row ends lie from zero to the number of elements.
+                    Ends::Column(at) => BoundsIn::Ends(lane(at, Lay::WORDS, rows, Bounds::Known(0, nodes[child].rows as i64))),
                 };
                 h.list(bounds, take(child))
             }
@@ -95,8 +98,9 @@ fn import<'h>(h: &mut Heap<'h>, nodes: &[Node], lane: impl Fn(Range, Kind, usize
                         (h.push_const(t as i64, rows), SumOffs::IOTA)
                     }
                     Tags::Columns(t, o) => (
-                        h.push_col(lane(t, Kind::U8, rows).into()),
-                        SumOffs::of(h.push_col(lane(o, Kind::I64, rows).into())),
+                        h.push_col(lane(t, Lay::BYTES, rows, Bounds::Loose).into()),
+                        // A lane offset lies below the sum's rows.
+                        SumOffs::of(h.push_col(lane(o, Lay::WORDS, rows, Bounds::Known(0, rows as i64)).into())),
                     ),
                 };
                 h.finish_sum(rows, t, o, (first..first + count).map(take), true)
@@ -156,16 +160,16 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                     if rows != 0 {
                         return Err(INVALID);
                     }
-                    Record::Dense(kind)
+                    Record::Dense(if kind == Kind::F64 { Lay::Float } else { Lay::WORDS })
                 } else {
                     let lane = h.col(col);
                     if lane.len() != rows {
                         return Err(INVALID);
                     }
                     match lane {
-                        ColRef::Const(f) if kind.is_int() => Record::Fill(kind, f.value),
-                        _ if lane.kind() == kind => Record::Dense(kind),
-                        _ => return Err(INVALID),
+                        _ if lane.kind() != kind => return Err(INVALID),
+                        ColRef::Int(r) => Record::Dense(Lay::Int(r.base, r.offs.width())),
+                        _ => Record::Dense(Lay::Float),
                     }
                 }
             }
@@ -228,8 +232,9 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
         rec.check(rows)?;
         rec.emit(&mut out);
         let words = match rec {
-            Record::Dense(Kind::U8) | Record::Lengths(false) | Record::Tags(_) => rows.div_ceil(8),
-            Record::Dense(_) | Record::Lengths(true) => rows,
+            Record::Dense(k) => k.bytes(rows).ok_or(OVERFLOW)?.div_ceil(8),
+            Record::Lengths(false) | Record::Tags(_) => rows.div_ceil(8),
+            Record::Lengths(true) => rows,
             _ => 0,
         };
         payload = payload.checked_add(words).ok_or(OVERFLOW)?;
@@ -257,7 +262,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
             (Record::Tags(_), NodeKind::Sum { tags, .. }) => {
                 let dst = bytes(&mut out, rows);
                 match h.col(tags) {
-                    ColRef::U8(s) => dst.copy_from_slice(s),
+                    ColRef::Int(r) if r.as_bytes().is_some() => dst.copy_from_slice(r.as_bytes().unwrap()),
                     c => crate::flat::col::with_ints!(c, |read| for (i, t) in dst.iter_mut().enumerate() {
                         *t = read(i).try_into().map_err(|_| INVALID)?;
                     }),
@@ -272,14 +277,26 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                 continue;
             }
             match h.col(col) {
-                ColRef::U8(s) => bytes(&mut out, s.len()).copy_from_slice(s),
-                ColRef::I64(s) => wide(&mut out, bytemuck::cast_slice(s)),
+                // Offsets at their width, little-endian, the last word padded with zeros.
+                ColRef::Int(r) => offsets(&mut out, r.offs),
                 ColRef::F64(s) => wide(&mut out, bytemuck::cast_slice(s)),
-                ColRef::Const(_) => {}
             }
         }
     }
     Ok(out)
+}
+
+fn offsets(out: &mut Vec<u64>, offs: crate::flat::col::OffsRef) {
+    // Words copy as words, with no zeroing pass first.
+    if let crate::flat::col::OffsRef::U64(s) = offs { return wide(out, s); }
+    let n = offs.bytes().len();
+    let dst = bytes(out, n);
+    if cfg!(target_endian = "little") {
+        dst.copy_from_slice(offs.bytes());
+    } else {
+        let w = offs.width().bytes();
+        for (d, i) in dst.chunks_exact_mut(w).zip(0..offs.len()) { d.copy_from_slice(&offs.at(i).to_le_bytes()[..w]); }
+    }
 }
 
 fn bytes(out: &mut Vec<u64>, n: usize) -> &mut [u8] {

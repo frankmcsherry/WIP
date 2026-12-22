@@ -51,7 +51,7 @@ impl<'h> Heap<'h> {
         } else {
             assert!(ends[0] >= 0 && ends.windows(2).all(|w| w[0] <= w[1]));
             assert_eq!(ends.last().copied(), Some(self.rows(v) as i64));
-            Ends::Col(ends)
+            Ends::wide(ends)
         };
         self.sort_rows(v, segments)
     }
@@ -59,7 +59,9 @@ impl<'h> Heap<'h> {
     pub fn i64(&mut self, data: Vec<i64>) -> V { self.leaf(ColData::i64(data)) }
     pub fn u8(&mut self, data: Vec<u8>) -> V { self.leaf(ColData::u8(data)) }
     pub fn f64(&mut self, data: Vec<f64>) -> V { self.leaf(ColData::f64(data)) }
-    pub fn borrow_i64(&mut self, data: &'h [i64]) -> V { self.leaf(Lane::I64(data)) }
+    /// Borrow `i64` words where they are, reading none of them: no bounds are known, so what is
+    /// computed from them is stored at eight bytes. Use [`Self::i64`] for values that may be narrow.
+    pub fn borrow_i64(&mut self, data: &'h [i64]) -> V { self.leaf(Lane::Int(crate::flat::col::IntRef::wide(data))) }
 
     pub fn list_from_ends(&mut self, ends: Vec<usize>, elems: V) -> Result<V, String> {
         let n = self.rows(&elems);

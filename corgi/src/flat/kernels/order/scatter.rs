@@ -56,7 +56,7 @@ impl<'a> Heap<'a> {
     /// order, each numbered where its first element is in the row.
     fn number_by_sort(&mut self, ke: usize, ends: &[usize]) -> Groups {
         let e: Vec<i64> = ends.iter().map(|&z| z as i64).collect();
-        let (perm, starts, _) = self.sort_within(ke, &Ends::Col(&e), false);
+        let (perm, starts, _) = self.sort_within(ke, &Ends::wide(&e), false);
         // Each sorted run's first element (the least position in it, since the sort is stable),
         // then the runs renumbered in each row by that position.
         let (mut of, mut first, mut out_ends) = (vec![0; perm.len()], Vec::new(), Vec::with_capacity(ends.len()));
@@ -99,13 +99,13 @@ impl<'a> Heap<'a> {
                         Red::Max => if key(q) > key(p) { q } else { p },
                         Red::All | Red::Any => panic!("all/any of floats"),
                     })),
-                    c => with_int_slice!(c, |xs| match r {
-                        Red::Add => ColData::i64(totals(xs, g, i64::from, i64::wrapping_add)),
-                        Red::Mul => ColData::i64(totals(xs, g, i64::from, i64::wrapping_mul)),
-                        Red::Min => ColData::i64(totals(xs, g, i64::from, i64::min)),
-                        Red::Max => ColData::i64(totals(xs, g, i64::from, i64::max)),
-                        Red::All => ColData::u8(totals(xs, g, |x| (i64::from(x) != 0) as u8, |p, q| p & q)),
-                        Red::Any => ColData::u8(totals(xs, g, |x| (i64::from(x) != 0) as u8, |p, q| p | q)),
+                    c => with_int_slice!(c, |xs, v| match r {
+                        Red::Add => ColData::i64(totals(xs, g, v, i64::wrapping_add)),
+                        Red::Mul => ColData::i64(totals(xs, g, v, i64::wrapping_mul)),
+                        Red::Min => ColData::i64(totals(xs, g, v, i64::min)),
+                        Red::Max => ColData::i64(totals(xs, g, v, i64::max)),
+                        Red::All => ColData::mask(totals(xs, g, |x| (v(x) != 0) as u8, |p, q| p & q)),
+                        Red::Any => ColData::mask(totals(xs, g, |x| (v(x) != 0) as u8, |p, q| p | q)),
                     }),
                 };
                 self.leaf(data)
@@ -172,7 +172,7 @@ fn empty_totals(float: bool, r: Red, slots: usize) -> ColData {
     debug_assert_eq!(slots, 0);
     match (float, r) {
         (true, _) => ColData::f64(Vec::new()),
-        (false, Red::All | Red::Any) => ColData::u8(Vec::new()),
+        (false, Red::All | Red::Any) => ColData::mask(Vec::new()),
         (false, _) => ColData::i64(Vec::new()),
     }
 }
