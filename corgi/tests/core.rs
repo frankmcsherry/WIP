@@ -1,6 +1,6 @@
 //! The runtime boundary, compiled using only crate-root imports.
 use corgi::{
-    parse_ml, write, Builder, Demand, Field, Handle, Heap, HostKernel, HostOp, Lens, Limits, NumOp, Op, Run,
+    parse_ml, write, Builder, Demand, Field, Handle, Heap, HostKernel, HostOp, Lens, Limits, NumOp, Op,
     Shape, ValidatedValue,
 };
 use std::borrow::Cow;
@@ -139,8 +139,7 @@ fn rows_and_evaluation() {
     assert_eq!(h.sort_segments(&x, &[2, 3]).1, [true, true, true]);
     let sorted = h.gather_rows(&x, &[1, 2, 0]);
     assert_eq!(h.group_bounds(&sorted), [2, 3]);
-    let runs: Vec<Run> = h.survey(&sorted, &sorted);
-    assert_eq!(runs.len(), 2);
+    assert_eq!(h.survey(&sorted, &sorted), (vec![2, 1], vec![2, 1]));
     let a = h.gather(&[&x, &sorted], &[0, 1], &[0, 0]);
     let b = h.gather_spans(&[&x], &[0], &[0], Lens::All(2));
     let c = h.gather_spans(&[&x], &[0, 0], &[0, 1], Lens::Each(&[1, 1]));

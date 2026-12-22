@@ -20,7 +20,7 @@
 
 use super::blocks;
 use super::side::Side;
-use super::{zero_word, Run};
+use super::zero_word;
 use crate::flat::col::{key, ColRef};
 use crate::flat::heap::path::Path;
 use crate::flat::heap::{Ends, Heap, NodeKind, V, MISS, NONE, EMPTY_INTS};
@@ -202,14 +202,28 @@ impl Items {
         })
     }
     pub(super) fn has_matches(&self) -> bool { self.ties > 0 }
-    /// Maximal exclusive runs and one range pair per common value, in sorted order.
-    pub fn runs(&self) -> impl Iterator<Item = Run> + '_ {
-        self.events().filter_map(|(k, a, b)| match k {
-            LEFT => Some(Run::A(a.0, a.1)),
-            RIGHT => Some(Run::B(b.0, b.1)),
-            TIED => Some(Run::Both(a.0, a.1, b.0, b.1)),
-            _ => None,
-        })
+    /// Maximal exclusive runs and one entry per common value, in sorted order, as two columns: the
+    /// rows each takes from either side. One of them is zero for an exclusive run, and neither for
+    /// the rows of one common value.
+    pub fn counts(&self) -> (Vec<usize>, Vec<usize>) {
+        let (mut l, mut r) = (Vec::with_capacity(self.kinds.len()), Vec::with_capacity(self.kinds.len()));
+        let mut at = 0;
+        let wide = |at: &mut usize| { *at += 1; self.count(*at - 1) };
+        // Stretches of inline items, each read with no branch on its kind, and the item after each.
+        for part in self.kinds.split_inclusive(|&k| k >= WIDE) {
+            let (inline, last) = match part.split_last() { Some((&k, rest)) if k >= WIDE => (rest, Some(k & 3)), _ => (part, None) };
+            let side = |k: u8, side: u8| if k & side != 0 { usize::from(k >> 2) + 1 } else { 0 };
+            l.extend(inline.iter().map(|&k| side(k, LEFT)));
+            r.extend(inline.iter().map(|&k| side(k, RIGHT)));
+            match last {
+                None => {}
+                Some(START) => at += 2,
+                Some(LEFT) => { l.push(wide(&mut at)); r.push(0); }
+                Some(RIGHT) => { l.push(0); r.push(wide(&mut at)); }
+                Some(_) => { l.push(wide(&mut at)); r.push(wide(&mut at)); }
+            }
+        }
+        (l, r)
     }
     /// Equal ranges in the two inputs. Each has length one on consolidated inputs.
     pub fn intersection(&self) -> impl Iterator<Item = (Rows, Rows)> + '_ {

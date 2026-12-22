@@ -2,7 +2,7 @@
 pub mod columns;
 use crate::columns as col;
 use col::{equal_idx, gather, gather_lanes, group_bounds, hash, sort_rows, survey};
-use corgi::{Heap, Lens, Run};
+use corgi::{Heap, Lens};
 
 fn ints(xs: &[i64]) -> col::Root { col::ints(xs.to_vec()) }
 
@@ -20,7 +20,7 @@ fn sorted_runs_and_column_operations() {
     let b = ints(&[1, 2, 2, 3]);
     assert_eq!(group_bounds(&a), [2, 3, 4]);
     assert_eq!(group_bounds(&b), [1, 3, 4]);
-    assert_eq!(survey(&a, &b), [Run::Both(0, 2, 0, 1), Run::Both(2, 3, 1, 3), Run::B(3, 4), Run::A(3, 4)]);
+    assert_eq!(survey(&a, &b), (vec![2, 1, 0, 1], vec![1, 2, 1, 0]));
     let hashes = hash(&a);
     assert_eq!(hashes[0], hashes[1]);
     assert_eq!(gather_lanes(&[Some(&a), None, Some(&b)], &[2, 0, 2], &[1, 3, 3]), ints(&[2, 4, 3]));

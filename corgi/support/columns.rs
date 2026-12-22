@@ -1,5 +1,5 @@
 //! Shared fixture builders for tests and benchmarks. Publish through the public frame API.
-use corgi::{Handle, Heap, Limits, Shape, ValidatedValue, Run, build, publish};
+use corgi::{Handle, Heap, Limits, Shape, ValidatedValue, build, publish};
 pub use corgi::Root;
 
 pub const LIMITS: Limits = Limits {
@@ -70,8 +70,8 @@ pub fn group_bounds(keys: &ValidatedValue) -> Vec<usize> {
 
 /// How two columns, each in structural order, interleave: maximal runs of one side below the
 /// other's next row, and classes of rows equal on both sides, maximal on both.
-/// Each [`Run`] holds ranges in one or both inputs.
-pub fn survey(a: &ValidatedValue, b: &ValidatedValue) -> Vec<Run> {
+/// Each run is the rows it takes from `a` and from `b` (see [`Heap::survey`]).
+pub fn survey(a: &ValidatedValue, b: &ValidatedValue) -> (Vec<usize>, Vec<usize>) {
     let mut h = Heap::new();
     let x = a.import(&mut h);
     let y = b.import(&mut h);
