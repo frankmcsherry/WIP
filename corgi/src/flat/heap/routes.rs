@@ -157,9 +157,9 @@ impl<'a> Heap<'a> {
     /// Rows `positions` (an integer leaf; a negative position, or one past the rows, is a miss)
     /// of `base`: a route, or for a leaf a copy.
     pub(crate) fn route_to(&mut self, base: &V, positions: &V) -> V {
-        // A negative position is written as the miss gather writes, the largest value at the
-        // positions' width, which is past the base's rows: every position is then a row or past
-        // the rows, and a read through the route takes a position past the rows as a miss.
+        // A negative position is written as the miss gather writes, the number of the base's
+        // rows: every position is then a row or past the rows, and a read through the route takes
+        // a position past the rows as a miss.
         let rows = self.hdrs[base.0].rows;
         if !positions_in(self.positions(positions.0), 0..i64::MAX) {
             let at = self.positions_of(positions.0, rows);

@@ -3059,6 +3059,32 @@ fn one_row_routes_fill_leaves_and_preserve_misses() {
     }
 }
 
+/// Missing positions, negative or past the rows, into sources about the size where a position
+/// needs a wider offset: each is stored as a position past the rows, never a negative one.
+#[test]
+fn missing_positions_at_the_edges_of_widths() {
+    for rows in [1usize, 2, 254, 255, 256, 257, 65_535, 65_536, 65_537] {
+        let last = rows as i64 - 1;
+        let wanted = [0, -1, last, rows as i64, i64::MIN, i64::MAX];
+        let expected = [100, 0, 100 + last, 0, 0, 0];
+        let mut h = Heap::new();
+        let (a, b) = (h.i64((100..100 + rows as i64).collect()), h.i64((100..100 + rows as i64).collect()));
+        let at = h.i64(wanted.to_vec());
+        let out = h.route_to(&a, &at);
+        assert_eq!(&*h.ints(&out), &expected, "a leaf of {rows} rows");
+        // A product stays a route, whose stored positions lie within their bounds.
+        let pair = h.prod([a, b]);
+        for route in [h.route_to(&pair, &at), h.gather(&[&pair], &[0; 6], &wanted.map(|p| p as usize))] {
+            if let Some((_, positions)) = h.peek(&route) {
+                let r = h.positions(positions).ints_ref();
+                assert!((0..r.len()).all(|i| (r.lo..=r.hi).contains(&r.at(i))), "positions out of bounds, {rows} rows");
+            }
+            let (x, y) = h.unpair(route);
+            assert_eq!((&*h.ints(&x), &*h.ints(&y)), (&expected[..], &expected[..]), "a product of {rows} rows");
+        }
+    }
+}
+
 #[test]
 fn scalar_frames_fill_at_their_original_integer_width() {
     for (frame, kind) in [(col::bytes(vec![7]), Kind::Int), (col::ints(vec![7]), Kind::Int)] {
