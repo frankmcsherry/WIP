@@ -1053,7 +1053,7 @@ type Env = HashMap<String, usize>;
 const ROOT: &str = " root";
 
 /// bind a pattern to a node: a name binds the node itself, `_` binds nothing, and a tuple pattern
-/// binds each sub-pattern to a `Field` projection of it. A pattern that wants anything of the
+/// projects a `Field` for each non-wildcard sub-pattern. A pattern that wants anything of the
 /// value (a tuple pattern takes apart exactly its n fields, at every level, and an ascription
 /// wants its shape) is one check of the whole pattern, which its names read through; that check
 /// is returned.
@@ -1078,6 +1078,7 @@ fn bind_fields(pat: &Pat, id: usize, env: &mut Env, b: &mut Builder<NumOp>) {
         Pat::Typed(p, _, _) => bind_fields(p, id, env, b),
         Pat::Tuple(pats) => {
             for (i, sub) in pats.iter().enumerate() {
+                if matches!(sub, Pat::Wild) { continue; }
                 let fid = b.add(Op::Field(i), vec![id]);
                 bind_fields(sub, fid, env, b);
             }
