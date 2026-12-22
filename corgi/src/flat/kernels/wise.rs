@@ -248,7 +248,8 @@ impl<'a> Heap<'a> {
     pub(crate) fn map_planned(&mut self, v: V, (lo, hi): (i64, i64), f: impl Fn(i64) -> i64) -> V {
         if let Some(ints) = self.leaf_ints_mut(&v).filter(|i| i.takes(lo, hi)) {
             let n = ints.offs.view().len();
-            for a in (0..n).step_by(BLOCK) { ints.rewrite_block(a, (a + BLOCK).min(n), |b| for x in b.iter_mut() { *x = f(*x); }); }
+            let mut buf = Vec::new();
+            for a in (0..n).step_by(BLOCK) { ints.rewrite_block(a, (a + BLOCK).min(n), &mut buf, |b| for x in b.iter_mut() { *x = f(*x); }); }
             (ints.lo, ints.hi) = (lo, hi);
             return v;
         }
@@ -270,12 +271,13 @@ impl<'a> Heap<'a> {
         let n = self.rows(&x);
         let mut ys = block_buf(n);
         if self.leaf_ints_mut(&x).is_some_and(|i| i.takes(lo, hi)) {
+            let mut buf = Vec::new();
             for a in (0..n).step_by(BLOCK) {
                 let z = (a + BLOCK).min(n);
                 let yb = &mut ys[..z - a];
                 self.int_col(&y).decode(a, yb);
                 let ints = self.leaf_ints_mut(&x).expect("writable");
-                ints.rewrite_block(a, z, |b| for (p, &q) in b.iter_mut().zip(yb.iter()) { *p = f(*p, q); });
+                ints.rewrite_block(a, z, &mut buf, |b| for (p, &q) in b.iter_mut().zip(yb.iter()) { *p = f(*p, q); });
             }
             let ints = self.leaf_ints_mut(&x).expect("writable");
             (ints.lo, ints.hi) = (lo, hi);

@@ -133,8 +133,8 @@ impl<'a> Heap<'a> {
     }
 
     /// [`Heap::scan`] written over the elements where it may be: a list held alone, whose elements
-    /// are a leaf it alone holds, stored as `f64` (a column held alone and not borrowed).
-    /// Integers, whose scan may leave their frame, are not. Whether it wrote.
+    /// are a leaf it alone holds (a column held alone and not borrowed): floats, and integers
+    /// where the results stay in the column's frame. Whether it wrote.
     fn scan_in_place(&mut self, x: &V, r: Red) -> bool {
         if matches!(r, Red::All | Red::Any) || self.hdrs[x.0].refs != 1 { return false; }
         self.flat(x);

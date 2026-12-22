@@ -14,7 +14,7 @@ A node owns nothing; every field is an index.
 - A list holds one row-ends column, or a stride for rows of one length; a sum a tags column and an offsets column, or the row numbers as its offsets where every row is in one lane. The node says which, so a stride or the row numbers are never read as data. Columns may be shared between headers.
 - An integer column is held by frame of reference: a base, unsigned offsets of one width (zero, one, two, four or eight bytes) and bounds that hold every element. A constant is width zero and holds no buffer: constant leaves, constant tags.
 - A route is a node that names rows of another node instead of copying them; gather makes routes and composes them, and ops that do not look through a route resolve it in place, one level deep: leaves are copied, and fields, elements and lanes that are not leaves become routes.
-- A miss (position -1) reads as the default.
+- A miss (a position past the rows) reads as the default.
 
 ## The code
 
