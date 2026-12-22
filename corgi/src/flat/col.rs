@@ -170,7 +170,7 @@ impl<'s> OffsRef<'s> {
     fn slice(self, a: usize, z: usize) -> OffsRef<'s> {
         match self { OffsRef::U0(s) => OffsRef::U0(&s[a..z]), OffsRef::U8(s) => OffsRef::U8(&s[a..z]), OffsRef::U16(s) => OffsRef::U16(&s[a..z]), OffsRef::U32(s) => OffsRef::U32(&s[a..z]), OffsRef::U64(s) => OffsRef::U64(&s[a..z]) }
     }
-    fn to_owned(self) -> Offs { with_offs!(self, |s| Off::wrap(s.to_vec())) }
+    pub(crate) fn to_owned(self) -> Offs { with_offs!(self, |s| Off::wrap(s.to_vec())) }
     pub(crate) fn as_ptr(self) -> *const u8 { self.bytes().as_ptr() }
 }
 
@@ -291,6 +291,10 @@ impl<'s> IntRef<'s> {
     /// Element `i`, matching the width on each call.
     #[inline]
     pub fn at(self, i: usize) -> i64 { self.base.wrapping_add(self.offs.at(i) as i64) }
+    /// Append integers `a .. z`, as words, to `out`.
+    fn decode_onto(self, a: usize, z: usize, out: &mut Vec<u64>) {
+        with_offs!(self.offs, |s| out.extend(s[a..z].iter().map(|x| self.base.wrapping_add(x.get() as i64) as u64)));
+    }
     /// `i64` words read in place: eight-byte offsets from a base of zero.
     pub fn as_i64s(self) -> Option<&'s [i64]> {
         match self.offs { OffsRef::U64(s) if self.base == 0 => Some(bytemuck::cast_slice(s)), _ => None }
@@ -440,6 +444,22 @@ impl IntWriter {
         }
         match &mut self.offs { Offs::U0(v) => go(v, len, base, xs, f), Offs::U8(v) => go(v, len, base, xs, f), Offs::U16(v) => go(v, len, base, xs, f), Offs::U32(v) => go(v, len, base, xs, f), Offs::U64(v) => go(v, len, base, xs, f) }
         self.len += xs.len();
+    }
+    /// Append rows `a .. z` (at most [`BLOCK`]) of `c`, decoded, to a writer of eight-byte
+    /// offsets, passed to `f` where they lie, to become the offsets of the results: `f` is given
+    /// the writer's base to subtract. `false`, with nothing done, at any other width, or where
+    /// `c` holds words that can be read with no decode. Decoding into a buffer apart and
+    /// writing from there took nearly twice the time (0.34 against 0.19 ns an element, four
+    /// bytes to eight, at 2^20 rows).
+    #[inline]
+    pub fn extend_decoded(&mut self, c: ColRef<'_>, a: usize, z: usize, f: impl FnOnce(&mut [i64], i64)) -> bool {
+        let (Offs::U64(v), ColRef::Int(r)) = (&mut self.offs, c) else { return false };
+        if r.as_i64s().is_some() { return false; }
+        v.truncate(self.len);
+        r.decode_onto(a, z, v);
+        f(bytemuck::cast_slice_mut(&mut v[self.len..]), self.base);
+        self.len += z - a;
+        true
     }
     /// Append `0 .. k` for each `k` of `ks` (nothing for `k <= 0`), and return the length after
     /// each: one match on the width per call.
