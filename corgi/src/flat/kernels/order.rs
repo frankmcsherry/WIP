@@ -16,7 +16,7 @@
 use crate::flat::col::{key, ColData, ColRef, Ints, Kind, Off};
 use crate::flat::heap::path::Path;
 use crate::flat::heap::{Ends, Heap, NodeKind, MISS, V};
-use crate::{Red, Run};
+use crate::Red;
 use sort::{Prune, Ties};
 
 /// The sign bit. An integer's order word is its bits with the sign bit flipped, so that unsigned
@@ -188,15 +188,12 @@ impl<'a> Heap<'a> {
     ///
     /// A column at a time, in place, with galloping merges: the work follows the runs reported,
     /// not the rows (see `survey`).
-    pub fn survey(&mut self, a: &V, b: &V) -> Vec<Run> {
-        self.survey_items(a, b).runs().collect()
-    }
-
-    /// [`Heap::survey`] as two columns, the rows each run takes from `a` and from `b`, in order: a
+    ///
+    /// The runs are two columns, the rows each takes from `a` and from `b`, in order: a
     /// run of one side's rows has zero for the other, and `(x, y)` is one value, on `x` rows of
     /// `a` and `y` of `b`. Where a run starts is the sum of those before it.
     /// Panics on a run of 2^32 rows or more.
-    pub fn survey_counts(&mut self, a: &V, b: &V) -> (Vec<u32>, Vec<u32>) { self.survey_items(a, b).counts() }
+    pub fn survey(&mut self, a: &V, b: &V) -> (Vec<u32>, Vec<u32>) { self.survey_items(a, b).counts() }
 
     /// A stable order of each row's elements by key, rows kept in place, and the sorted keys.
     fn sort_by_key(&mut self, list: usize, k: usize) -> (Vec<usize>, Vec<bool>, V) {

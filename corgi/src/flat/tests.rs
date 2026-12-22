@@ -33,6 +33,13 @@ fn add_scalar(h: &mut Heap<'_>, v: V, k: i64) -> (V, bool) {
 
 fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
 
+/// The runs of a survey, each with the rows it takes from either side.
+fn survey(h: &mut Heap, a: &V, b: &V) -> Vec<(u32, u32)> {
+    let (l, r) = h.survey(a, b);
+    assert_eq!(l.len(), r.len());
+    l.into_iter().zip(r).collect()
+}
+
 fn text(h: &mut Heap, rows: &[&str]) -> V {
     let mut ends = Vec::new();
     let mut bytes = Vec::new();
@@ -988,7 +995,6 @@ mod sort_random {
     /// sides of different sizes, some rows shared and some not.
     #[test]
     fn survey_agrees_with_structural_comparison() {
-        use crate::Run;
         let mut r = Rng(0x1234_5678_9abc_def1);
         for case in 0..400 {
             let sh = shape(&mut r, 3);
@@ -1003,19 +1009,19 @@ mod sort_random {
             let cmp = |h: &mut Heap, p: &V, i: usize, q: &V, j: usize| h.signs(p.id(), q.id(), &[i], &[j])[0];
             let (mut i, mut j, mut expect) = (0, 0, Vec::new());
             while i < n || j < m {
-                if j == m { expect.push(Run::A(i, n)); break; }
-                if i == n { expect.push(Run::B(j, m)); break; }
+                if j == m { expect.push(((n - i) as u32, 0)); break; }
+                if i == n { expect.push((0, (m - j) as u32)); break; }
                 let s = cmp(&mut h, &a, i, &b, j);
                 let (si, sj) = (i, j);
-                if s < 0 { while i < n && cmp(&mut h, &a, i, &b, j) < 0 { i += 1; } expect.push(Run::A(si, i)); }
-                else if s > 0 { while j < m && cmp(&mut h, &a, i, &b, j) > 0 { j += 1; } expect.push(Run::B(sj, j)); }
+                if s < 0 { while i < n && cmp(&mut h, &a, i, &b, j) < 0 { i += 1; } expect.push(((i - si) as u32, 0)); }
+                else if s > 0 { while j < m && cmp(&mut h, &a, i, &b, j) > 0 { j += 1; } expect.push((0, (j - sj) as u32)); }
                 else {
                     while i < n && cmp(&mut h, &a, i, &a, si) == 0 { i += 1; }
                     while j < m && cmp(&mut h, &b, j, &a, si) == 0 { j += 1; }
-                    expect.push(Run::Both(si, i, sj, j));
+                    expect.push(((i - si) as u32, (j - sj) as u32));
                 }
             }
-            assert_eq!(h.survey(&a, &b), expect, "case {case} {sh:?} ({n} against {m})");
+            assert_eq!(crate::flat::tests::survey(&mut h, &a, &b), expect, "case {case} {sh:?} ({n} against {m})");
         }
     }
 
@@ -1028,8 +1034,7 @@ mod sort_random {
     }
 
     /// A two-pointer walk over plain Rust rows, finding each class by scanning.
-    fn naive_groups(a: &[review::Val], b: &[review::Val]) -> Vec<crate::Run> {
-        use crate::Run;
+    fn naive_groups(a: &[review::Val], b: &[review::Val]) -> Vec<(u32, u32)> {
         use std::cmp::Ordering;
         let (na, nb) = (a.len(), b.len());
         let (mut i, mut j) = (0, 0);
@@ -1041,14 +1046,14 @@ mod sort_random {
                     while i < na && compare_at(a, i, b, j) == Ordering::Less {
                         i += 1;
                     }
-                    out.push(Run::A(s, i));
+                    out.push(((i - s) as u32, 0));
                 }
                 Ordering::Greater => {
                     let s = j;
                     while j < nb && compare_at(b, j, a, i) == Ordering::Less {
                         j += 1;
                     }
-                    out.push(Run::B(s, j));
+                    out.push((0, (j - s) as u32));
                 }
                 Ordering::Equal => {
                     let (si, sj) = (i, j);
@@ -1058,15 +1063,15 @@ mod sort_random {
                     while j < nb && compare_at(b, j, a, si) == Ordering::Equal {
                         j += 1;
                     }
-                    out.push(Run::Both(si, i, sj, j));
+                    out.push(((i - si) as u32, (j - sj) as u32));
                 }
             }
         }
         if i < na {
-            out.push(Run::A(i, na));
+            out.push(((na - i) as u32, 0));
         }
         if j < nb {
-            out.push(Run::B(j, nb));
+            out.push((0, (nb - j) as u32));
         }
         out
     }
@@ -1074,40 +1079,24 @@ mod sort_random {
     /// Compare the survey with a scan of plain Rust rows. Gathering both sides in run
     /// order should give the sorted concatenation, including duplicates.
     fn check_survey_gather(h: &mut Heap, a: &V, b: &V, what: &str) {
-        use crate::Run;
         let (mut expected, right) = (model(h, a), model(h, b));
-        let runs = h.survey(a, b);
+        let runs = crate::flat::tests::survey(h, a, b);
         assert_eq!(runs, naive_groups(&expected, &right), "{what}");
-        let common = runs.iter().filter_map(|r| match *r {
-            Run::Both(i, j, k, l) => Some(((i, j), (k, l))),
-            _ => None,
-        });
-        assert!(h.survey_items(a, b).intersection().eq(common), "{what}");
-        // The same runs as counts.
-        let (l, r) = h.survey_counts(a, b);
-        let (mut i, mut j) = (0, 0);
-        let spans: Vec<_> = l.iter().zip(&r).map(|(&x, &y)| {
-            let (x, y) = (x as usize, y as usize);
-            (i, j) = (i + x, j + y);
-            if y == 0 { Run::A(i - x, i) } else if x == 0 { Run::B(j - y, j) } else { Run::Both(i - x, i, j - y, j) }
-        }).collect();
-        assert_eq!(spans, runs, "{what}");
         expected.extend(right);
         expected.sort();
 
-        let mut tags = Vec::new();
-        let mut rows = Vec::new();
-        let mut take = |side, lo, hi| {
-            tags.extend(std::iter::repeat_n(side, hi - lo));
-            rows.extend(lo..hi);
-        };
-        for run in runs {
-            match run {
-                Run::A(i, j) => take(0, i, j),
-                Run::B(i, j) => take(1, i, j),
-                Run::Both(i, j, k, l) => { take(0, i, j); take(1, k, l); }
-            }
+        let (mut tags, mut rows, mut common) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut i, mut j) = (0, 0);
+        for (x, y) in runs {
+            let (k, l) = (i + x as usize, j + y as usize);
+            tags.extend(std::iter::repeat_n(0, k - i));
+            rows.extend(i..k);
+            tags.extend(std::iter::repeat_n(1, l - j));
+            rows.extend(j..l);
+            if x > 0 && y > 0 { common.push(((i, k), (j, l))); }
+            (i, j) = (k, l);
         }
+        assert!(h.survey_items(a, b).intersection().eq(common), "{what}");
         let got = h.gather(&[a, b], &tags, &rows);
         assert_eq!(model(h, &got), expected, "{what}");
     }
@@ -1622,7 +1611,6 @@ mod sort_random {
         use crate::flat::col::{key, ColData, ColRef};
     use crate::flat::tests::Affine;
         use crate::flat::heap::{Ends, Heap, NodeKind, TagsIn, MISS, NONE, V};
-        use crate::Run;
         use crate::Red;
 
         /// A row as plain Rust, ordered structurally by the derived `Ord`.
@@ -1837,21 +1825,21 @@ mod sort_random {
         }
 
         /// The maximal runs of two sorted sequences, as survey reports them.
-        fn runs_of(a: &[Val], b: &[Val]) -> Vec<Run> {
+        fn runs_of(a: &[Val], b: &[Val]) -> Vec<(u32, u32)> {
             let (mut i, mut j, mut out) = (0, 0, Vec::new());
             while i < a.len() || j < b.len() {
                 let (si, sj) = (i, j);
                 if j == b.len() || (i < a.len() && a[i] < b[j]) {
                     while i < a.len() && (j == b.len() || a[i] < b[j]) { i += 1; }
-                    out.push(Run::A(si, i));
+                    out.push(((i - si) as u32, 0));
                 } else if i == a.len() || b[j] < a[i] {
                     while j < b.len() && (i == a.len() || b[j] < a[i]) { j += 1; }
-                    out.push(Run::B(sj, j));
+                    out.push((0, (j - sj) as u32));
                 } else {
                     let x = a[i].clone();
                     while i < a.len() && a[i] == x { i += 1; }
                     while j < b.len() && b[j] == x { j += 1; }
-                    out.push(Run::Both(si, i, sj, j));
+                    out.push(((i - si) as u32, (j - sj) as u32));
                 }
             }
             out
@@ -1908,7 +1896,7 @@ mod sort_random {
                 let sa = sorted_rows(&mut h, &mut r, &v, &mut pa);
                 let sb = sorted_rows(&mut h, &mut r, &v, &mut pb);
                 let (ma, mb): (Vec<Val>, Vec<Val>) = (pa.iter().map(|&p| val(&h, v.id(), p)).collect(), pb.iter().map(|&p| val(&h, v.id(), p)).collect());
-                assert_eq!(h.survey(&sa, &sb), runs_of(&ma, &mb), "{ctx}: survey of {ma:?} and {mb:?}");
+                assert_eq!(crate::flat::tests::survey(&mut h, &sa, &sb), runs_of(&ma, &mb), "{ctx}: survey of {ma:?} and {mb:?}");
                 h.release(sa);
                 h.release(sb);
 
@@ -2202,7 +2190,6 @@ mod review_survey {
     use crate::flat::col::{ColData, Kind};
     use crate::flat::tests::Affine;
     use crate::flat::heap::{BoundsIn, Heap, TagsIn, V};
-    use crate::Run;
 
     fn ints(h: &mut Heap, xs: &[i64]) -> V { h.leaf(ColData::i64(xs.to_vec())) }
 
@@ -2219,7 +2206,7 @@ mod review_survey {
         assert!(h.peek(&x).is_some());
         let s = h.signs(x.id(), x.id(), &[0], &[1]);
         assert_eq!(s, vec![-1], "signs: the miss is below");
-        assert_eq!(h.survey(&x, &y), vec![Run::A(0, 1), Run::Both(1, 2, 0, 1)]);
+        assert_eq!(crate::flat::tests::survey(&mut h, &x, &y), [(1, 0), (1, 1)]);
     }
 
     /// A route over a product of no rows (its leaf has no column): every row a miss, which reads
@@ -2234,7 +2221,7 @@ mod review_survey {
         let (three, u1) = (ints(&mut h, &[3]), h.unit(1));
         let y = h.prod([three, u1]);
         assert_eq!(h.signs(x.id(), y.id(), &[0], &[0]), vec![-1], "signs: zero below three");
-        assert_eq!(h.survey(&x, &y), vec![Run::A(0, 1), Run::B(0, 1)]);
+        assert_eq!(crate::flat::tests::survey(&mut h, &x, &y), [(1, 0), (0, 1)]);
     }
 
     /// The same through a sum whose lane 0 holds no rows (a no-column leaf, as gather makes it):
@@ -2248,7 +2235,7 @@ mod review_survey {
         let (m0, m1) = (ints(&mut h, &[5]), ints(&mut h, &[]));
         let y = h.sum(TagsIn::Column { tags: vec![0], offs: vec![0] }, [m0, m1]);
         assert_eq!(h.signs(x.id(), y.id(), &[0], &[0]), vec![-1], "signs: zero below five");
-        assert_eq!(h.survey(&x, &y), vec![Run::A(0, 1), Run::B(0, 1)]);
+        assert_eq!(crate::flat::tests::survey(&mut h, &x, &y), [(1, 0), (0, 1)]);
     }
 
     /// A route stored with a position past its base's rows (`route_to` does not normalise them
@@ -2263,7 +2250,7 @@ mod review_survey {
         let x = h.route_to(&base, &pos);
         let (z, u1) = (ints(&mut h, &[0]), h.unit(1));
         let y = h.prod([z, u1]);
-        assert_eq!(h.survey(&x, &y), vec![Run::Both(0, 1, 0, 1)]);
+        assert_eq!(crate::flat::tests::survey(&mut h, &x, &y), [(1, 1)]);
     }
 
     // ---- random: routes with misses, constant tags, strides, affine and no-column leaves ----
@@ -2344,20 +2331,20 @@ mod review_survey {
         (0..k).map(|_| match r.below(5) { 0 => usize::MAX, _ => r.below(n.max(1) as u64) as usize }).collect()
     }
 
-    fn expect_runs(h: &Heap, a: &V, n: usize, b: &V, m: usize) -> Vec<Run> {
+    fn expect_runs(h: &Heap, a: &V, n: usize, b: &V, m: usize) -> Vec<(u32, u32)> {
         let cmp = |p: &V, i: usize, q: &V, j: usize| h.signs(p.id(), q.id(), &[i], &[j])[0];
         let (mut i, mut j, mut out) = (0, 0, Vec::new());
         while i < n || j < m {
-            if j == m { out.push(Run::A(i, n)); break; }
-            if i == n { out.push(Run::B(j, m)); break; }
+            if j == m { out.push(((n - i) as u32, 0)); break; }
+            if i == n { out.push((0, (m - j) as u32)); break; }
             let s = cmp(a, i, b, j);
             let (si, sj) = (i, j);
-            if s < 0 { while i < n && cmp(a, i, b, j) < 0 { i += 1; } out.push(Run::A(si, i)); }
-            else if s > 0 { while j < m && cmp(a, i, b, j) > 0 { j += 1; } out.push(Run::B(sj, j)); }
+            if s < 0 { while i < n && cmp(a, i, b, j) < 0 { i += 1; } out.push(((i - si) as u32, 0)); }
+            else if s > 0 { while j < m && cmp(a, i, b, j) > 0 { j += 1; } out.push((0, (j - sj) as u32)); }
             else {
                 while i < n && cmp(a, i, a, si) == 0 { i += 1; }
                 while j < m && cmp(b, j, a, si) == 0 { j += 1; }
-                out.push(Run::Both(si, i, sj, j));
+                out.push(((i - si) as u32, (j - sj) as u32));
             }
         }
         out
@@ -2381,10 +2368,10 @@ mod review_survey {
             let (ra, ca) = sorted_route(&mut h, &v, &pa);
             let (rb, cb) = sorted_route(&mut h, &v, &pb);
             let expect = expect_runs(&h, &ca, ka, &cb, kb);
-            let copies = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&ca, &cb)));
-            let routes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&ra, &rb)));
-            let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&ra, &cb)));
-            let ok = |x: &std::thread::Result<Vec<Run>>| matches!(x, Ok(v) if *v == expect);
+            let copies = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::flat::tests::survey(&mut h, &ca, &cb)));
+            let routes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::flat::tests::survey(&mut h, &ra, &rb)));
+            let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::flat::tests::survey(&mut h, &ra, &cb)));
+            let ok = |x: &std::thread::Result<Vec<(u32, u32)>>| matches!(x, Ok(v) if *v == expect);
             if !(ok(&copies) && ok(&routes) && ok(&mixed)) {
                 fails.push(format!("case {case} {sh:?} n={n}: copies ok {} routes ok {} mixed ok {}", ok(&copies), ok(&routes), ok(&mixed)));
             }
@@ -2928,25 +2915,25 @@ mod typing {
 #[test]
 fn survey_counts_virtual_columns_wider_than_u32() {
     if usize::BITS <= 32 { return; }
-    use crate::Run;
     let n = u32::MAX as usize;
     let mut h = Heap::new();
     let (a, b) = (h.unit(n + 3), h.unit(n));
-    assert_eq!(h.survey(&a, &b), [Run::Both(0, n + 3, 0, n)]);
+    assert!(h.survey_items(&a, &b).intersection().eq([((0, n + 3), (0, n))]));
+    // Its counts are u32, so it refuses these.
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.survey(&a, &b))).is_err());
 }
 
 #[test]
 fn survey_shared_prefix_can_end_inside_a_repeated_value() {
-    use crate::Run;
     let mut h = Heap::new();
     let mut left: Vec<_> = (0..64).collect();
     left.extend([63, 63, 70]);
     let mut right: Vec<_> = (0..64).collect();
     right.extend([63, 65]);
     let (a, b) = (ints(&mut h, &left), ints(&mut h, &right));
-    let mut expected: Vec<_> = (0..63).map(|i| Run::Both(i, i + 1, i, i + 1)).collect();
-    expected.extend([Run::Both(63, 66, 63, 65), Run::B(65, 66), Run::A(66, 67)]);
-    assert_eq!(h.survey(&a, &b), expected);
+    let mut expected: Vec<_> = (0..63).map(|_| (1, 1)).collect();
+    expected.extend([(3, 2), (0, 1), (1, 0)]);
+    assert_eq!(survey(&mut h, &a, &b), expected);
 }
 
 /// Unweave exposes the same local column as a leaf and as the original sum's tags.

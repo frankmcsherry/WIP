@@ -46,17 +46,6 @@ pub use shape::Shape;
 pub use ops::Scalar;
 pub use rest::show;
 
-/// A run in a survey of two sorted values (see [`Heap::survey`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Run {
-    /// Rows `lo .. hi` of the first side, all below the second side's next row.
-    A(usize, usize),
-    /// Rows `lo .. hi` of the second side, all below the first side's next row.
-    B(usize, usize),
-    /// Rows of both sides, all equal.
-    Both(usize, usize, usize, usize),
-}
-
 mod batch;
 pub use batch::Partition;
 pub use flat::col::{IntLane, IntReader, OffsRef, Offset};

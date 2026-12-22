@@ -85,7 +85,7 @@ fn main() {
                     // two sides over the same keys, 16 rows a key a side.
                     let a = sorted(&keyed(&mut rng, n / 2, 16, same, len, shared, ragged, leaf));
                     let b = if same { a.clone() } else { sorted(&keyed(&mut rng, n / 2, 16, same, len, shared, ragged, leaf)) };
-                    let runs = survey(&a, &b).len();
+                    let runs = survey(&a, &b).0.len();
                     let t = best(reps, n, || { black_box(survey(black_box(&a), black_box(&b))); });
                     println!("{name:<52} {t:8.2} ns/row  ({runs} runs)");
                 }

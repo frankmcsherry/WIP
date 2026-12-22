@@ -20,7 +20,7 @@
 
 use super::blocks;
 use super::side::Side;
-use super::{zero_word, Run};
+use super::zero_word;
 use crate::flat::col::{key, ColRef};
 use crate::flat::heap::path::Path;
 use crate::flat::heap::{Ends, Heap, NodeKind, V, MISS, NONE, EMPTY_INTS};
@@ -202,17 +202,9 @@ impl Items {
         })
     }
     pub(super) fn has_matches(&self) -> bool { self.ties > 0 }
-    /// Maximal exclusive runs and one range pair per common value, in sorted order.
-    pub fn runs(&self) -> impl Iterator<Item = Run> + '_ {
-        self.events().filter_map(|(k, a, b)| match k {
-            LEFT => Some(Run::A(a.0, a.1)),
-            RIGHT => Some(Run::B(b.0, b.1)),
-            TIED => Some(Run::Both(a.0, a.1, b.0, b.1)),
-            _ => None,
-        })
-    }
-    /// The runs as two columns: the rows each takes from either side. One of them is zero for an
-    /// exclusive run, and neither for the rows of one common value.
+    /// Maximal exclusive runs and one entry per common value, in sorted order, as two columns: the
+    /// rows each takes from either side. One of them is zero for an exclusive run, and neither for
+    /// the rows of one common value.
     pub fn counts(&self) -> (Vec<u32>, Vec<u32>) {
         let (mut l, mut r) = (Vec::with_capacity(self.kinds.len()), Vec::with_capacity(self.kinds.len()));
         let mut at = 0;
