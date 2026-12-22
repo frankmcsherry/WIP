@@ -434,6 +434,31 @@ fn list_ends_at_each_width() {
     assert!(load(&[2, 2, 5, 1, 0, 1 | 3 << 8 | 1 << 16]).is_err());
 }
 
+/// A column publishes at the least width its integers need, however wide it is held, and reads
+/// back the same: the last block decides, or an early one stops the search.
+#[test]
+fn columns_publish_at_the_width_they_need() {
+    use crate::flat::col::{plan, Ints};
+    let mut h = Heap::new();
+    for (lo, hi) in [(0, 0), (-3, -3), (0, 255), (0, 256), (-1, 254), (-128, 127), (1000, 1255), (0, 65_535), (0, 65_536), (-40_000, 25_535),
+        (0, u32::MAX as i64), (0, 1 << 32), (i64::MAX - 7, i64::MAX), (i64::MIN, i64::MIN + 300), (i64::MIN, i64::MAX)] {
+        for at in [0, 1023, 1024, 2999] {
+            let mut xs = vec![lo; 3000];
+            xs[at] = hi;
+            let wide = h.leaf(ColData::ints(Ints::wide(xs.clone(), i64::MIN, i64::MAX)));
+            let held = h.leaf(ColData::i64(xs.clone()));
+            let (a, b) = (check(&mut h, &wide), check(&mut h, &held));
+            assert_eq!((&a, hash(&a)), (&b, hash(&b)));
+            for v in [&a, &b] {
+                assert_eq!(*v.root().ints(), xs);
+                let Data::Leaf(Lay::Int(base, w), _) = v.nodes[0].kind else { panic!() };
+                assert_eq!(w, plan(lo, hi).1, "{lo}..={hi}");
+                assert!(w == Width::W8 || base == plan(lo, hi).0, "{lo}..={hi}");
+            }
+        }
+    }
+}
+
 /// A counted unit in a literal fills to its anchor.
 #[test]
 fn counted_unit_literal() {

@@ -2,7 +2,7 @@
 use super::format::{Record, MAGIC};
 use super::*;
 use crate::flat::{
-    col::{block_buf, by_width, plan, ColRef, IntRef, Kind, Off, BLOCK},
+    col::{block_buf, by_width, plan, with_offs, ColRef, IntRef, Kind, Off, BLOCK},
     heap::{BoundsIn, Heap, ListEnds, NodeKind, ColIn, SumOffs, NONE, V},
 };
 
@@ -168,7 +168,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
                     }
                     match lane {
                         _ if lane.kind() != kind => return Err(INVALID),
-                        ColRef::Int(r) => Record::Dense(Lay::Int(r.base, r.offs.width())),
+                        ColRef::Int(r) => { let (base, w) = least_frame(r); Record::Dense(Lay::Int(base, w)) }
                         _ => Record::Dense(Lay::Float),
                     }
                 }
@@ -250,7 +250,7 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
         *word = word.to_le();
     }
     out.try_reserve_exact(payload).map_err(|_| LIMIT)?;
-    for (&(id, _), rec) in queue.iter().zip(records) {
+    for (&(id, _), &rec) in queue.iter().zip(&records) {
         let rows = h.hdrs[id].rows;
         match (rec, h.hdrs[id].kind) {
             (Record::Ends(w), NodeKind::List { ends: ListEnds::Col(c), .. }) => reframe(&mut out, h.col(c).ints_ref(), 0, w),
@@ -266,14 +266,17 @@ fn pack(h: &mut Heap, root: &V, limits: Limits, temporary: &mut Vec<V>) -> Resul
             _ => {}
         }
     }
-    for (id, _) in queue {
+    for ((id, _), rec) in queue.into_iter().zip(records) {
         if let NodeKind::Leaf { col, .. } = h.hdrs[id].kind {
             if col == NONE {
                 continue;
             }
             match h.col(col) {
-                // Offsets at their width, little-endian, the last word padded with zeros.
-                ColRef::Int(r) => offsets(&mut out, r.offs),
+                // Offsets at the width recorded, little-endian, the last word padded with zeros.
+                ColRef::Int(r) => {
+                    let Record::Dense(Lay::Int(base, w)) = rec else { unreachable!() };
+                    reframe(&mut out, r, base, w)
+                }
                 ColRef::F64(s) => wide(&mut out, bytemuck::cast_slice(s)),
             }
         }
@@ -317,6 +320,28 @@ fn check_ends(c: ColRef, total: usize) -> Result<()> {
         return Err(INVALID);
     }
     Ok(())
+}
+
+/// The base and width to publish `r` at: narrower than it is held when its integers allow, as
+/// after a gather of few of a column's rows, or of a column handed over as words. The pass for
+/// their bounds stops at the first block to show that no narrower width holds them.
+fn least_frame(r: IntRef) -> (i64, Width) {
+    let held = (r.base, r.offs.width());
+    let below = match held.1 {
+        Width::W0 => return held,
+        Width::W1 => Width::W0,
+        Width::W2 => Width::W1,
+        Width::W4 => Width::W2,
+        Width::W8 => Width::W4,
+    };
+    if r.len() == 0 { return held; }
+    let (mut lo, mut hi) = (u64::MAX, 0);
+    let fits = with_offs!(r.offs, |s| s.chunks(BLOCK).all(|b| {
+        let (l, h) = b.iter().fold((b[0], b[0]), |(l, h), &x| (l.min(x), h.max(x)));
+        (lo, hi) = (lo.min(l.get()), hi.max(h.get()));
+        hi - lo <= below.max()
+    }));
+    if fits { plan(r.base.wrapping_add(lo as i64), r.base.wrapping_add(hi as i64)) } else { held }
 }
 
 /// The integers of `r` as offsets of width `w` from `base`, which hold them, little-endian: a
