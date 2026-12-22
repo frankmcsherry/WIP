@@ -58,7 +58,7 @@ pub(super) enum Lay {
 impl Lay {
     /// Bytes from zero: tags, and narrow integers.
     pub(super) const BYTES: Lay = Lay::Int(0, Width::W1);
-    /// `i64` words: derived row ends and sum offsets, and wide integers.
+    /// `i64` words: wide integers, and row ends derived from an older frame's lengths.
     pub(super) const WORDS: Lay = Lay::Int(0, Width::W8);
     pub(super) fn kind(self) -> Kind { match self { Lay::Int(..) => Kind::Int, Lay::Float => Kind::F64 } }
     /// The bytes `rows` elements take.
@@ -77,11 +77,13 @@ enum Storage {
 }
 #[derive(Clone, Copy, Debug)]
 enum Ends {
-    Column(Range),
+    /// Ends from zero at a width.
+    Column(Range, Width),
     Stride(usize),
 }
 #[derive(Clone, Copy, Debug)]
 enum Tags {
+    /// The tags, and the offsets derived from them, laid out as [`lane_offsets`] says.
     Columns(Range, Range),
     Constant(usize),
 }
@@ -90,6 +92,9 @@ enum Range {
     Image(usize),
     Work(usize),
 }
+
+/// How a sum of `rows` rows holds its lane offsets, each below `rows`.
+fn lane_offsets(rows: usize) -> Lay { Lay::Int(0, crate::flat::col::plan(0, rows as i64).1) }
 
 impl ValidatedValue<'_> {
     pub fn len(&self) -> usize {
@@ -146,9 +151,14 @@ fn span(r: crate::flat::col::IntRef) -> (i64, i64) {
     (r.base.wrapping_add(l as i64), r.base.wrapping_add(h as i64))
 }
 
-/// The least and greatest offsets of a lane of at least one row, in one pass.
+/// The least and greatest offsets of a lane of at least one row, in one pass, compared at their
+/// own width.
 fn extremes(r: crate::flat::col::IntRef) -> (u64, u64) {
-    crate::flat::col::with_offs!(r.offs, |s| s.iter().fold((u64::MAX, 0u64), |(l, h), x| (l.min(crate::flat::col::Off::get(*x)), h.max(crate::flat::col::Off::get(*x)))))
+    use crate::flat::col::Off;
+    crate::flat::col::with_offs!(r.offs, |s| {
+        let (l, h) = s.iter().fold((s[0], s[0]), |(l, h), &x| (l.min(x), h.max(x)));
+        (l.get(), h.get())
+    })
 }
 
 type Result<T> = std::result::Result<T, &'static str>;

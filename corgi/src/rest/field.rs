@@ -47,11 +47,6 @@ impl<'h> Field<'h> {
         self
     }
 
-    fn words(self, at: Range) -> &'h [i64] {
-        let Lane::Int(r) = self.value.lane(at, Lay::WORDS, self.len()) else { unreachable!() };
-        r.as_i64s().expect("words")
-    }
-
     /// Borrow an integer leaf for [`crate::with_ints!`].
     /// Looks through singleton products, like [`Self::ints`].
     pub fn int_reader(self) -> crate::IntReader<'h> {
@@ -80,7 +75,7 @@ impl<'h> Field<'h> {
         let Data::List { ends, .. } = self.node().kind else { panic!("expected list") };
         match ends {
             Ends::Stride(k) => Cow::Owned((1..=n).map(|i| (i * k) as i64).collect()),
-            Ends::Column(at) => Cow::Borrowed(self.words(at)),
+            Ends::Column(at, w) => crate::IntReader::from(self.value.lane(at, Lay::Int(0, w), n).view()).into_cow(),
         }
     }
 
