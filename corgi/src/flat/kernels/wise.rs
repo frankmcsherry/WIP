@@ -6,7 +6,7 @@
 //! same loop with one slice replaced by the value.
 
 use crate::{Pred, Scalar, ShiftOp};
-use crate::flat::col::{block_buf, canon, f64_of_key, key, ColData, ColRef, IntWriter, Ints, Kind, Off, Offs, BLOCK};
+use crate::flat::col::{block_buf, canon, f64_of_key, key, ColData, ColRef, IntWriter, Ints, Kind, Off, Offs, Width, BLOCK, plan};
 use crate::flat::col::{with_int_slice, with_ints, with_offs};
 use crate::flat::heap::{slot_data_mut, Heap, NodeKind, Slot, EMPTY_INTS, NONE, V};
 use crate::flat::heap::path::Path;
@@ -257,7 +257,9 @@ impl<'a> Heap<'a> {
         let n = c.len();
         let (mut out, mut buf) = (IntWriter::new(lo, hi, n), block_buf(n));
         for a in (0..n).step_by(BLOCK) {
-            let b = c.block(a, &mut buf[..(n - a).min(BLOCK)]);
+            let z = (a + BLOCK).min(n);
+            if out.extend_decoded(c, a, z, |b, base| for x in b.iter_mut() { *x = f(*x).wrapping_sub(base); }) { continue; }
+            let b = c.block(a, &mut buf[..z - a]);
             out.extend_map(b, &f);
         }
         self.release(v);
@@ -288,7 +290,9 @@ impl<'a> Heap<'a> {
         let (mut out, mut xs) = (IntWriter::new(lo, hi, n), block_buf(n));
         for a in (0..n).step_by(BLOCK) {
             let m = (n - a).min(BLOCK);
-            let (xb, yb) = (cx.block(a, &mut xs[..m]), cy.block(a, &mut ys[..m]));
+            let yb = cy.block(a, &mut ys[..m]);
+            if out.extend_decoded(cx, a, a + m, |b, base| for (p, &q) in b.iter_mut().zip(yb) { *p = f(*p, q).wrapping_sub(base); }) { continue; }
+            let xb = cx.block(a, &mut xs[..m]);
             out.extend_zip(xb, yb, &f);
         }
         self.release(x);
@@ -381,7 +385,8 @@ impl<'a> Heap<'a> {
                 // could wrap). Adding a constant to a writable leaf moves its base, and the offsets stay
                 // as they are. That gives the right integers even where a result wraps, but it is
                 // done only when none can, so that the bounds stay tight and the offsets still
-                // order as the integers do.
+                // order as the integers do. Of a leaf that is not writable, narrow offsets are
+                // copied as they are, unless the bounds fit narrower ones.
                 let ab = self.int_col(&a).int_bounds();
                 let bounds = if left { op.bounds((k, k), ab) } else { op.bounds(ab, (k, k)) };
                 let shift = match (op, left) { (Bin::Add, _) => Some(k), (Bin::Sub, false) => k.checked_neg(), _ => None };
@@ -390,6 +395,14 @@ impl<'a> Heap<'a> {
                         if let Some(base) = ints.base.checked_add(d) {
                             (ints.base, ints.lo, ints.hi) = (base, lo, hi);
                             return a;
+                        }
+                    } else {
+                        let r = self.int_col(&a).ints_ref();
+                        let w = r.offs.width();
+                        if let (true, Some(base)) = (w < Width::W8 && w <= plan(lo, hi).1, r.base.checked_add(d)) {
+                            let out = Ints { base, lo, hi, offs: r.offs.to_owned() };
+                            self.release(a);
+                            return self.leaf(ColData::ints(out));
                         }
                     }
                 }
