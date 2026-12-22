@@ -5,7 +5,8 @@
 //! lives in its input's type, which the typer needs anyway.
 //!
 //! A leaf holds integers (`Int`) or floats (`Float`, an `f64`). An integer's storage is the
-//! engine's choice — bytes for text, masks and tags, `i64` otherwise — and never its value.
+//! engine's choice — a base and offsets of the narrowest width that holds the values — and
+//! never its value.
 //! Booleans use the idiom `0 = false, nonzero = true` (a mask is an integer leaf, stored as
 //! bytes) — no `Bool` leaf.
 //!

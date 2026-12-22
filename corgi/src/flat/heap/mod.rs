@@ -52,7 +52,7 @@ pub const NONE: usize = usize::MAX;
 
 /// A gather position that names no row: a miss. Any position past a source's rows is one, and
 /// reads as the default: zero for a leaf, the empty list, lane 0's default for a sum. Misses
-/// survive routes and their composition. Stored in a positions column as -1.
+/// survive routes and their composition. Stored in a positions column as a position past the source's rows.
 pub const MISS: usize = usize::MAX;
 
 /// One node: its row count, how many things point at it, and what kind of node it is.
@@ -83,7 +83,7 @@ pub enum NodeKind {
     /// row's offset is the number of rows before it with its tag), as gather makes sums.
     Sum { tags: usize, offs: SumOffs, start: usize, n: usize, in_order: bool },
     /// A route: row `i` is row `positions[i]` of `base`. Both are indices into `hdrs`: `base` is
-    /// a product, list or sum (never a leaf, never another route), and `positions` is an `i64`
+    /// a product, list or sum (never a leaf, never another route), and `positions` is an integer
     /// leaf, which routes into different fields of one product share. The route holds a
     /// reference to each. Sort, survey, find, group bounds, `signs` and gather read through it at
     /// the rows they need (`crate::flat::heap::path::Path`, or the positions directly); the other ops
@@ -809,7 +809,7 @@ impl<'h> Sh<'h> {
     }
     /// A leaf's storage.
     pub fn leaf(self) -> Option<Kind> { if let NodeKind::Leaf { kind, .. } = self.kind() { Some(kind) } else { None } }
-    /// An integer leaf (`Int`), of either width.
+    /// An integer leaf (`Int`), of any width.
     pub fn is_int(self) -> bool { self.leaf().is_some_and(Kind::is_int) }
     /// Whether two shapes are the same type, irrespective of integer width.
     pub fn same_type(self, o: Sh<'_>) -> bool {

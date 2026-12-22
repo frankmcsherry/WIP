@@ -244,14 +244,15 @@ impl Ints {
     /// take any `i64` (wrapping past the base, so the frame may stop being monotone), and
     /// narrower ones what the frame [`holds`](Ints::holds).
     pub fn takes(&self, lo: i64, hi: i64) -> bool { self.offs.view().width() == Width::W8 || self.holds(lo, hi) }
-    /// Integers `a .. z` (at most [`BLOCK`]) decoded into a buffer, passed to `f`, and written back
+    /// Integers `a .. z` (at most [`BLOCK`]) decoded into `buf`, which a caller keeps from block to
+    /// block, passed to `f`, and written back
     /// in place: every result must be one the column [`takes`](Ints::takes), and lie in the
     /// bounds, which the caller sets.
-    pub fn rewrite_block(&mut self, a: usize, z: usize, f: impl FnOnce(&mut [i64])) {
+    pub fn rewrite_block(&mut self, a: usize, z: usize, buf: &mut Vec<i64>, f: impl FnOnce(&mut [i64])) {
         // Words from zero are the integers themselves: rewritten in place, with no copy.
         if let (0, Offs::U64(s)) = (self.base, &mut self.offs) { return f(bytemuck::cast_slice_mut(&mut s[a..z])); }
-        fn go<W: Off>(s: &mut [W], base: i64, f: impl FnOnce(&mut [i64])) {
-            let mut buf = vec![0i64; s.len()];
+        fn go<W: Off>(s: &mut [W], base: i64, buf: &mut Vec<i64>, f: impl FnOnce(&mut [i64])) {
+            buf.resize(s.len(), 0);
             let b = &mut buf[..];
             for (o, x) in b.iter_mut().zip(s.iter()) { *o = base.wrapping_add(x.get() as i64); }
             f(b);
@@ -259,9 +260,9 @@ impl Ints {
         }
         let base = self.base;
         match &mut self.offs {
-            Offs::U0(s) => go(&mut s[a..z], base, f),
-            Offs::U8(s) => go(&mut s[a..z], base, f),
-            Offs::U64(s) => go(&mut s[a..z], base, f),
+            Offs::U0(s) => go(&mut s[a..z], base, buf, f),
+            Offs::U8(s) => go(&mut s[a..z], base, buf, f),
+            Offs::U64(s) => go(&mut s[a..z], base, buf, f),
         }
     }
     /// Integers held as themselves (eight-byte offsets from zero), with bounds `lo ..= hi`
@@ -451,7 +452,7 @@ impl<'a> IntReader<'a> {
 /// use corgi::{Heap, with_ints};
 /// let mut h = Heap::new();
 /// let a = h.u8(vec![10, 20, 30]);
-/// let b = h.i64(vec![1, 2, 3]);
+/// let b = h.i64(vec![1, 2, 3 << 40]);
 /// let cols = [h.int_reader(&a), h.int_reader(&b)];
 /// let sum = with_ints!(cols[0], |read| (0..cols[0].len()).map(read).sum::<i64>());
 /// assert_eq!(sum, 60);
