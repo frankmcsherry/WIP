@@ -338,6 +338,23 @@ fn nested_patterns_and_wildcards() {
 }
 
 #[test]
+fn wildcards_check_arity_without_projecting_the_field() {
+    use corgi::{shape_of, Graph, NodeRef, Op};
+    let fields = |g: &Graph<NumOp>| g.nodes().filter_map(|node| match node {
+        NodeRef::Op(NumOp::Core(Op::Field(i)), _) => Some(*i),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let key = parse_ml("let (k, _) = input in k").unwrap();
+    assert_eq!(fields(&key), [0]);
+    assert_eq!(fields(&parse_ml("let (_, v) = input in v").unwrap()), [1]);
+    assert_eq!(fields(&parse_ml("let (k, v) = input in k").unwrap()), [0, 1]);
+    assert_eq!(shape_of(&key, &Shape::Prod(vec![Shape::Int, Shape::Float])).unwrap(), Shape::Int);
+    for n in [1, 3] {
+        assert!(shape_of(&key, &Shape::Prod(vec![Shape::Int; n])).is_err());
+    }
+}
+
+#[test]
 fn comments_and_error_positions() {
     let src = "# the identity\ninput # stays as it is\n";
     assert_eq!(run_ml(src, &int(&[3])), "[3]");
