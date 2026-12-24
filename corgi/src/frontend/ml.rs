@@ -1052,20 +1052,19 @@ type Env = HashMap<String, usize>;
 /// can't collide with a name: identifiers never contain a space.
 const ROOT: &str = " root";
 
-/// bind a pattern to a node: a name binds the node itself, `_` binds nothing, and a tuple pattern
-/// projects a `Field` for each non-wildcard sub-pattern. A pattern that wants anything of the
-/// value (a tuple pattern takes apart exactly its n fields, at every level, and an ascription
-/// wants its shape) is one check of the whole pattern, which its names read through; that check
-/// is returned.
-fn bind(pat: &Pat, id: usize, env: &mut Env, b: &mut Builder<NumOp>) -> Option<usize> {
+/// Check the whole pattern once. The body's constants take their length from the checked
+/// value, and a name for that value reads through the check. Bind the pattern last so its
+/// fields can shadow that name, as in `let (p, q) = p in ...`.
+fn bind(pat: &Pat, mut id: usize, source: Option<&str>, env: &mut Env, b: &mut Builder<NumOp>) {
     let p = pat.pattern();
-    if p == Pattern::Any {
-        bind_fields(pat, id, env, b);
-        return None;
+    if p != Pattern::Any {
+        id = b.add(Op::Pattern(p), vec![id]);
+        env.insert(ROOT.to_string(), id);
+        if let Some(name) = source {
+            env.insert(name.to_string(), id);
+        }
     }
-    let checked = b.add(Op::Pattern(p), vec![id]);
-    bind_fields(pat, checked, env, b);
-    Some(checked)
+    bind_fields(pat, id, env, b);
 }
 
 /// bind a checked tuple pattern's names to its fields, and its sub-patterns' to theirs.
@@ -1195,10 +1194,7 @@ fn lower_body(pat: &Pat, body: &E) -> Result<Graph<NumOp>, String> {
     let bin = bb.input();
     let mut benv = Env::new();
     benv.insert(ROOT.to_string(), bin);
-    // the body's constants are as long as the checked parameter, so a closed body reads it
-    if let Some(checked) = bind(pat, bin, &mut benv, &mut bb) {
-        benv.insert(ROOT.to_string(), checked);
-    }
+    bind(pat, bin, None, &mut benv, &mut bb);
     let bout = lower(body, &benv, &mut bb)?;
     Ok(bb.finish(bout))
 }
@@ -1228,14 +1224,8 @@ fn lower(e: &E, env: &Env, b: &mut Builder<NumOp>) -> Result<usize, String> {
         E::Let(pat, bound, body) => {
             let id = lower(bound, env, b)?;
             let mut env2 = env.clone();
-            // past a tuple pattern, the value it took apart is its checked form: the body's
-            // constants are as long as it, and a name it was bound to now means the checked value
-            if let Some(checked) = bind(pat, id, &mut env2, b) {
-                env2.insert(ROOT.to_string(), checked);
-                if let E::Var(name, _) = &**bound {
-                    env2.insert(name.clone(), checked);
-                }
-            }
+            let source = if let E::Var(name, _) = &**bound { Some(name.as_str()) } else { None };
+            bind(pat, id, source, &mut env2, b);
             lower(body, &env2, b)
         }
         // `(c1, c2, ..) all`: every condition holds; `any`: one does. Normalize nonzero masks
