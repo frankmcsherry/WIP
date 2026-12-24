@@ -338,6 +338,18 @@ fn nested_patterns_and_wildcards() {
 }
 
 #[test]
+fn let_fields_shadow_the_name_of_the_tuple() {
+    let pair = col::prod(vec![int(&[1]), int(&[2])]);
+    for src in [
+        "let p = input in let (p, q) = p in (q, p)",
+        "let q = input in let (p, q) = q in (q, p)",
+        "let r = (0, input) in let (_, (p, r)) = r in (r, p)",
+    ] {
+        assert_eq!(run_ml(src, &pair), "([2], [1])", "{src}");
+    }
+}
+
+#[test]
 fn wildcards_check_arity_without_projecting_the_field() {
     use corgi::{shape_of, Graph, NodeRef, Op};
     let fields = |g: &Graph<NumOp>| g.nodes().filter_map(|node| match node {
