@@ -25,6 +25,7 @@
 pub(crate) mod gather;
 pub use gather::Lens;
 mod routes;
+pub(crate) use routes::Runs;
 pub(crate) mod path;
 
 use crate::flat::col::{Col, ColData, ColRef, IntRef, Ints, IntWriter, Kind, Lane, OffsRef};
