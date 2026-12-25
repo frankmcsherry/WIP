@@ -5,6 +5,7 @@
 use crate::ops::NumOp;
 use crate::shape::Shape;
 use crate::rest::{Root, publish};
+use crate::split::Split;
 
 /// An op vocabulary exposes its body graphs to structural passes.
 pub trait OpLike: Sized {
@@ -30,31 +31,34 @@ pub(crate) struct Node<O> {
 pub struct Graph<O> {
     pub(crate) nodes: Vec<Node<O>>,
     pub(crate) output: usize,
-    reads: Reads,
+    reads: Cached<Vec<usize>>,
+    split: Cached<Option<Box<Split<O>>>>,
 }
 
-/// Read counts belong to this wiring alone. They do not participate in
+/// What evaluation reads off this wiring alone, worked out once. It does not participate in
 /// identity, and a clone or a rewritten graph starts cold.
-#[derive(Default)]
-struct Reads(std::sync::OnceLock<Vec<usize>>);
+struct Cached<T>(std::sync::OnceLock<T>);
 
-impl Clone for Reads {
-    fn clone(&self) -> Self { Reads::default() }
+impl<T> Default for Cached<T> {
+    fn default() -> Self { Cached(std::sync::OnceLock::new()) }
 }
-impl PartialEq for Reads {
+impl<T> Clone for Cached<T> {
+    fn clone(&self) -> Self { Cached::default() }
+}
+impl<T> PartialEq for Cached<T> {
     fn eq(&self, _: &Self) -> bool { true }
 }
-impl Eq for Reads {}
-impl std::hash::Hash for Reads {
+impl<T> Eq for Cached<T> {}
+impl<T> std::hash::Hash for Cached<T> {
     fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
-impl std::fmt::Debug for Reads {
+impl<T> std::fmt::Debug for Cached<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("..") }
 }
 
 impl<O> Graph<O> {
     pub(crate) fn new(nodes: Vec<Node<O>>, output: usize) -> Self {
-        Self { nodes, output, reads: Reads::default() }
+        Self { nodes, output, reads: Cached::default(), split: Cached::default() }
     }
 
     /// Each edge reads once, including repeated tuple fields. Returning the
@@ -68,6 +72,13 @@ impl<O> Graph<O> {
             counts[self.output] += 1;
             counts
         })
+    }
+}
+
+impl Graph<NumOp> {
+    /// This graph with the work that rows may share taken out, if it has any.
+    pub(crate) fn split(&self) -> Option<&Split<NumOp>> {
+        self.split.0.get_or_init(|| crate::split::split(self).map(Box::new)).as_deref()
     }
 }
 

@@ -4,7 +4,8 @@
 
 use crate::{ArithOp, BinOp, CmpOp, Graph, NodeRef, NumOp, Op, Scalar, Shape, TextOp};
 use crate::flat::col::f64_of_key;
-use crate::flat::heap::{Heap, TypeError, V};
+use crate::flat::heap::{Heap, Runs, TypeError, V};
+use crate::split::Split;
 use crate::flat::kernels::{moves::MoveOp, order::OrderOp, rows::RowsOp, shape::ShapeOp, wise::{Bin, WiseOp}};
 #[cfg(feature = "profile")]
 use std::collections::HashMap;
@@ -27,6 +28,9 @@ pub struct Eval {
     vals: Vec<Option<V>>,
     uses: Vec<usize>,
     fields: Vec<V>,
+    /// Run every graph whole, to compare with.
+    #[cfg(test)]
+    pub(crate) whole: bool,
     /// Time per op, when asked for ([`Eval::profiled`]).
     #[cfg(feature = "profile")]
     prof: Option<Profile>,
@@ -56,7 +60,41 @@ impl Eval {
 
     /// Run the graph and return any shape error to the caller.
     pub fn try_run(&mut self, h: &mut Heap<'_>, p: &Graph<NumOp>, arg: V) -> Result<V, TypeError> {
+        #[cfg(test)]
+        if self.whole { return self.run_graph(h, p, arg, |_, _| {}); }
+        if h.rows(&arg) > 1 { if let Some(split) = p.split() {
+            // Which rows share what each part needs. If no part's rows share, it all stays together.
+            let runs: Vec<_> = split.parts.iter().map(|part| match &part.path {
+                None => Some(h.one_run(&arg)),
+                Some(path) => h.runs(&arg, path),
+            }).collect();
+            if runs.iter().any(Option::is_some) { return self.run_split(h, split, runs, arg); }
+        } }
         self.run_graph(h, p, arg, |_, _| {})
+    }
+
+    /// Run each part on the first row of each run, or on every row if they share nothing, and then
+    /// the rest on every row.
+    fn run_split(&mut self, h: &mut Heap<'_>, split: &Split<NumOp>, runs: Vec<Option<Runs>>, arg: V) -> Result<V, TypeError> {
+        let mut fields = vec![h.share(&arg)];
+        for (part, runs) in split.parts.iter().zip(runs) {
+            let mut x = h.share(&arg);
+            for &i in part.path.iter().flatten() { x = h.field(x, i); }
+            if let Some(runs) = &runs {
+                let firsts = h.gather_rows(&x, &runs.firsts);
+                h.release(std::mem::replace(&mut x, firsts));
+            }
+            let mut out = self.try_run(h, &part.graph, x)?;
+            if let Some(runs) = runs {
+                let all = h.route_to(&out, &runs.run);
+                h.release(std::mem::replace(&mut out, all));
+                h.release(runs.run);
+            }
+            fields.push(out);
+        }
+        h.release(arg);
+        let arg = h.prod(fields);
+        self.try_run(h, &split.rest, arg)
     }
 
     /// Observe this frame's results before their last reads consume them.

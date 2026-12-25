@@ -34,6 +34,7 @@ pub(crate) mod graph;
 pub(crate) mod ops;
 pub(crate) mod optimize;
 pub(crate) mod shape;
+mod split;
 
 pub use demand::{analyze_demand, Demand, DemandAnalysis};
 pub use frontend::{parse_ml, parse_ml_in, Program, Scope};
