@@ -234,15 +234,7 @@ impl Iterator for EndsIter<'_> {
     type Item = usize;
     #[inline]
     fn next(&mut self) -> Option<usize> {
-        if self.next == self.filled {
-            let k = (self.ends.rows() - self.at).min(ENDS_BLOCK);
-            if k == 0 { return None; }
-            match self.ends {
-                Ends::Stride { k: w, .. } => for (i, x) in self.buf[..k].iter_mut().enumerate() { *x = (w * (self.at + i + 1)) as i64; },
-                Ends::Col(e) => ColRef::Int(e).decode(self.at, &mut self.buf[..k]),
-            }
-            (self.at, self.next, self.filled) = (self.at + k, 0, k);
-        }
+        if self.next == self.filled && !self.fill() { return None; }
         self.next += 1;
         Some(self.buf[self.next - 1] as usize)
     }
@@ -250,6 +242,22 @@ impl Iterator for EndsIter<'_> {
 }
 
 impl ExactSizeIterator for EndsIter<'_> {}
+
+impl EndsIter<'_> {
+    /// Decode the next block, if there is one. Out of line, so that `next` is small enough to be
+    /// inlined into the loops that call it for every row.
+    #[inline(never)]
+    fn fill(&mut self) -> bool {
+        let k = (self.ends.rows() - self.at).min(ENDS_BLOCK);
+        if k == 0 { return false; }
+        match self.ends {
+            Ends::Stride { k: w, .. } => for (i, x) in self.buf[..k].iter_mut().enumerate() { *x = (w * (self.at + i + 1)) as i64; },
+            Ends::Col(e) => ColRef::Int(e).decode(self.at, &mut self.buf[..k]),
+        }
+        (self.at, self.next, self.filled) = (self.at + k, 0, k);
+        true
+    }
+}
 
 /// A sum's tags as handed to `Heap::sum`.
 pub enum TagsIn {
