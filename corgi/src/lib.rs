@@ -36,7 +36,7 @@ pub(crate) mod optimize;
 pub(crate) mod shape;
 
 pub use demand::{analyze_demand, Demand, DemandAnalysis};
-pub use frontend::{parse_ml, parse_ml_in, Program, Scope};
+pub use frontend::{ident, parse_ml, parse_ml_in, Program, Scope};
 pub use graph::{eval_graph, node_shapes, shape_of, Builder, Graph, NodeRef, OpLike};
 
 pub use ops::host::{HostKernel, HostOp};
