@@ -5,9 +5,11 @@
 //! it reaches, apart from the words a host binds in a `Scope`, which `call` reaches.
 
 pub(crate) mod ml;
+pub(crate) mod name;
 pub(crate) mod program;
 
 pub use ml::{parse_ml, parse_ml_in, Scope};
+pub use name::ident;
 pub use program::Program;
 
 use crate::ops::{ArithOp, BinOp, BitOp, CmpOp, NumOp, Op, Pred, Red, ShiftOp, TextOp};

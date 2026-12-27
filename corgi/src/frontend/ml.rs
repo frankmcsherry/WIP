@@ -41,6 +41,7 @@
 //!   const  = (NUM | LIT | STR | '(' (const (',' const)*)? ')' | '[' (const (',' const)*)? ']') (':' shape)?
 //!   LIT    = '-'? DIGITS                                        -- an Int
 //!          | '-'? DIGITS ('.' DIGITS)? (('e'|'E') [+-]? DIGITS)?  -- a Float, with a fraction or exponent
+//!   IDENT  = (XID_Start | '_') XID_Continue*, but not '_' alone  -- in NFC, no invisible characters (`ident`)
 //!
 //! Parentheses build a tuple wherever they appear: `(e)` in an expression is a one-field tuple, as
 //! `(x)` is in a pattern and `(int)` in a shape, and `()` is the tuple with no fields, the unit, in
@@ -97,7 +98,7 @@
 //!       type Text = List(int) in let x : Text = input in x  -- an erased shape alias
 //!       struct Hand = { id: int, bid: int } in input map (h : Hand -> h.bid)  -- `.1`, by name
 
-use super::{resolve, retired, takes_num};
+use super::{name::{continues, ident, whole}, resolve, retired, takes_num};
 use crate::graph::{Builder, Graph, Node, NodeKind};
 use crate::ops::{CmpOp, NumOp, Op, Pattern, Pred};
 use crate::shape::Shape;
@@ -121,7 +122,8 @@ enum Tok {
     RBracket, // ]
     LBrace, // { — a struct's fields
     RBrace, // }
-    Ident(String),
+    Ident(String), // in NFC
+    Wild, // _
     Num(u64),   // a non-negative integer: an op's parameter (`chunk 3`, `branch 2`), or an Int
     Lit(Scalar), // a constant no parameter can be: a negative Int (`-3`) or a Float (`0.7`)
     Str(Vec<u8>),
@@ -141,6 +143,7 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
     let mut toks = Vec::new();
     let mut starts = Vec::new();
     let mut i = 0;
+    let (mut upto, mut byte) = (0, 0); // `cs[upto]` begins at `s[byte..]`, brought forward at each name
     while i < cs.len() {
         let c = cs[i];
         let start = i;
@@ -263,12 +266,8 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     }
                 }
                 let at = || position(&cs, start);
-                if i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_') {
-                    let mut suffix = String::new();
-                    while i < cs.len() && cs[i].is_ascii_alphanumeric() {
-                        suffix.push(cs[i]);
-                        i += 1;
-                    }
+                let suffix: String = cs[i..].iter().take_while(|&&c| continues(c)).collect();
+                if !suffix.is_empty() {
                     return Err(format!("{}: '{text}{suffix}': a literal takes no suffix (integers have no width), so write {text}", at()));
                 }
                 if float {
@@ -282,15 +281,25 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     Tok::Num(n)
                 }
             }
-            c if c.is_ascii_alphabetic() || c == '_' => {
-                let mut w = String::new();
-                while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_') {
-                    w.push(cs[i]);
-                    i += 1;
+            _ => {
+                byte += cs[upto..i].iter().map(|c| c.len_utf8()).sum::<usize>();
+                upto = i;
+                match ident(&s[byte..]) {
+                    Some((name, rest)) => {
+                        let end = s.len() - rest.len();
+                        i += s[byte..end].chars().count();
+                        (upto, byte) = (i, end);
+                        Tok::Ident(name.into_owned())
+                    }
+                    None if c == '_' => {
+                        i += 1;
+                        Tok::Wild
+                    }
+                    // the code point too, as the character may not show, or may join the quote before it
+                    None if !c.is_ascii() => return Err(format!("{}: unexpected character '{c}' (U+{:04X})", position(&cs, start), c as u32)),
+                    None => return Err(format!("{}: unexpected character '{c}'", position(&cs, start))),
                 }
-                Tok::Ident(w)
             }
-            _ => return Err(format!("{}: unexpected character '{c}'", position(&cs, start))),
         };
         toks.push(tok);
         starts.push(start);
@@ -358,7 +367,7 @@ struct Enums {
 /// or alias of that name would be silently ignored where it is used.
 fn built_in_free(name: &str) -> Result<(), String> {
     match name {
-        "_" | "int" | "float" | "List" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" =>
+        "int" | "float" | "List" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" =>
             Err(format!("'{name}' is a built-in shape and cannot be declared")),
         _ => Ok(()),
     }
@@ -670,10 +679,13 @@ impl<'a> P<'a> {
             }
             self.eat(&Tok::RParen)?;
             Ok(Pat::Tuple(pats))
+        } else if self.peek() == Some(&Tok::Wild) {
+            self.bump();
+            Ok(Pat::Wild)
         } else {
             let name = self.ident()?;
             if self.peek() == Some(&Tok::LBrace) { return self.struct_pat(name); }
-            Ok(if name == "_" { Pat::Wild } else { Pat::Name(name) })
+            Ok(Pat::Name(name))
         }
     }
 
@@ -726,7 +738,7 @@ impl<'a> P<'a> {
     fn variant_decl(&mut self) -> Result<(String, Option<Shape>), String> {
         let v = self.ident()?;
         let shape = match self.peek() {
-            Some(Tok::LParen) => Some(self.shape()?),
+            Some(Tok::LParen) | Some(Tok::Wild) => Some(self.shape()?),
             Some(Tok::Ident(k)) if k != "in" => Some(self.shape()?),
             _ => None,
         };
@@ -760,8 +772,8 @@ impl<'a> P<'a> {
                 self.eat(&Tok::RParen)?;
                 Ok(Pattern::Tuple(fields))
             }
+            Some(Tok::Wild) => Ok(Pattern::Any),
             Some(Tok::Ident(k)) => match k.as_str() {
-                "_" => Ok(Pattern::Any),
                 "int" => Ok(Pattern::Int),
                 "float" => Ok(Pattern::Float),
                 "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => {
@@ -1454,6 +1466,9 @@ const HEAD: &str = "
 /// `call` reaches, and enums declared once for every program parsed in the scope. Both resolve at
 /// parse and erase, so a program parsed in a scope is the graph it would be had it written the
 /// declarations and the words' graphs itself.
+///
+/// Names from the host are read as names in a program are (see [`ident`]): any spelling with the
+/// same NFC finds the name, and the names handed back are in NFC.
 #[derive(Clone, Default)]
 pub struct Scope {
     words: HashMap<String, Graph<NumOp>>,
@@ -1464,16 +1479,11 @@ impl Scope {
     /// Bind `name` to `graph`: `x call name` grafts `graph`, its input `x`. A host kernel is the
     /// graph of one `NumOp::Host` node over the input.
     pub fn word(&mut self, name: &str, graph: Graph<NumOp>) -> Result<(), String> {
-        let mut cs = name.chars();
-        let ident = cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && cs.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !ident {
-            return Err(format!("'{name}' is not a name `call` can reach"));
-        }
-        if self.words.contains_key(name) {
+        let name = whole(name).ok_or_else(|| format!("'{name}' is not a name `call` can reach"))?;
+        if self.words.contains_key(name.as_ref()) {
             return Err(format!("duplicate word '{name}'"));
         }
-        self.words.insert(name.to_string(), graph);
+        self.words.insert(name.into_owned(), graph);
         Ok(())
     }
 
@@ -1492,21 +1502,22 @@ impl Scope {
     /// The tag of a variant, and its enum, resolved as a program resolves them: `Bar`, which one
     /// enum declares, or `Foo::Bar`.
     pub fn variant(&self, name: &str) -> Result<(usize, &str), String> {
+        let read = |name| whole(name).ok_or_else(|| format!("'{name}' is not a name"));
         match name.split_once("::") {
-            Some((e, v)) => self.enums.tag(Some(e), v),
-            None => self.enums.tag(None, name),
+            Some((e, v)) => self.enums.tag(Some(&read(e)?), &read(v)?),
+            None => self.enums.tag(None, &read(name)?),
         }
     }
 
     /// Enum `name`'s variants and their payload shapes (`None` where a variant declares none), in
     /// tag order.
     pub fn variants(&self, name: &str) -> Option<&[(String, Option<Shape>)]> {
-        self.enums.decls.get(name).map(Vec::as_slice)
+        self.enums.decls.get(whole(name)?.as_ref()).map(Vec::as_slice)
     }
 
     /// Struct `name`'s fields and their shapes (`_` where a shape has a hole), in declared order.
     pub fn fields(&self, name: &str) -> Option<Vec<(&str, &Pattern)>> {
-        self.enums.structs.get(name).map(|fs| fs.iter().map(|(f, p, _)| (f.as_str(), p)).collect())
+        self.enums.structs.get(whole(name)?.as_ref()).map(|fs| fs.iter().map(|(f, p, _)| (f.as_str(), p)).collect())
     }
 }
 

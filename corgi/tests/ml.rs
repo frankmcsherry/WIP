@@ -218,6 +218,59 @@ fn call_reaches_the_words_a_scope_binds() {
     assert!(scope.word("two words", parse_ml("input").unwrap()).is_err());
 }
 
+/// A name may be written in any script, and one name's canonically equivalent spellings are one name.
+#[test]
+fn names_are_unicode() {
+    let pair = col::prod(vec![int(&[2, 3]), int(&[5, 7])]);
+    assert_eq!(run_ml("let (départ, arrivée) = input in (arrivée, départ)", &pair), "([5, 7], [2, 3])");
+    assert_eq!(run_ml("let (数量, 単価) = input in (数量, 単価) mul", &pair), "[10, 21]");
+    assert_eq!(run_ml("let (α, β) = input in (α, β) add", &pair), "[7, 10]");
+    assert_eq!(run_ml("struct 注文 = { 数量: int, 単価: int } in let 行 : 注文 = input in (行.数量, 行.単価) mul", &pair), "[10, 21]");
+    // é as one character and as two, for a variable, a variant, a field and a type
+    assert_eq!(run_ml("let e\u{301} = input.0 in \u{e9}", &pair), "[2, 3]");
+    assert_eq!(run_ml("enum E = \u{e9} int | b int in input.0 inject e\u{301} match (\u{e9} (x -> x), b (_ -> 0))", &pair), "[2, 3]");
+    assert_eq!(run_ml("struct \u{e9} = { \u{e9}: int, b: int } in input : e\u{301} .e\u{301}", &pair), "[2, 3]");
+    // so they collide where one name written twice does
+    let err = |src: &str| parse_ml(src).err().unwrap_or_else(|| panic!("{src} parsed"));
+    for src in ["enum E = \u{e9} | e\u{301} in input", "struct S = { \u{e9}: int, e\u{301}: int } in input"] {
+        assert!(err(src).contains("declares '\u{e9}' twice"), "{}", err(src));
+    }
+    assert!(err("type \u{e9} = int in type e\u{301} = int in input").contains("duplicate type"));
+    // case and compatibility variants stay apart, and strings are left as written
+    for src in ["let É = input in é", "let ℝ = input in R", "let x１ = input in x1"] { assert!(err(src).contains("unbound variable"), "{}", err(src)); }
+    assert_ne!(parse_ml("\"\u{e9}\"").unwrap(), parse_ml("\"e\u{301}\"").unwrap());
+    // positions count the characters written, not the normalized ones
+    assert!(err("let e\u{301} = input in (e\u{301}, z)").starts_with("1:24: unbound variable 'z'"));
+    // a character that may not show is named by its code point
+    assert!(err("let x\u{fe0f} = 1 in x").starts_with("1:6: unexpected character") && err("let x\u{fe0f} = 1 in x").ends_with("(U+FE0F)"));
+    assert!(err("(input, 1数) add").contains("takes no suffix"));
+}
+
+/// The host's names are read as a program's are.
+#[test]
+fn a_scope_reads_names_as_programs_do() {
+    let mut scope = Scope::default();
+    let word = || parse_ml("(input, 1) add").unwrap();
+    scope.word("e\u{301}", word()).unwrap();
+    assert!(parse_ml_in("input call \u{e9}", &scope).is_ok());
+    assert!(scope.word("\u{e9}", word()).unwrap_err().contains("duplicate word"));
+    for name in ["", "_", "1x", "x y", "x\u{200d}"] { assert!(scope.word(name, word()).is_err(), "{name:?}"); }
+    scope.declare("enum \u{e9} = a\u{300} | b int").unwrap();
+    for name in ["\u{e0}", "a\u{300}", "\u{e9}::a\u{300}", "e\u{301}::\u{e0}"] { assert_eq!(scope.variant(name), Ok((0, "\u{e9}")), "{name:?}"); }
+    assert_eq!(scope.variants("e\u{301}").unwrap()[0].0, "\u{e0}");
+    scope.declare("struct o\u{302} = { u\u{308}: int }").unwrap();
+    assert_eq!(scope.fields("o\u{302}").unwrap()[0].0, "\u{fc}");
+}
+
+/// `_` is a wildcard and a hole, never a name; longer names may start with it.
+#[test]
+fn underscore_alone_is_not_a_name() {
+    for src in ["enum E = _ int | b int in input", "struct S = { _: int } in input", "type _ = int in input", "let _ = input in _", "input call _"] {
+        assert!(parse_ml(src).is_err(), "{src}");
+    }
+    assert_eq!(run_ml("let (_, __) = input in let _1 = __ in (_1, _1) add", &col::prod(vec![int(&[1]), int(&[2])])), "[4]");
+}
+
 #[test]
 fn a_scope_declares_enums_for_every_program() {
     let mut scope = Scope::default();
