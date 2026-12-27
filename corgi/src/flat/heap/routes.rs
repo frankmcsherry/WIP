@@ -16,6 +16,12 @@ fn positions_in(at: ColRef<'_>, range: std::ops::Range<i64>) -> bool {
     }
 }
 
+/// Rows in runs that share something: the first row of each run, and the run each row is in.
+pub(crate) struct Runs {
+    pub(crate) firsts: Vec<usize>,
+    pub(crate) run: V,
+}
+
 impl<'a> Heap<'a> {
     /// The route `v` is, if it is one: its base and its positions, both indices into `hdrs`.
     /// For ops that can work through a route rather than have it resolved.
@@ -173,6 +179,60 @@ impl<'a> Heap<'a> {
             return self.gather_copy(&[base], &vec![0; offs.len()], &offs);
         }
         V(self.route(base.0, positions.0))
+    }
+
+    /// All the rows of `v` as one run.
+    pub(crate) fn one_run(&mut self, v: &V) -> Runs {
+        let rows = self.hdrs[v.0].rows;
+        Runs { firsts: vec![0], run: self.leaf(ColData::constant(0, rows)) }
+    }
+
+    /// The runs of rows that name one stored row for the field of a field of `v` at `path`, if
+    /// that is a route and the runs hold two rows or more on average. A field without a list is left
+    /// out: to copy a number to every row costs about as much as to work it out there.
+    pub(crate) fn runs(&mut self, v: &V, path: &[usize]) -> Option<Runs> {
+        // The routes on the way to the field, from the outside in.
+        let (mut n, mut routes) = (v.0, vec![]);
+        for step in 0..=path.len() {
+            if let NodeKind::Select { base, .. } = self.hdrs[n].kind { routes.push(n); n = base; }
+            if let Some(&field) = path.get(step) {
+                let NodeKind::Prod { start, .. } = self.hdrs[n].kind else { return None };
+                n = self.kids[start + field];
+            }
+        }
+        if routes.is_empty() || !self.holds_list(n) { return None; }
+        // A route within a route is composed with it, as reading the field would.
+        let mut routes = routes.into_iter();
+        let first = routes.next().expect("not empty");
+        let mut route = self.handle(first);
+        for inner in routes {
+            let (_, positions) = self.peek(&route).expect("a route of what is not a leaf");
+            let composed = V(self.route(inner, positions));
+            self.release(std::mem::replace(&mut route, composed));
+        }
+        let (_, positions) = self.peek(&route).expect("a route of what is not a leaf");
+        let found = self.runs_of(positions);
+        self.release(route);
+        let (firsts, run) = found?;
+        let run = V(self.push_positions(&run, firsts.len()));
+        Some(Runs { firsts, run })
+    }
+
+    /// The first of each run of equal positions, and the run each is in, if there are two or more
+    /// to a run on average.
+    fn runs_of(&self, positions: usize) -> Option<(Vec<usize>, Vec<usize>)> {
+        let at = self.positions(positions);
+        if at.constant().is_some() { return Some((vec![0], vec![0; at.len()])); }
+        with_int_slice!(at, |ps, _v| {
+            let runs = 1 + ps.windows(2).filter(|w| w[0] != w[1]).count();
+            if runs * 2 > ps.len() { return None; }
+            let (mut firsts, mut run) = (Vec::with_capacity(runs), Vec::with_capacity(ps.len()));
+            for (i, p) in ps.iter().enumerate() {
+                if i == 0 || *p != ps[i - 1] { firsts.push(i); }
+                run.push(firsts.len() - 1);
+            }
+            Some((firsts, run))
+        })
     }
 
     /// A leaf of `kind` over a new column.
