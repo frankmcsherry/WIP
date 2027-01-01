@@ -36,7 +36,7 @@
 //!   VARIANT = IDENT | ENUM '::' IDENT                   -- `Foo::Bar` where two enums declare a `Bar`
 //!   lambda = pat '->' expr                              -- a tuple pattern destructures the parameter
 //!   atom   = '(' (expr (',' expr)*)? ')' | IDENT | LIT | STR   -- 'input' is the root; '(' … ')' is a tuple
-//!          | '[' (const (',' const)*)? ']'              -- a list literal: one constant list
+//!          | '[' (expr (',' expr)*)? ']'                -- one list, a literal if all elements are constants
 //!          | STRUCT '{' IDENT ('=' expr)? (',' IDENT ('=' expr)?)* '}'  -- every field once, in any order
 //!   const  = (NUM | LIT | STR | '(' (const (',' const)*)? ')' | '[' (const (',' const)*)? ']') (':' shape)?
 //!   LIT    = '-'? DIGITS                                        -- an Int
@@ -63,8 +63,10 @@
 //! `[97, 98]`, the same node holding the same value. Its elements are constants of one shape:
 //! numbers, strings, `()`, and tuples and lists of these (`[(0, "GET"), (1, "PUT")]`). An empty
 //! list takes its shape from the elements beside it (`[[1], []]`) or from an ascription
-//! (`[] : List(int)`). A list of computed values is not a literal: it is an `append` of enlisted
-//! columns, `(a enlist, b enlist, (a, b) add enlist) append`, one pass whatever its length.
+//! (`[] : List(int)`).
+//! Brackets can also hold expressions.
+//! `[x]` means `x enlist`, and `[a, b, (a, b) add]` appends the three enlisted columns in one pass.
+//! In a computed list, ascribe empty elements explicitly, as in `[[x], [] : List(int)]`.
 //!
 //! An ascription `: S` says a value has the shape `S`, as a stage (`xs : List(int)`) or on a
 //! pattern (`(acc : (int, int), x : int) -> …`), `_` being a hole and an enum naming its sum (a
@@ -118,7 +120,8 @@ enum Tok {
     Bar, // | — the variant separator in an `enum` declaration
     PathSep, // :: — between an enum and its variant, `Foo::Bar`
     Colon, // : — before a shape, in an ascription
-    LBracket, // [ — a list literal
+    LBracket, // [
+    ComputedList, // a [ already found to contain an expression while parsing an enclosing list
     RBracket, // ]
     LBrace, // { — a struct's fields
     RBrace, // }
@@ -987,9 +990,14 @@ impl<'a> P<'a> {
                 let n = i64::try_from(n).map_err(|_| format!("{n} does not fit in an Int (an i64)"))?;
                 Ok(E::Lit(scalar(Scalar::Int(n))))
             }
-            // a list literal: one constant list, built here
+            // Keep a list literal as one constant, including shape inference across empty sublists.
+            Some(Tok::ComputedList) => self.computed_list(),
             Some(Tok::LBracket) => {
-                let list = self.constant()?;
+                let start = self.i;
+                let Ok(list) = self.constant() else {
+                    self.i = start;
+                    return self.computed_list();
+                };
                 let p = list.pattern()?;
                 let shape = p.whole().ok_or_else(|| {
                     format!("the list literal's shape {p} has a hole: an empty list takes its shape from the elements beside it, or from an ascription, as in [] : List(int)")
@@ -1000,6 +1008,19 @@ impl<'a> P<'a> {
             }
             other => Err(format!("expected an expression, found {other:?}")),
         }
+    }
+
+    /// Build one singleton per expression and append them all at once.
+    fn computed_list(&mut self) -> Result<E, String> {
+        self.bump(); // [
+        let op = |e, name: &str| E::Pipe(Box::new(e), Apply::Op(name.into(), None));
+        let mut items = vec![op(self.expr()?, "enlist")];
+        while self.peek() == Some(&Tok::Comma) {
+            self.bump();
+            items.push(op(self.expr()?, "enlist"));
+        }
+        self.eat(&Tok::RBracket)?;
+        Ok(if items.len() == 1 { items.remove(0) } else { op(E::Tuple(items), "append") })
     }
 
     /// `Name { f = e, g, … }`: the tuple of struct `Name`'s fields in declared order, each given
@@ -1019,12 +1040,14 @@ impl<'a> P<'a> {
             Some(Tok::Lit(v)) => Const::Leaf(v),
             Some(Tok::Str(bytes)) => Const::List(bytes.into_iter().map(|b| Const::Leaf(Scalar::Int(b as i64))).collect()),
             Some(Tok::LParen) => Const::Tuple(self.constants(Tok::RParen)?),
-            Some(Tok::LBracket) => Const::List(self.constants(Tok::RBracket)?),
-            other => {
-                return Err(format!(
-                    "a list literal holds constants (numbers, strings, `()`, and tuples and lists of these), not {other:?}; build a list of computed values with append, as in (a enlist, b enlist) append"
-                ))
+            Some(Tok::LBracket) => {
+                let start = self.i - 1;
+                // Mark each enclosing list on the way out so nested expressions like [[[x]]]
+                // do not retry the same literal parse at every depth.
+                let items = self.constants(Tok::RBracket).inspect_err(|_| self.toks[start] = Tok::ComputedList)?;
+                Const::List(items)
             }
+            other => return Err(format!("expected a constant, found {other:?}")),
         };
         if self.peek() != Some(&Tok::Colon) {
             return Ok(c);
@@ -1048,7 +1071,7 @@ impl<'a> P<'a> {
                 other => {
                     let close = if close == Tok::RBracket { ']' } else { ')' };
                     return Err(format!(
-                        "expected ',' or '{close}' in a list literal, found {other:?}; a list literal holds constants, and a list of computed values is built with append, as in (a enlist, b enlist) append"
+                        "expected ',' or '{close}' in a list literal, found {other:?}"
                     ));
                 }
             }

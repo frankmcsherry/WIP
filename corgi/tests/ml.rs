@@ -626,7 +626,7 @@ fn list_literal_is_one_constant() {
 }
 
 /// `[]` takes its shape from an ascription, or from the elements beside it; with neither it is an
-/// error, as is an element that is not a constant.
+/// error.
 #[test]
 fn empty_list_literal_needs_its_shape() {
     assert_eq!(run_ml("[] : List((int, int))", &int(&[7, 8])), "List ends=[0, 0] <([], [])>");
@@ -639,9 +639,25 @@ fn empty_list_literal_needs_its_shape() {
     }
     assert!(err("[1, 2.5]").ends_with("a list literal's elements differ in shape: int and float"));
     assert!(err("[1] : List(float)").ends_with("a constant of shape List(int) is not List(float)"));
-    for computed in ["[input]", "[(1, 2) add]"] {
-        assert!(err(computed).contains("(a enlist, b enlist) append"), "{computed}: {}", err(computed));
+    assert!(err("[[input], []]").contains("has a hole"));
+    assert_eq!(run_ml("[[input], [] : List(int)]", &int(&[7])), "List ends=[2] <List ends=[1, 1] <[7]>>");
+}
+
+#[test]
+fn lists_of_expressions() {
+    for (list, expansion) in [
+        ("[input]", "input enlist"),
+        ("[(1, 2) add]", "(1, 2) add enlist"),
+        ("[input, 1, (input, 1) add]", "(input enlist, 1 enlist, (input, 1) add enlist) append"),
+        ("[[[input]]]", "input enlist enlist enlist"),
+    ] {
+        assert_eq!(parse_ml(list).unwrap(), parse_ml(expansion).unwrap());
     }
+    assert_eq!(run_ml("[input, 1, (input, 1) add]", &int(&[7, 8])), "List ends=[3, 6] <[7, 1, 8, 8, 1, 9]>");
+    assert_eq!(run_ml("[let x = input in (x, 1) add] fold_add", &int(&[7])), "[8]");
+    assert_eq!(run_ml("input iota map (x -> [x, x]) flatten", &int(&[2])), "List ends=[4] <[0, 0, 1, 1]>");
+    for bad in ["[input,]", "[input", "[, input]", "[input 1]"] { assert!(parse_ml(bad).is_err(), "{bad}"); }
+    assert!(shape_err("[input.0, input.1]", &Shape::Prod(vec![Shape::Int, Shape::Float])).contains("lists of one type"));
 }
 
 /// `: S` checks a value's shape, as a stage and on a pattern; `_` is a hole. A failed check is a
